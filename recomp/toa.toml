@@ -1,0 +1,19 @@
+# ps2_recomp configuration for the main executable (tools/prep_elf.py output). Paths are relative to the repository
+# root (run from there).
+[general]
+input = "build/SLUS_213.86.elf"
+output = "build/recomp-out"
+single_file_output = false
+output_worker_threads = 8
+# Function map (tools/funcmap.py; build.bat writes it): adds the functions only reached through pointers.
+ghidra_output = "build/toa_functions.csv"
+ghidra_map_merge = true
+patch_syscalls = false
+patch_cop0 = false
+patch_cache = false
+# The executable has no symbols: SDK functions get bound to runtime handlers by address, not stubbed by name.
+auto_stub_by_name = false
+# Tail jumps go through the dispatch table, so a function replaced at run time is never bypassed.
+direct_tail_calls = false
+skip = []
+stubs = []

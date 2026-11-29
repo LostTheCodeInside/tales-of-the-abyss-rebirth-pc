@@ -1,0 +1,3559 @@
+#include "gs_renderer.h"
+#include "runtime/gs/gs_levelb.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+
+namespace toa::render
+{
+    namespace
+    {
+        // A blend coefficient of Cs or Cd in the GS formula ((A - B) * C >> 7) + D: one + f * factor.
+        struct Coefficient
+        {
+            int one;
+            int f;
+        };
+
+        // Adds the microseconds since it was made to a counter when it goes.
+        struct Timer
+        {
+            uint64_t &total;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+            ~Timer()
+            {
+                total += static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
+            }
+        };
+
+        // Fields a texture stays cached unused, and a target stays undrawn and unread.
+        constexpr uint64_t kTextureFields = 120, kTargetFields = 600;
+        constexpr size_t kTextureBudget = 256u << 20u; // decoded textures kept (GPU memory), least recently used go first
+        constexpr size_t kScaledBudget = 256u << 20u;  // scale-native: textures kept at the targets' scale (GPU memory)
+
+        // bloom-native (PS2X_NATIVE_BLOOM_1X): what a primitive of a bloom pass does with its texture (bloomShape()).
+        constexpr uint32_t kBloomNone = 0;      // not a bloom pass
+        constexpr uint32_t kBloomReduce = 1;    // the chain's 2:1 reductions (bright pass and the two after it)
+        constexpr uint32_t kBloomMagnify = 2;   // the composite, 4x or 8x
+        constexpr uint32_t kBloomHalfTexel = 3; // the blur: 1:1, samples half way between texels
+        constexpr uint32_t kBloomOther = 4;     // anything else with the same state: keeps the scaled texture
+        // Their rates in texels a pixel. Measured in the recordings of the bloom scenes: reductions 2.00 (2.01 once),
+        // composites 0.125 and 0.25, blur 1.00 with its samples 0.44 texels from the nearest texel centre in both axes.
+        constexpr float kBloomReduceMin = 1.5f;       // both axes at least this
+        constexpr float kBloomMagnifyMax = 0.67f;     // both axes at most this
+        constexpr float kBloomCopyTolerance = 0.02f;  // both axes within this of 1.0 (a 1:1 copy)
+        // ... and the distance of its samples from the nearest texel centre, both axes (0.5 = half way). An aligned
+        // 1:1 copy has 0.0 in at least one axis: map-439's heat haze draws the whole frame as one-line quads at 0.90 to
+        // 1.10 texels a pixel with 0.0 in v, or 1:1 with 0.0 in both; a 1x texture would blur the 3x picture there.
+        constexpr float kBloomPhaseMin = 0.3f;
+        constexpr float kBloomSkewMax = 0.05f;        // texels a pixel across: more is a rotated or sheared primitive
+
+        // A pass of the game's bloom chain by GS state alone: a triangle textured through S/T/Q with the bilinear filter,
+        // REGION_CLAMP both ways, blended as Cs * FIX + (Cd or 0). Nothing is matched by address, size or draw list.
+        // In the recordings and coverage scenes surveyed the only other draws with it are map-439's heat haze (kBloomOther).
+        bool bloomPass(const GSDrawState &st)
+        {
+            const GSContext &c = st.context;
+            const uint32_t d = (c.alpha >> 6u) & 3u; // D of (A - B) * C + D: 1 Cd, 2 zero
+            return st.linearFilter && !st.prim.fst && st.prim.type != GS_PRIM_SPRITE && (c.clamp & 0xFu) == 0xAu && st.prim.abe &&
+                   (c.alpha & 0x3Fu) == 0x28u && (d == 1u || d == 2u);
+        }
+
+        // The shape of one triangle of such a pass, from its vertices in GS pixels (samples at integer positions) and its
+        // S/Q, T/Q in texels. A degenerate one, or one that is rotated, stretched or an aligned 1:1 copy, is kBloomOther: it
+        // keeps the scaled texture and looks as it does with the knob off.
+        uint32_t bloomShape(const GSPrimitiveBatch &b)
+        {
+            const GSContext &c = b.state.context;
+            const float w = static_cast<float>(1u << c.tex0.tw), h = static_cast<float>(1u << c.tex0.th);
+            float x[3], y[3], u[3], v[3];
+            for (uint32_t i = 0; i < 3u; ++i)
+            {
+                const GSVertex &p = b.vertices[i];
+                if (!(std::fabs(p.q) > 1e-9f))
+                    return kBloomOther;
+                x[i] = p.x - c.xyoffset.ofx / 16.0f;
+                y[i] = p.y - c.xyoffset.ofy / 16.0f;
+                u[i] = p.s / p.q * w;
+                v[i] = p.t / p.q * h;
+            }
+            const float d = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+            if (std::fabs(d) < 1e-6f)
+                return kBloomOther;
+            const float dudx = ((u[1] - u[0]) * (y[2] - y[0]) - (u[2] - u[0]) * (y[1] - y[0])) / d;
+            const float dudy = ((u[2] - u[0]) * (x[1] - x[0]) - (u[1] - u[0]) * (x[2] - x[0])) / d;
+            const float dvdx = ((v[1] - v[0]) * (y[2] - y[0]) - (v[2] - v[0]) * (y[1] - y[0])) / d;
+            const float dvdy = ((v[2] - v[0]) * (x[1] - x[0]) - (v[1] - v[0]) * (x[2] - x[0])) / d;
+            if (std::fabs(dudy) > kBloomSkewMax || std::fabs(dvdx) > kBloomSkewMax)
+                return kBloomOther;
+            const float ax = std::fabs(dudx), ay = std::fabs(dvdy);
+            if (ax >= kBloomReduceMin && ay >= kBloomReduceMin)
+                return kBloomReduce;
+            if (ax <= kBloomMagnifyMax && ay <= kBloomMagnifyMax)
+                return kBloomMagnify;
+            if (std::fabs(ax - 1.0f) > kBloomCopyTolerance || std::fabs(ay - 1.0f) > kBloomCopyTolerance)
+                return kBloomOther;
+            // The texel position of the first sample at or after the first vertex, less half a texel: its distance from
+            // the nearest texel centre.
+            const float px = std::ceil(x[0]) - x[0], py = std::ceil(y[0]) - y[0];
+            const float fu = u[0] + px * dudx + py * dudy - 0.5f, fv = v[0] + px * dvdx + py * dvdy - 0.5f;
+            const float su = fu - std::floor(fu), sv = fv - std::floor(fv);
+            return std::min(su, 1.0f - su) >= kBloomPhaseMin && std::min(sv, 1.0f - sv) >= kBloomPhaseMin ? kBloomHalfTexel : kBloomOther;
+        }
+
+        void zRange(uint8_t zpsm, float &scale, float &max)
+        {
+            switch (zpsm)
+            {
+            case GS_PSM_Z32:
+                scale = 1.0f / 4294967296.0f;
+                max = 4294967295.0f;
+                break;
+            case GS_PSM_Z24:
+                scale = 1.0f / 16777216.0f;
+                max = 16777215.0f;
+                break;
+            default: // Z16, Z16S
+                scale = 1.0f / 65536.0f;
+                max = 65535.0f;
+                break;
+            }
+        }
+
+        // Frame buffer formats that share a target: CT24 is CT32 with the alpha byte left alone.
+        uint8_t targetFormat(uint8_t psm)
+        {
+            return psm == GS_PSM_CT24 ? GS_PSM_CT32 : psm;
+        }
+
+        bool is16(uint8_t psm)
+        {
+            return psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+        }
+
+        // 16-bit frame buffer pixels in a 32-bit target: RGB5 << 3, A1 as 0x80 (as the GS blends them).
+        uint32_t widen16(uint32_t v)
+        {
+            return ((v & 0x1Fu) << 3) | (((v >> 5) & 0x1Fu) << 11) | (((v >> 10) & 0x1Fu) << 19) | ((v & 0x8000u) ? 0x80000000u : 0u);
+        }
+
+        // Z read or written: a test that compares, or Z written.
+        bool usesDepth(const GSContext &c)
+        {
+            const bool zte = (c.test >> 16) & 1u;
+            return !c.zbuf.zmask || (zte && ((c.test >> 17) & 3u) >= 2u);
+        }
+    }
+
+    const char *GSRenderer::inexactName(int which)
+    {
+        static const char *const names[InexactCount] = {"blend factor Ad", "blend coefficient above 1", "COLCLAMP 0",
+                                                        "DATE", "PABE", "dithering", "partial FBMSK",
+                                                        "frame format", "texture format", "two-pass alpha test",
+                                                        "Z buffer on the frame buffer"};
+        return which >= 0 && which < InexactCount ? names[which] : "?";
+    }
+
+    uint32_t GSRenderer::packCt16(uint32_t v)
+    {
+        return ((v >> 3) & 0x1Fu) | (((v >> 11) & 0x1Fu) << 5) | (((v >> 19) & 0x1Fu) << 10) | ((v >> 31) ? 0x8000u : 0u);
+    }
+
+    GSRenderer::GSRenderer(Device &device, GSMemory &memory, uint32_t scale)
+        : m_device(device), m_memory(memory), m_scale(std::max<uint32_t>(scale, 1u))
+    {
+        m_mirrorVersion.fill(UINT64_MAX); // the GPU's copy unknown (a device may hold an earlier renderer's)
+        const char *rt = std::getenv("PS2X_NATIVE_RT_SCALE");
+        m_rtScale = rt && *rt && *rt != '0' && m_scale > 1;
+        if (m_rtScale)
+            std::fprintf(stderr, "[gs] native rt scale: on at %ux (PS2X_NATIVE_RT_SCALE), budget %zu MB\n", m_scale, kScaledBudget >> 20u);
+        const char *bloom = std::getenv("PS2X_NATIVE_BLOOM_1X");
+        const bool bloomAsked = m_rtScale && bloom && *bloom && *bloom != '0';
+        // The 1x texture of a target takes sample [S / 2, S / 2] of each block (gs_texels.hlsl): the GS pixel's own one at an
+        // odd scale. At an even one that sample lies 0.5 / S pixels right and down, each stage of the chain added that and the
+        // composite magnified it (the halo moved): there the texel is the mean of the block's 2x2 centre samples instead
+        // (bloom-even, TargetTexels::mean: the GS pixel's centre), where the device has it (Vulkan); else the knob does
+        // nothing there.
+        m_bloomMean = bloomAsked && (m_scale & 1u) == 0u && m_device.texelsMeanSupported();
+        m_bloom1x = bloomAsked && ((m_scale & 1u) != 0u || m_bloomMean);
+        if (bloomAsked)
+            std::fprintf(stderr, "[gs] native bloom 1x: %s at %ux (PS2X_NATIVE_BLOOM_1X%s)\n",
+                         m_bloom1x ? "on" : "not used, an even scale has no centre sample,", m_scale,
+                         m_bloomMean ? ", the mean of the 2x2 centre samples" : "");
+        const char *grow = std::getenv("PS2X_NATIVE_GROW_KEEP");
+        if (grow && *grow && *grow != '0')
+        {
+            m_growKeep = m_rtScale && m_device.targetCopySupported();
+            std::fprintf(stderr, "[gs] native grow keep: %s (PS2X_NATIVE_GROW_KEEP%s)\n", m_growKeep ? "on" : "not used",
+                         m_growKeep  ? ", a growing target keeps its pixels"
+                         : m_rtScale ? ": the device has no target copy"
+                                     : ": needs PS2X_NATIVE_RT_SCALE=1 and a scale above 1");
+        }
+        const char *cover = std::getenv("PS2X_NATIVE_SPRITE_COVER");
+        if (cover && *cover && *cover != '0')
+        {
+            m_spriteCover = m_scale > 1u;
+            std::fprintf(stderr, "[gs] native sprite cover: %s at %ux (PS2X_NATIVE_SPRITE_COVER%s)\n", m_spriteCover ? "on" : "not used", m_scale,
+                         m_spriteCover ? ", a sprite (or a flat triangle of an axis-aligned quad) draws the subpixels of the GS pixels it covers at 1x" : ": Scale 1 draws them already");
+        }
+    }
+
+    void GSRenderer::chooseMode()
+    {
+        if (m_modeChosen)
+            return;
+        m_exact = m_wantExact && m_device.exactSupported();
+        m_mirror = m_exact && m_gpuTextures && m_wantMirror && m_device.gsMemorySupported();
+        m_modeChosen = true;
+    }
+
+    GSRenderer::~GSRenderer()
+    {
+        close(EndOther);
+        if (m_anisotropy)
+            std::fprintf(stderr, "[gs] native anisotropy: up to %ux, %llu draws filtered, %llu not (2D: one Q), %llu not (a texture drawn by the GS)\n", m_anisotropy,
+                         static_cast<unsigned long long>(m_anisoDraws), static_cast<unsigned long long>(m_anisoFlat),
+                         static_cast<unsigned long long>(m_anisoTarget));
+        if (m_rtScale)
+            std::fprintf(stderr, "[gs] native rt scale: %llu textures made at %ux (peak %.1f MB), %llu at 1x past the %zu MB budget, %llu draws read one\n",
+                         static_cast<unsigned long long>(m_scaledMade), m_scale, m_scaledPeak / 1048576.0,
+                         static_cast<unsigned long long>(m_scaledFallback), kScaledBudget >> 20u, static_cast<unsigned long long>(m_scaledDraws));
+        if (m_bloom1x)
+            std::fprintf(stderr, "[gs] native bloom 1x: %llu draws read the 1x texture\n", static_cast<unsigned long long>(m_bloomDraws));
+        if (m_growKeep)
+            std::fprintf(stderr, "[gs] native grow keep: %llu targets grew, %llu pages kept at %ux, %llu from GS memory (written there since), "
+                         "%llu batches drawn again below the old height\n",
+                         static_cast<unsigned long long>(m_growTargets), static_cast<unsigned long long>(m_growPages), m_scale,
+                         static_cast<unsigned long long>(m_growStalePages), static_cast<unsigned long long>(m_growRedraws));
+        if (m_spriteCover)
+            std::fprintf(stderr, "[gs] native sprite cover: %llu sprites drawn over their 1x pixels at %ux, %llu of them cover none (drawn empty), "
+                         "%llu left as they are (Q 0); %llu triangles (halves of axis-aligned quads); %llu sprites and triangles cut into edge bands\n",
+                         static_cast<unsigned long long>(m_coverSprites), m_scale, static_cast<unsigned long long>(m_coverEmpty),
+                         static_cast<unsigned long long>(m_coverLeft), static_cast<unsigned long long>(m_coverTriangles),
+                         static_cast<unsigned long long>(m_coverBands));
+        if (m_spriteCover)
+            std::fprintf(stderr, "[gs] native sprite cover: %llu sprites and triangles without a texture kept in one piece, %llu sprites whose extended coordinates read "
+                         "the bands' texels (nearest, 1x texture, 1 texel per pixel) too; the edge bands made %llu pieces (a sprite's are 2 triangles each, a triangle's 1)\n",
+                         static_cast<unsigned long long>(m_coverPlain), static_cast<unsigned long long>(m_coverSame), static_cast<unsigned long long>(m_coverPieces));
+    }
+
+    bool GSRenderer::begin(const GSFrameReg &frame, const GSZbufReg &zbuf, uint32_t width, uint32_t height)
+    {
+        m_mainFrame = frame;
+        m_mainZbuf = zbuf;
+        m_mainWidth = width;
+        m_mainHeight = height;
+        m_haveMain = true;
+        const uint32_t bw = std::max<uint32_t>(frame.fbw, 1u);
+        Target *color = acquire(frame.fbp << 5, bw, targetFormat(frame.psm), false, height, nullptr);
+        Target *depth = color ? acquire(zbuf.zbp << 5, bw, zbuf.psm, true, height, color) : nullptr;
+        if (!color || !depth)
+        {
+            if (m_error.empty())
+                m_error = "the frame buffer and the Z buffer share pages";
+            return false;
+        }
+        return true;
+    }
+
+    bool GSRenderer::isMain(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const
+    {
+        return m_haveMain && bw == std::max<uint32_t>(m_mainFrame.fbw, 1u) &&
+               (depth ? block == (m_mainZbuf.zbp << 5) && psm == m_mainZbuf.psm
+                      : block == (m_mainFrame.fbp << 5) && psm == targetFormat(m_mainFrame.psm));
+    }
+
+    uint32_t GSRenderer::rowLimit(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const
+    {
+        if (isMain(block, bw, psm, depth))
+            return m_mainHeight;
+        // Whole rows of pages before the end of GS memory, at most 2048 rows.
+        const uint32_t pageRows = (512u - std::min(block >> 5, 511u)) / bw;
+        return std::min<uint32_t>(2048u, std::max(pageRows, 1u) * (is16(psm) ? 64u : 32u));
+    }
+
+    GSRenderer::Target *GSRenderer::find(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const
+    {
+        for (const auto &t : m_targets)
+            if (t->block == block && t->bw == bw && t->psm == psm && t->depth == depth)
+                return t.get();
+        return nullptr;
+    }
+
+    GSRenderer::Target *GSRenderer::findView(uint32_t block, uint32_t bw, uint8_t psm, bool depth, uint32_t &offset) const
+    {
+        offset = 0;
+        if (Target *t = find(block, bw, psm, depth))
+            return t;
+        const uint32_t pageHeight = is16(psm) ? 64u : 32u;
+        for (const auto &t : m_targets)
+        {
+            if (t->bw != bw || t->psm != psm || t->depth != depth || block <= t->block)
+                continue;
+            const uint32_t pages = (block >> 5) - (t->block >> 5);
+            if (pages % bw == 0 && pages / bw * pageHeight < t->height)
+            {
+                offset = pages / bw * pageHeight;
+                return t.get();
+            }
+        }
+        return nullptr;
+    }
+
+    GSRenderer::Target *GSRenderer::acquire(uint32_t block, uint32_t bw, uint8_t psm, bool depth, uint32_t rows, const Target *keep,
+                                            uint32_t reach, uint32_t *offset)
+    {
+        chooseMode();
+        // A view inside a target of the same layout is that target (a game draws one effect buffer as several views:
+        // as targets of their own they dropped each other all the time).
+        uint32_t off = 0;
+        Target *found = offset ? findView(block, bw, psm, depth, off) : find(block, bw, psm, depth);
+        if (found)
+            block = found->block;
+        if (offset)
+            *offset = off;
+        // begin()'s targets keep their size; others are as wide as the buffer and grow by whole pages.
+        const bool main = isMain(block, bw, psm, depth);
+        const uint32_t pageHeight = is16(psm) ? 64u : 32u, limit = rowLimit(block, bw, psm, depth);
+        rows = std::min(std::max(rows + off, 1u), limit);
+        if (found && found->height >= rows)
+        {
+            found->used = m_field;
+            return found;
+        }
+        const auto roundUp = [&](uint32_t r) { return std::min(limit, (r + pageHeight - 1u) / pageHeight * pageHeight); };
+        const uint32_t width = main ? m_mainWidth : std::min<uint32_t>(bw * 64u, 2048u);
+        uint32_t height = main ? m_mainHeight : roundUp(rows);
+        const bool taller = found != nullptr;
+        if (found)
+            height = std::max(height, found->height);
+        // A target that has to grow goes as tall as the draw's scissor allows at once, where no other target lives:
+        // drawn strip by strip, it grew a page row at a time, each a copy back, a drop and a new target. Not a new one:
+        // scissors reach to 2048 rows (all of GS memory), so it starts as tall as its draw.
+        if (taller && !main && reach > 0 && roundUp(reach + off) > height)
+        {
+            const uint32_t tall = roundUp(reach + off);
+            const std::bitset<512> more = GSMemory::pagesOf(psm, block, bw, 0, 0, width, tall);
+            bool free = !(keep && (keep->pages & more).any());
+            for (const auto &t : m_targets)
+                free = free && (t.get() == found || (t->pages & more).none());
+            if (free)
+                height = tall;
+        }
+        const uint64_t layout = (uint64_t{block} << 32u) | (uint64_t{bw} << 16u) | (uint64_t{psm} << 8u) | (depth ? 1u : 0u);
+        if (!main && m_heightHints)
+        {
+            // As tall as it has been before, or as much of that as is free: only targets that go anyway may be there.
+            const auto hint = m_heights.find(layout);
+            if (hint != m_heights.end() && hint->second > height)
+            {
+                const std::bitset<512> needed = GSMemory::pagesOf(psm, block, bw, 0, 0, width, height);
+                for (uint32_t tall = std::min(hint->second, limit); tall > height; tall -= std::min(tall, pageHeight))
+                {
+                    const std::bitset<512> more = GSMemory::pagesOf(psm, block, bw, 0, 0, width, tall);
+                    bool free = !(keep && (keep->pages & more).any());
+                    for (const auto &t : m_targets)
+                        free = free && (t.get() == found || (t->pages & needed).any() || (t->pages & more).none());
+                    if (free)
+                    {
+                        height = tall;
+                        break;
+                    }
+                }
+            }
+            if (m_heights.size() >= 256u && hint == m_heights.end())
+                m_heights.clear();
+            uint32_t &tallest = m_heights[layout];
+            tallest = std::max(tallest, height);
+        }
+        const std::bitset<512> pages = GSMemory::pagesOf(psm, block, bw, 0, 0, width, height);
+        if (keep && (keep->pages & pages).any())
+            return nullptr;
+        // Pages belong to one target: the others there (and this one, too short) go back into GS memory and go.
+        std::unique_ptr<Texture> grown; // grow-keep: the too-short one's pixels, copied into the new target after its load
+        std::bitset<512> grownPages;
+        uint32_t grownWidth = 0, grownHeight = 0;
+        for (size_t i = 0; i < m_targets.size();)
+        {
+            Target *other = m_targets[i].get();
+            if (other == found || (other->pages & pages).any())
+            {
+                m_syncReason = "a target there goes";
+                if (!sync(*other, other->pages))
+                    return nullptr;
+                const bool keepPixels = other == found && m_growKeep && m_mirror && (found->block & 31u) == 0u;
+                if (keepPixels)
+                {
+                    grownPages = found->pages & ~found->stale; // written in GS memory since: from there
+                    grownWidth = found->width;
+                    grownHeight = found->height;
+                    m_growStalePages += (found->pages & found->stale).count();
+                }
+                drop(other, other == found ? "grows" : "a new target on its pages", keepPixels ? &grown : nullptr);
+                continue;
+            }
+            ++i;
+        }
+
+        close(EndTarget); // the target's first contents go in after what is drawn so far
+        Timer timer{m_stats.createMicros};
+        auto t = std::make_unique<Target>();
+        t->block = block;
+        t->bw = bw;
+        t->psm = psm;
+        t->depth = depth;
+        t->width = width;
+        t->height = height;
+        t->pages = pages;
+        t->used = m_field;
+        t->id = m_nextTargetId++;
+        t->version = 1;
+        // GS memory at 1x; the device scales it up (Vulkan on the GPU).
+        const uint32_t S = m_scale;
+        if (m_mirror)
+        {
+            // From the GPU's copy of GS memory (its pages GSMemory has newer put there first): no CPU pass.
+            t->texture = m_device.createTarget(width * S, height * S, Format::R32U, nullptr);
+            if (!t->texture)
+            {
+                m_error = m_device.error();
+                return nullptr;
+            }
+            if (!uploadMirror(spill(*t, pages)) || !mirrorPass(GsMemoryOp::Load, *t, pages))
+                return nullptr;
+            if (grown && !keepGrown(*t, *grown, grownWidth, grownHeight, grownPages))
+                return nullptr;
+        }
+        else
+        {
+            std::vector<uint32_t> initial;
+            readMemory(*t, 0, 0, width, height, initial);
+            t->texture = m_device.createTarget(width * S, height * S, m_exact ? Format::R32U : depth ? Format::D32F : Format::RGBA8, nullptr);
+            if (!t->texture ||
+                !m_device.writeTarget(*t->texture, Rect{0, 0, static_cast<int32_t>(width * S), static_cast<int32_t>(height * S)}, S, initial.data()))
+            {
+                m_error = m_device.error();
+                return nullptr;
+            }
+        }
+        ++m_stats.targetsCreated;
+        event("made", *t, taller ? "taller" : nullptr);
+        m_targets.push_back(std::move(t));
+        return m_targets.back().get();
+    }
+
+    void GSRenderer::event(const char *what, const Target &t, const char *why)
+    {
+        if (m_debugLines == 0)
+            return;
+        --m_debugLines;
+        std::fprintf(stderr, "[gs] native target %s: %s %x bw %u psm %x, %ux%u, field %llu%s%s\n", what, t.depth ? "Z" : "frame", t.block >> 5,
+                     t.bw, t.psm, t.width, t.height, static_cast<unsigned long long>(m_field), why ? ": " : "", why ? why : "");
+    }
+
+    void GSRenderer::drop(Target *target, const char *why, std::unique_ptr<Texture> *keep)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        event("dropped", *target, why);
+        close(EndTarget);
+        if (m_color == target || m_depth == target)
+        {
+            m_color = m_depth = nullptr; // bound again by the next draw
+            m_yOffset = 0;
+        }
+        {
+            // n4-b b7: the other sources stay, in their order (the dropped one's pages were synced: decoded now).
+            std::array<TexelSource, kTexelSources> parts{};
+            uint32_t count = 0;
+            if (m_source.target && m_source.target != target)
+                parts[count++] = m_source;
+            for (uint32_t i = 0; i < m_moreCount; ++i)
+                if (m_moreSources[i].target != target)
+                    parts[count++] = m_moreSources[i];
+            m_source = count ? parts[0] : TexelSource{};
+            m_moreCount = count ? count - 1u : 0u;
+            for (uint32_t i = 0; i < m_moreCount; ++i)
+                m_moreSources[i] = parts[i + 1u];
+        }
+        for (auto it = m_targets.begin(); it != m_targets.end(); ++it)
+            if (it->get() == target)
+            {
+                if (keep)
+                    *keep = std::move((*it)->texture); // freed when the taller target has copied from it
+                m_targets.erase(it);
+                ++m_stats.targetsDropped;
+                return;
+            }
+    }
+
+    bool GSRenderer::keepGrown(Target &t, Texture &old, uint32_t width, uint32_t height, const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        // Runs of the kept pages along each row of pages, at the scale (as mirrorPass: pages 64 pixels wide, 32 or 64
+        // tall, bw to a row from the base; the same base and bw, so the same place in both targets).
+        const uint32_t pageHeight = is16(t.psm) ? 64u : 32u, base = t.block >> 5, S = m_scale;
+        width = std::min(width, t.width);
+        height = std::min(height, t.height);
+        std::array<Rect, 64> areas;
+        uint32_t count = 0;
+        const auto copy = [&]() {
+            if (count && !m_device.copyTarget(*t.texture, old, areas.data(), count))
+            {
+                m_error = m_device.error();
+                return false;
+            }
+            count = 0;
+            return true;
+        };
+        for (uint32_t row = 0; row * pageHeight < height; ++row)
+            for (uint32_t col = 0; col < t.bw;)
+            {
+                const auto kept = [&](uint32_t c) { return c < t.bw && c * 64u < width && pages[(base + row * t.bw + c) & 511u]; };
+                if (!kept(col))
+                {
+                    ++col;
+                    continue;
+                }
+                uint32_t end = col;
+                while (kept(end))
+                    ++end;
+                if (count == areas.size() && !copy())
+                    return false;
+                areas[count++] = Rect{static_cast<int32_t>(col * 64u * S), static_cast<int32_t>(row * pageHeight * S),
+                                      static_cast<int32_t>(std::min(end * 64u, width) * S),
+                                      static_cast<int32_t>(std::min((row + 1u) * pageHeight, height) * S)};
+                m_growPages += end - col;
+                col = end;
+            }
+        if (!copy())
+            return false;
+        m_grewBlock = t.block;
+        m_grewHeight = height;
+        ++m_growTargets;
+        return true;
+    }
+
+    bool GSRenderer::sync(Target &t, const std::bitset<512> &wanted)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        const std::bitset<512> pages = t.dirty & wanted;
+        if (pages.none())
+            return true;
+        if (m_mirror)
+            return store(t, pages); // into the GPU's copy; syncPages and writePages fetch what the CPU needs
+        closeUnless(EndStore, &t);
+        Timer timer{m_stats.syncMicros};
+        // Pages are 64 pixels wide in every frame and Z format, 32 (64 for 16-bit) tall, bw to a row from the base.
+        const uint32_t pageHeight = is16(t.psm) ? 64u : 32u, base = t.block >> 5;
+        uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+        for (uint32_t page = 0; page < 512; ++page)
+            if (pages[page])
+            {
+                const uint32_t rel = (page - base) & 511u, px = rel % t.bw * 64u, py = rel / t.bw * pageHeight;
+                x0 = std::min(x0, px);
+                y0 = std::min(y0, py);
+                x1 = std::max(x1, std::min(px + 64u, t.width));
+                y1 = std::max(y1, std::min(py + pageHeight, t.height));
+            }
+        t.dirty &= ~pages;
+        if (x0 >= x1 || y0 >= y1)
+            return true;
+        if (m_debugLines)
+        {
+            --m_debugLines;
+            std::fprintf(stderr, "[gs] native read-back: %s %x bw %u psm %x, %ux%u at %u,%u, field %llu: %s\n", t.depth ? "Z" : "frame", t.block >> 5,
+                         t.bw, t.psm, x1 - x0, y1 - y0, x0, y0, static_cast<unsigned long long>(m_field), m_syncReason);
+        }
+        const uint32_t S = m_scale, W = (x1 - x0) * S;
+        std::vector<uint8_t> bytes;
+        // At an upscale an exact target's centre samples are taken on the GPU (gs_texels.hlsl, raw values into
+        // m_samples) and only they come back: 1/S^2 of the read-back.
+        const bool sampled = S > 1 && m_exact && m_gpuTextures && t.texture->format == Format::R32U;
+        if (sampled)
+        {
+            const uint32_t w = x1 - x0, h = y1 - y0;
+            if (!m_samples || m_samples->width < w || m_samples->height < h)
+            {
+                const uint32_t sw = std::max(w, m_samples ? m_samples->width : 0u), sh = std::max(h, m_samples ? m_samples->height : 0u);
+                m_samples.reset();
+                m_samples = m_device.createTexture(sw, sh, nullptr, true);
+            }
+            const Rect area{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+            if (!m_samples ||
+                !m_device.copyTargetToTexture(*m_samples, area, *t.texture, static_cast<int32_t>(x0 * S), static_cast<int32_t>(y0 * S), S,
+                                              TargetTexels{}) ||
+                !m_device.readback(*m_samples, area, bytes))
+            {
+                m_error = m_device.error();
+                return false;
+            }
+        }
+        else
+        {
+            const Rect area{static_cast<int32_t>(x0 * S), static_cast<int32_t>(y0 * S), static_cast<int32_t>(x1 * S), static_cast<int32_t>(y1 * S)};
+            if (!m_device.readback(*t.texture, area, bytes))
+            {
+                m_error = m_device.error();
+                return false;
+            }
+        }
+        const auto sample = [&](uint32_t x, uint32_t y) {
+            return sampled ? (static_cast<size_t>(y - y0) * (x1 - x0) + (x - x0)) * 4
+                           : (static_cast<size_t>((y - y0) * S + S / 2) * W + (x - x0) * S + S / 2) * 4;
+        };
+        float zScale = 1.0f, zMax = 0.0f;
+        if (t.depth)
+            zRange(t.psm, zScale, zMax);
+        // Each GS pixel's own sample (the centre one at an upscale) back into GS memory, page by page.
+        const uint8_t psm = t.depth || is16(t.psm) ? t.psm : GS_PSM_CT32;
+        for (uint32_t page = 0; page < 512; ++page)
+        {
+            if (!pages[page])
+                continue;
+            const uint32_t rel = (page - base) & 511u, px = rel % t.bw * 64u, py = rel / t.bw * pageHeight;
+            for (uint32_t y = py; y < std::min(py + pageHeight, t.height); ++y)
+                for (uint32_t x = px; x < std::min(px + 64u, t.width); ++x)
+                {
+                    uint32_t v;
+                    std::memcpy(&v, bytes.data() + sample(x, y), 4);
+                    if (t.depth && !m_exact)
+                    {
+                        float normalized;
+                        std::memcpy(&normalized, &v, 4);
+                        v = static_cast<uint32_t>(std::clamp(static_cast<double>(normalized) / zScale + 0.5, 0.0, static_cast<double>(zMax)));
+                    }
+                    else if (!t.depth && is16(t.psm))
+                        v = packCt16(v);
+                    m_memory.write(psm, t.block, t.bw, x, y, v);
+                }
+        }
+        if (m_anisotropy)
+            m_memory.wroteTarget(pages); // a texture read from here holds a target's pixels
+        m_gpuPages |= pages;
+        t.used = m_field;
+        ++m_stats.targetReads;
+        return true;
+    }
+
+    std::bitset<512> GSRenderer::spill(const Target &t, const std::bitset<512> &pages)
+    {
+        // A target that starts inside a page reaches into the page after each of its own (GSMemory::pagesOf's extra).
+        return (t.block & 31u) != 0u ? pages | (pages << 1) | (pages >> 511) : pages;
+    }
+
+    bool GSRenderer::gpuDecode(const GSDrawState &st) const
+    {
+        if (!m_mirror || onTextureDecoded) // the debugging hook wants the CPU's texels
+            return false;
+        switch (st.context.tex0.psm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_CT24:
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z32:
+        case GS_PSM_Z24:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+        case GS_PSM_T8:
+        case GS_PSM_T4:
+        case GS_PSM_T8H:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            return true;
+        default:
+            return false; // the CPU decode counts it (inexact TextureFormat)
+        }
+    }
+
+    bool GSRenderer::flushMasked()
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        return flushMasked(std::bitset<512>().set());
+    }
+
+    bool GSRenderer::flushMasked(const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        constexpr uint32_t kPageBytes = GSMemory::kSize / 512u;
+        // The GPU ops on GS memory reach only the pages they are given (stores, loads and decodes their page sets, a
+        // store's spill included): a masked page outside them can wait for the op that touches it.
+        const std::bitset<512> dirty = m_mergeTouched ? m_memory.maskedPages() & pages : m_memory.maskedPages();
+        if (dirty.none())
+            return true;
+        closeUnless(EndMasked, nullptr); // into GS memory's GPU copy alone
+        Timer timer{m_stats.mirrorMicros};
+        GsMemoryRange ranges[2u * kGsMemoryMergePages];
+        GsMemoryOp op{};
+        uint32_t slots = 0;
+        const auto submit = [&]() -> bool
+        {
+            if (slots == 0)
+                return true;
+            op.kind = GsMemoryOp::Merge;
+            op.constants.size[0] = 2048u;
+            op.constants.size[1] = slots;
+            // The copies into the slots, then the merge: in order after earlier GPU work on these pages (the device
+            // keeps recorded work in order) and before any later pass, draw or read-back.
+            if (!m_device.gsMemoryWrite(ranges, 2u * slots) || !m_device.gsMemoryOp(op))
+            {
+                m_error = m_device.error();
+                return false;
+            }
+            ++m_stats.maskedMerges;
+            m_stats.maskedPages += slots;
+            slots = 0;
+            op = {};
+            return true;
+        };
+        for (uint32_t p = 0; p < 512u; ++p)
+        {
+            if (!dirty[p])
+                continue;
+            const uint32_t slot = kGsMemoryMerge + slots * kGsMemoryMergeSlotBytes;
+            ranges[2u * slots] = GsMemoryRange{slot, kPageBytes, m_memory.data() + static_cast<size_t>(p) * kPageBytes};
+            ranges[2u * slots + 1u] = GsMemoryRange{slot + kPageBytes, kPageBytes, const_cast<uint32_t *>(m_memory.writtenMask(p))};
+            op.constants.pages[slots >> 1] |= p << ((slots & 1u) * 16u);
+            // The GPU's copy now holds this page's CPU writes too (it stays newer than GSMemory's: m_cpuStale stays).
+            m_mirrorVersion[p] = m_memory.pageVersion(p);
+            if (++slots == kGsMemoryMergePages && !submit())
+                return false;
+        }
+        if (!submit())
+            return false;
+        m_memory.clearWritten(dirty);
+        return true;
+    }
+
+    bool GSRenderer::uploadMirror(const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        constexpr uint32_t kPageBytes = GSMemory::kSize / 512u;
+        if (!flushMasked(pages))
+            return false;
+        std::vector<GsMemoryRange> ranges;
+        uint32_t count = 0;
+        const auto stale = [&](uint32_t p) { return p < 512u && pages[p] && m_mirrorVersion[p] != m_memory.pageVersion(p); };
+        for (uint32_t p = 0; p < 512u;)
+        {
+            if (!stale(p))
+            {
+                ++p;
+                continue;
+            }
+            uint32_t end = p;
+            for (; stale(end); ++end)
+            {
+                if (m_cpuStale[end])
+                {
+                    // Newer in both copies: GSMemory was written without a fetch first (must not happen).
+                    ++m_stats.mirrorConflicts;
+                    m_cpuStale[end] = false;
+                    std::bitset<512> one;
+                    one[end] = true;
+                    m_memory.releaseWrites(one); // GSMemory's copy goes up whole: nothing left to merge
+                }
+                m_mirrorVersion[end] = m_memory.pageVersion(end);
+            }
+            ranges.push_back(GsMemoryRange{p * kPageBytes, (end - p) * kPageBytes, m_memory.data() + static_cast<size_t>(p) * kPageBytes});
+            count += end - p;
+            p = end;
+        }
+        if (ranges.empty())
+            return true;
+        closeUnless(EndUpload, nullptr);
+        Timer timer{m_stats.mirrorMicros};
+        if (!m_device.gsMemoryWrite(ranges.data(), ranges.size()))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        ++m_stats.mirrorUploads;
+        m_stats.mirrorUploadPages += count;
+        return true;
+    }
+
+    bool GSRenderer::clutMatchesGpu(const GSTex0Reg &tex0, const GSTexClutReg &texclut, const std::bitset<512> &stale)
+    {
+        constexpr uint32_t kPageBytes = GSMemory::kSize / 512u;
+        // As fetch(), but into a buffer of its own: GSMemory, the stale pages and their written bits stay as the
+        // load without a read-back leaves them, so the game goes on along the path that is being checked.
+        if (!flushMasked())
+            return false;
+        closeUnless(EndFetch, nullptr);
+        m_clutVerifyCopy.resize(GSMemory::kSize);
+        std::vector<GsMemoryRange> ranges;
+        for (uint32_t p = 0; p < 512u; ++p)
+            if (stale[p])
+                ranges.push_back(GsMemoryRange{p * kPageBytes, kPageBytes, m_clutVerifyCopy.data() + static_cast<size_t>(p) * kPageBytes});
+        if (!m_device.gsMemoryRead(ranges.data(), ranges.size()))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        return m_memory.clutMatches(tex0, texclut, stale, m_clutVerifyCopy.data());
+    }
+
+    bool GSRenderer::fetch(const std::bitset<512> &pages, FetchReason why)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        constexpr uint32_t kPageBytes = GSMemory::kSize / 512u;
+        const std::bitset<512> wanted = pages & m_cpuStale;
+        if (wanted.none())
+            return true;
+        if (!flushMasked()) // the GPU's copy gets GSMemory's recorded writes first: the read-back brings them along
+            return false;
+        closeUnless(EndFetch, nullptr);
+        Timer timer{m_stats.mirrorMicros};
+        std::vector<GsMemoryRange> ranges;
+        for (uint32_t p = 0; p < 512u;)
+        {
+            if (!wanted[p])
+            {
+                ++p;
+                continue;
+            }
+            uint32_t end = p;
+            while (end < 512u && wanted[end])
+                ++end;
+            ranges.push_back(GsMemoryRange{p * kPageBytes, (end - p) * kPageBytes, m_memory.data() + static_cast<size_t>(p) * kPageBytes});
+            p = end;
+        }
+        if (m_debugLines)
+        {
+            --m_debugLines;
+            std::fprintf(stderr, "[gs] native GS memory read-back: %zu pages, field %llu: %s\n", wanted.count(),
+                         static_cast<unsigned long long>(m_field), m_syncReason);
+        }
+        // Raw bytes into GSMemory, page versions unchanged: they are what the GPU's copy holds (m_mirrorVersion).
+        m_memory.rawWritten(wanted); // n6-2: kept CLUT loads from these pages are void (before the read: also on failure)
+        if (!m_device.gsMemoryRead(ranges.data(), ranges.size()))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        m_cpuStale &= ~wanted;
+        m_memory.releaseWrites(wanted); // GSMemory has these pages whole again
+        ++m_stats.fetches[why];
+        m_stats.fetchPages += static_cast<uint32_t>(wanted.count());
+        return true;
+    }
+
+    bool GSRenderer::mirrorPass(GsMemoryOp::Kind kind, Target &t, const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        // The target's pixels on `pages` (as sync: pages 64 pixels wide, 32 or 64 tall, bw to a row from the base).
+        const uint32_t pageHeight = is16(t.psm) ? 64u : 32u, base = t.block >> 5;
+        uint32_t x0 = UINT32_MAX, y0 = UINT32_MAX, x1 = 0, y1 = 0;
+        GsMemoryOp op;
+        op.kind = kind;
+        op.image = t.texture.get();
+        GsMemoryConstants &k = op.constants;
+        for (uint32_t page = 0; page < 512; ++page)
+            if (pages[page])
+            {
+                const uint32_t rel = (page - base) & 511u, px = rel % t.bw * 64u, py = rel / t.bw * pageHeight;
+                x0 = std::min(x0, px);
+                y0 = std::min(y0, py);
+                x1 = std::max(x1, std::min(px + 64u, t.width));
+                y1 = std::max(y1, std::min(py + pageHeight, t.height));
+                k.pages[page >> 5] |= 1u << (page & 31u);
+            }
+        if (x0 >= x1 || y0 >= y1)
+            return true;
+        k.block = t.block;
+        k.bw = t.bw;
+        k.psm = t.depth || is16(t.psm) ? t.psm : GS_PSM_CT32;
+        k.flags = !t.depth && is16(t.psm) ? 1u : 0u;
+        k.origin[0] = x0;
+        k.origin[1] = y0;
+        k.size[0] = x1 - x0;
+        k.size[1] = y1 - y0;
+        k.scale = m_scale;
+        k.height = t.height;
+        closeUnless(EndStore, &t);
+        if (!m_device.gsMemoryOp(op))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        return true;
+    }
+
+    bool GSRenderer::store(Target &t, const std::bitset<512> &wanted)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        const std::bitset<512> pages = t.dirty & wanted;
+        if (pages.none())
+            return true;
+        closeUnless(EndStore, &t);
+        // The pages it writes (in part: GS memory outside the target's pixels stays) hold GSMemory's newer copy first.
+        const std::bitset<512> touched = spill(t, pages);
+        if (!uploadMirror(touched))
+            return false;
+        if (m_debugLines)
+        {
+            --m_debugLines;
+            std::fprintf(stderr, "[gs] native store: %s %x bw %u psm %x, %zu pages, field %llu: %s\n", t.depth ? "Z" : "frame", t.block >> 5, t.bw,
+                         t.psm, pages.count(), static_cast<unsigned long long>(m_field), m_syncReason);
+        }
+        {
+            Timer timer{m_stats.syncMicros};
+            if (!mirrorPass(GsMemoryOp::Store, t, pages))
+                return false;
+        }
+        t.dirty &= ~pages;
+        // Written now (texture keys: GSMemory's page versions), in the GPU's copy only.
+        m_memory.touch(touched);
+        m_memory.gpuWrote(touched);
+        m_cpuStale |= touched;
+        for (uint32_t page = 0; page < 512; ++page)
+            if (touched[page])
+                m_mirrorVersion[page] = m_memory.pageVersion(page);
+        m_gpuPages |= pages;
+        t.used = m_field;
+        ++m_stats.mirrorStores;
+        return true;
+    }
+
+    bool GSRenderer::syncTargets(const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        flush(); // a pending draw's pages count
+        for (auto &t : m_targets)
+            if ((t->dirty & pages).any() && !sync(*t, pages))
+                return false;
+        return true;
+    }
+
+    void GSRenderer::syncPages(const std::bitset<512> &pages, FetchReason why, bool toCpu)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        if (syncTargets(pages) && m_mirror && toCpu)
+            fetch(pages, why);
+    }
+
+    void GSRenderer::writePages(const std::bitset<512> &pages)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        flush(); // draws before the write land before it
+        ++m_writeEpoch; // a texture made from a target before it may be out of date (setFeedbackRuns)
+        for (auto &t : m_targets)
+        {
+            if ((t->pages & pages).none())
+                continue;
+            // Drawn pages the write may cover in part go back into GS memory first; then GS memory has the newer copy
+            // (a target stays: dropping it made it again from GS memory at every transfer into it).
+            m_syncReason = "a write through GS memory";
+            if (!sync(*t, pages))
+                return;
+            t->stale |= pages & t->pages;
+        }
+        // GSMemory has every page it writes (in part) as the GPU's copy has it first (B5: GSMemory never writes a page
+        // whose GPU copy is newer); with masked writes it records the bits it writes into those pages instead.
+        if (m_mirror && m_maskedWrite)
+            m_memory.captureWrites(pages & m_cpuStale);
+        else if (m_mirror)
+            fetch(pages, FetchWrite);
+    }
+
+    void GSRenderer::readMemory(const Target &t, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, std::vector<uint32_t> &out) const
+    {
+        // Exact mode keeps the GS's own values (frame buffer pixel, Z integer); otherwise RGBA8 and depth as Z / range.
+        float zScale = 1.0f, zMax = 0.0f;
+        if (t.depth)
+            zRange(t.psm, zScale, zMax);
+        const uint8_t psm = t.depth || is16(t.psm) ? t.psm : GS_PSM_CT32;
+        out.resize(static_cast<size_t>(width) * height);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                uint32_t v = m_memory.read(psm, t.block, t.bw, x0 + x, y0 + y);
+                if (!t.depth && is16(t.psm))
+                    v = widen16(v);
+                else if (t.depth && !m_exact)
+                {
+                    const float normalized = static_cast<float>(v) * zScale;
+                    std::memcpy(&v, &normalized, 4);
+                }
+                out[static_cast<size_t>(y) * width + x] = v;
+            }
+    }
+
+    bool GSRenderer::refresh(Target &t)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderSync); // R0d
+        if (t.stale.none())
+            return true;
+        closeUnless(EndRefresh, &t);
+        Timer timer{m_stats.createMicros};
+        if (m_mirror)
+        {
+            // From the GPU's copy (GSMemory's newer pages put there first).
+            if (!uploadMirror(spill(t, t.stale)) || !mirrorPass(GsMemoryOp::Load, t, t.stale))
+                return false;
+            t.stale.reset();
+            ++t.version;
+            return true;
+        }
+        // Runs of stale pages along each row of pages (pages are 64 pixels wide, bw to a row from the base).
+        const uint32_t pageHeight = is16(t.psm) ? 64u : 32u, base = t.block >> 5, S = m_scale;
+        std::vector<uint32_t> texels;
+        for (uint32_t row = 0; row * pageHeight < t.height; ++row)
+            for (uint32_t col = 0; col < t.bw;)
+            {
+                const auto stale = [&](uint32_t c) { return c < t.bw && t.stale[(base + row * t.bw + c) & 511u]; };
+                if (!stale(col))
+                {
+                    ++col;
+                    continue;
+                }
+                uint32_t end = col;
+                while (stale(end))
+                    ++end;
+                const uint32_t x0 = col * 64u, x1 = std::min(end * 64u, t.width), y0 = row * pageHeight,
+                               y1 = std::min(y0 + pageHeight, t.height);
+                if (x0 < x1)
+                {
+                    readMemory(t, x0, y0, x1 - x0, y1 - y0, texels);
+                    const Rect area{static_cast<int32_t>(x0 * S), static_cast<int32_t>(y0 * S), static_cast<int32_t>(x1 * S),
+                                    static_cast<int32_t>(y1 * S)};
+                    if (!m_device.writeTarget(*t.texture, area, S, texels.data()))
+                    {
+                        m_error = m_device.error();
+                        return false;
+                    }
+                }
+                col = end;
+            }
+        t.stale.reset();
+        ++t.version;
+        return true;
+    }
+
+    Texture *GSRenderer::scratchDepth(uint32_t width, uint32_t height)
+    {
+        auto &slot = m_scratch[{width, height}];
+        if (!slot)
+        {
+            const std::vector<uint32_t> zero(static_cast<size_t>(width) * height, 0u);
+            slot = m_device.createTarget(width, height, m_exact ? Format::R32U : Format::D32F, zero.data());
+        }
+        return slot.get();
+    }
+
+    bool GSRenderer::VertexSink::attach(size_t n)
+    {
+        m_tried = true;
+        uint32_t capacity = 0;
+        const uint32_t ask = static_cast<uint32_t>(std::max<size_t>(m_ask, n));
+        GpuVertex *span = m_device->beginVertices(ask, capacity);
+        if (!span || capacity < n)
+        {
+            if (span)
+                m_device->endVertices(0);
+            ++m_stats->spanMisses;
+            return false;
+        }
+        m_span = span;
+        m_size = 0;
+        m_cap = capacity;
+        ++m_stats->spanScopes;
+        return true;
+    }
+
+    void GSRenderer::VertexSink::spill()
+    {
+        // Rare: the scope's vertices so far to host memory (read back once), the span given back unused; the next
+        // span asks for twice as much.
+        m_host.assign(m_span, m_span + m_size);
+        m_ask = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(size_t(m_ask) * 2u, m_size * 2u), size_t(1) << 20));
+        m_device->endVertices(0);
+        m_span = nullptr;
+        m_size = m_cap = 0;
+        ++m_stats->spanSpills;
+    }
+
+    void GSRenderer::VertexSink::end(size_t count)
+    {
+        if (!m_span)
+            return;
+        m_device->endVertices(static_cast<uint32_t>(count));
+        m_stats->spanVertices += count;
+        m_span = nullptr;
+        m_size = m_cap = 0;
+    }
+
+    bool GSRenderer::open()
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        if (m_open)
+            return true;
+        if (!m_color)
+            return false;
+        Texture *depth = m_depth ? m_depth->texture.get() : scratchDepth(m_color->texture->width, m_color->texture->height);
+        if (!depth || (!m_scopeDefer && !m_device.beginFrame(*m_color->texture, *depth)))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        m_scopeColor = m_color->texture.get();
+        m_scopeDepth = depth;
+        m_open = true;
+        ++m_stats.scopes;
+        if (m_color->id == m_lastScopeTarget)
+            ++m_stats.sameTargetScopes;
+        m_lastScopeTarget = m_color->id;
+        m_scopeDraws = m_stats.draws;
+        m_bindIdle = false;
+        return true;
+    }
+
+    void GSRenderer::close(ScopeEnd why)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        flush();
+        if (!m_open)
+        {
+            if (m_scopeDefer && m_pendingVertices.empty())
+                m_pendingVertices.clear(); // n5-4 part 2: a span opened for a batch no scope took ends here
+            return;
+        }
+        m_open = false;
+        ++m_stats.scopeEnds[why];
+        if (m_stats.draws == m_scopeDraws)
+            ++m_stats.emptyScopes;
+        if (m_scopeDefer)
+        {
+            // The kept draws as one rendering scope (none without a draw), after the ops that went in before them.
+            if (!m_pending.empty())
+            {
+                if (!m_device.beginFrame(*m_scopeColor, *m_scopeDepth))
+                    m_error = m_device.error();
+                else
+                {
+                    for (PendingDraw &p : m_pending)
+                    {
+                        if (p.draw.vertexCount && !p.draw.pipeline.vu1)
+                            p.draw.vertices = m_pendingVertices.data() + p.vertices;
+                        m_device.draw(p.draw);
+                    }
+                    if (!m_device.endFrame())
+                        m_error = m_device.error();
+                }
+            }
+            m_pending.clear();
+            m_pendingVertices.clear();
+            m_batchStart = 0; // flush() above issued the pending batch
+            m_pendingTextures.clear();
+            m_emitSource = nullptr;
+        }
+        else if (!m_device.endFrame())
+            m_error = m_device.error();
+        m_scopeColor = m_scopeDepth = nullptr;
+        m_vuBuffers.clear(); // the frame's GPU work is finished
+    }
+
+    void GSRenderer::closeUnless(ScopeEnd why, const Target *a, const Target *b)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        flush(); // the pending primitive first (it may open the scope)
+        if (!m_open)
+            return;
+        const auto touches = [this](const Target *t)
+        { return t && (t->texture.get() == m_scopeColor || t->texture.get() == m_scopeDepth); };
+        if (!m_scopeDefer || touches(a) || touches(b))
+        {
+            close(why);
+            return;
+        }
+        // The draws kept so far read neither GS memory's GPU copy nor what the op writes: it goes in before them.
+        if (!m_pending.empty())
+            ++m_stats.hoisted;
+    }
+
+    Texture *GSRenderer::refillTexture(CachedTexture &slot, bool whole)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        flush(); // the pending primitive reads the old texels
+        Texture *texture = slot.texture.get();
+        if (!m_open || !m_scopeDefer || !m_pendingTextures.count(texture))
+        {
+            closeUnless(EndRefill, nullptr);
+            return texture;
+        }
+        if (whole && !(slot.spare && m_pendingTextures.count(slot.spare.get())))
+        {
+            // The kept draws go on reading the old texture; the new texels go into the other one.
+            if (!slot.spare)
+            {
+                slot.spare = m_device.createTexture(texture->width, texture->height, nullptr, slot.storage);
+                if (!slot.spare)
+                {
+                    m_error = m_device.error();
+                    return nullptr;
+                }
+                m_textureBytes += slot.bytes;
+                slot.bytes *= 2u;
+            }
+            std::swap(slot.texture, slot.spare);
+            ++m_stats.renamed;
+            return slot.texture.get();
+        }
+        ++m_stats.renameClosed;
+        ++m_stats.renameWhy[whole ? 1 : 0];
+        close(EndRefill); // in order: the draws before read the old texels
+        return texture;
+    }
+
+    namespace
+    {
+        // PS2X_NATIVE_DRAW_TRACE state (file-local: the class layout stays as main's).
+        struct DrawTraceState
+        {
+            bool on = false;
+            uint64_t field = 0;
+            uint32_t index = 0;
+            std::map<const Texture *, std::vector<uint8_t>> shadow; // the last look at each colour target (RGBA bytes, whole target)
+            // The texture of the draw being made (texture() fills it when the trace is on), printed with that draw's line.
+            struct TexInfo
+            {
+                bool set = false, hit = false, scaled = false, gpuDecode = false, cpuDecode = false, storage = false, whole = false;
+                uint32_t tbp0 = 0, tbw = 0, psm = 0, cpsm = 0, csm = 0, csa = 0, w = 0, h = 0, wms = 0, wmt = 0, ts = 1, bands = 0, parts = 0;
+                uint32_t mode[4] = {}, block[4] = {}, tpsm[4] = {};
+                uint64_t tid[4] = {};
+                int32_t area[4][4] = {};
+            } tex;
+        } g_drawTrace;
+    }
+
+    namespace
+    {
+        // PS2X_NATIVE_DRAW_TRACE: what texture() made for this draw (TEX0, its target sources, decode path), kept for traceDraw.
+        template <class State, class Parts>
+        void traceTextureInfo(const State &st, const Parts &parts, uint32_t partCount, uint32_t wms, uint32_t wmt, uint32_t ts, bool hit, bool gpu, bool cpu,
+                              uint32_t bands, bool storage, bool whole)
+        {
+            auto &x = g_drawTrace.tex;
+            x = {};
+            x.set = true;
+            x.hit = hit;
+            x.gpuDecode = gpu;
+            x.cpuDecode = cpu;
+            x.storage = storage;
+            x.whole = whole;
+            x.tbp0 = static_cast<uint32_t>(st.context.tex0.tbp0);
+            x.tbw = static_cast<uint32_t>(st.context.tex0.tbw);
+            x.psm = static_cast<uint32_t>(st.context.tex0.psm);
+            x.cpsm = static_cast<uint32_t>(st.context.tex0.cpsm);
+            x.csm = static_cast<uint32_t>(st.context.tex0.csm);
+            x.csa = static_cast<uint32_t>(st.context.tex0.csa);
+            x.w = st.textureWidth;
+            x.h = st.textureHeight;
+            x.wms = wms;
+            x.wmt = wmt;
+            x.ts = ts;
+            x.scaled = ts > 1u;
+            x.bands = bands;
+            x.parts = std::min<uint32_t>(partCount, 4u);
+            for (uint32_t i = 0; i < x.parts; ++i)
+            {
+                x.mode[i] = parts[i].how.mode;
+                x.block[i] = parts[i].target->block;
+                x.tpsm[i] = parts[i].target->psm;
+                x.tid[i] = parts[i].target->id;
+                x.area[i][0] = parts[i].area.x0;
+                x.area[i][1] = parts[i].area.y0;
+                x.area[i][2] = parts[i].area.x1;
+                x.area[i][3] = parts[i].area.y1;
+            }
+        }
+    }
+
+    void GSRenderer::setDrawTrace(bool on, uint64_t field)
+    {
+        if (g_drawTrace.on && !on)
+            std::fprintf(stderr, "[gs] draw-trace f%llu: end, %u draws\n", static_cast<unsigned long long>(g_drawTrace.field), g_drawTrace.index);
+        if (on && !g_drawTrace.on)
+            std::fprintf(stderr, "[gs] draw-trace f%llu: begin (scale %u, exact %d)\n", static_cast<unsigned long long>(field), m_scale, m_exact ? 1 : 0);
+        g_drawTrace.on = on;
+        g_drawTrace.field = field;
+        if (on)
+            g_drawTrace.index = 0;
+    }
+
+    void GSRenderer::traceMark(uint64_t tick)
+    {
+        if (g_drawTrace.on)
+            std::fprintf(stderr, "[gs] draw-trace f%llu: boundary at vsync tick %llu after %u draws\n", static_cast<unsigned long long>(g_drawTrace.field),
+                         static_cast<unsigned long long>(tick), g_drawTrace.index);
+    }
+
+    namespace
+    {
+        // PS2X_NATIVE_DRAW_TRACE: a CPU reference of a two-triangle sprite (6 vertices, colour flat, S/T/Q affine): what the pixel
+        // shader should produce from the read-back texture, as the mean over the sprite's pixels, next to the device's own result
+        // there, with the texture sampled (a) as gs_draw.hlsl's scaled path (texScale), (b) as the 1x path (texScale ignored).
+        void traceReference(const Draw &d, const std::vector<uint8_t> &tex, uint32_t tw, uint32_t th, const std::vector<uint8_t> &now, const Rect &a, uint32_t scale)
+        {
+            const GpuVertex *v = d.vertices;
+            const double det = (v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y);
+            if (std::fabs(det) < 1.0e-6)
+                return;
+            const auto plane = [&](float a0, float a1, float a2, double &ax, double &ay) {
+                ax = ((a1 - a0) * (v[2].y - v[0].y) - (a2 - a0) * (v[1].y - v[0].y)) / det;
+                ay = ((a2 - a0) * (v[1].x - v[0].x) - (a1 - a0) * (v[2].x - v[0].x)) / det;
+            };
+            double sx, sy, tx, ty, qx, qy;
+            plane(v[0].s, v[1].s, v[2].s, sx, sy);
+            plane(v[0].t, v[1].t, v[2].t, tx, ty);
+            plane(v[0].q, v[1].q, v[2].q, qx, qy);
+            float xmin = v[0].x, xmax = v[0].x, ymin = v[0].y, ymax = v[0].y;
+            for (int i = 1; i < 6; ++i)
+            {
+                xmin = std::min(xmin, v[i].x);
+                xmax = std::max(xmax, v[i].x);
+                ymin = std::min(ymin, v[i].y);
+                ymax = std::max(ymax, v[i].y);
+            }
+            const int32_t tsz = static_cast<int32_t>(d.constants.texSize & 0xFFFFu), tsh = static_cast<int32_t>(d.constants.texSize >> 16);
+            const uint32_t flags = d.constants.flags, ts = std::max(1u, d.constants.texScale);
+            const uint32_t wms = (flags >> 6) & 3u, wmt = (flags >> 8) & 3u;
+            const bool linear = (flags & (1u << 5)) != 0u;
+            const auto wrap1 = [](int c, int size, uint32_t mode, uint32_t region) {
+                const int lo = static_cast<int>(region & 0xFFFFu), hi = static_cast<int>(region >> 16);
+                if (mode == 0u)
+                    return c & (size - 1);
+                if (mode == 1u)
+                    return std::clamp(c, 0, size - 1);
+                if (mode == 2u)
+                    return std::clamp(c, lo, hi);
+                return (c & lo) | hi;
+            };
+            const auto wrapS = [](int c, int size, uint32_t mode, uint32_t region, int s) {
+                const int n = size * s;
+                if (mode == 0u)
+                    return ((c % n) + n) % n;
+                if (mode == 1u)
+                    return std::clamp(c, 0, n - 1);
+                return std::clamp(c, static_cast<int>(region & 0xFFFFu) * s, static_cast<int>(region >> 16) * s + s - 1);
+            };
+            const auto texel = [&](int u, int vv, float out[4]) {
+                u = std::clamp(u, 0, static_cast<int>(tw) - 1);
+                vv = std::clamp(vv, 0, static_cast<int>(th) - 1);
+                const uint8_t *p = tex.data() + (static_cast<size_t>(vv) * tw + u) * 4u;
+                for (int k = 0; k < 4; ++k)
+                    out[k] = static_cast<float>(p[k]);
+            };
+            const auto sample = [&](double u, double w, bool scaled, float out[4]) {
+                const int S = scaled ? static_cast<int>(ts) : 1;
+                const double pu = u * S, pv = w * S;
+                const auto W = [&](int c, int size, uint32_t mode, uint32_t region) { return scaled ? wrapS(c, size, mode, region, S) : wrap1(c, size, mode, region); };
+                if (!linear)
+                {
+                    texel(W(static_cast<int>(std::floor(pu)), tsz, wms, d.constants.clampU), W(static_cast<int>(std::floor(pv)), tsh, wmt, d.constants.clampV), out);
+                    return;
+                }
+                const double qu = pu - 0.5, qv = pv - 0.5, iu = std::floor(qu), iv = std::floor(qv), fu = qu - iu, fv = qv - iv;
+                const int u0 = W(static_cast<int>(iu), tsz, wms, d.constants.clampU), u1 = W(static_cast<int>(iu) + 1, tsz, wms, d.constants.clampU);
+                const int v0 = W(static_cast<int>(iv), tsh, wmt, d.constants.clampV), v1 = W(static_cast<int>(iv) + 1, tsh, wmt, d.constants.clampV);
+                float c00[4], c10[4], c01[4], c11[4];
+                texel(u0, v0, c00);
+                texel(u1, v0, c10);
+                texel(u0, v1, c01);
+                texel(u1, v1, c11);
+                for (int k = 0; k < 4; ++k)
+                {
+                    const double top = c00[k] + (c10[k] - c00[k]) * fu, bottom = c01[k] + (c11[k] - c01[k]) * fu;
+                    out[k] = static_cast<float>(std::floor(top + (bottom - top) * fv + 0.5));
+                }
+            };
+            const int32_t aw = a.x1 - a.x0;
+            double sumA[4] = {}, sumS[4] = {}, sumU[4] = {}, sumN[4] = {};
+            uint64_t n = 0;
+            for (int32_t py = a.y0; py < a.y1; ++py)
+                for (int32_t px = a.x0; px < a.x1; ++px)
+                {
+                    const double gx = (px + 0.5) / scale, gy = (py + 0.5) / scale;
+                    if (gx < xmin || gx >= xmax || gy < ymin || gy >= ymax)
+                        continue;
+                    const double dx = gx - v[0].x, dy = gy - v[0].y;
+                    const double q = v[0].q + qx * dx + qy * dy;
+                    const double u = (v[0].s + sx * dx + sy * dy) / (std::fabs(q) > 1.0e-8 ? q : 1.0) * tsz;
+                    const double w = (v[0].t + tx * dx + ty * dy) / (std::fabs(q) > 1.0e-8 ? q : 1.0) * tsh;
+                    float cs[4], cu[4];
+                    sample(u, w, true, cs);
+                    sample(u, w, false, cu);
+                    const uint8_t *o = now.data() + (static_cast<size_t>(py - a.y0) * aw + (px - a.x0)) * 4u;
+                    for (int k = 0; k < 4; ++k)
+                    {
+                        sumA[k] += o[k];
+                        sumS[k] += std::min(255.0f, cs[k] * (k == 0 ? v[0].r : k == 1 ? v[0].g : k == 2 ? v[0].b : v[0].a) / 128.0f);
+                        sumU[k] += std::min(255.0f, cu[k] * (k == 0 ? v[0].r : k == 1 ? v[0].g : k == 2 ? v[0].b : v[0].a) / 128.0f);
+                        sumN[k] += cs[k];
+                    }
+                    ++n;
+                }
+            if (n == 0)
+                return;
+            const double m = static_cast<double>(n);
+            std::fprintf(stderr, "; ref over %llu px: device %.1f %.1f %.1f %.1f; scaled-path %.1f %.1f %.1f %.1f (unmodulated %.1f %.1f %.1f %.1f); texScale-ignored %.1f %.1f %.1f %.1f",
+                         static_cast<unsigned long long>(n), sumA[0] / m, sumA[1] / m, sumA[2] / m, sumA[3] / m, sumS[0] / m, sumS[1] / m, sumS[2] / m, sumS[3] / m,
+                         sumN[0] / m, sumN[1] / m, sumN[2] / m, sumN[3] / m, sumU[0] / m, sumU[1] / m, sumU[2] / m, sumU[3] / m);
+        }
+    }
+
+    void GSRenderer::traceDraw(const Draw &d)
+    {
+        if (!m_open || !m_scopeColor || !m_scopeDepth)
+            return;
+        Texture &c = *const_cast<Texture *>(m_scopeColor);
+        const int32_t W = static_cast<int32_t>(c.width), H = static_cast<int32_t>(c.height);
+        const Rect a{std::clamp(d.scissor.x0, 0, W), std::clamp(d.scissor.y0, 0, H), std::clamp(d.scissor.x1, 0, W), std::clamp(d.scissor.y1, 0, H)};
+        if (g_drawTrace.index >= 20000u) // bounded: a window of many fields would read back for minutes
+        {
+            if (g_drawTrace.index++ == 20000u)
+                std::fprintf(stderr, "[gs] draw-trace f%llu: limit of 20000 draws reached, the rest of the window is not traced\n", static_cast<unsigned long long>(g_drawTrace.field));
+            return;
+        }
+        const uint32_t index = g_drawTrace.index++;
+        std::vector<uint8_t> now;
+        bool ok = false;
+        if (!m_device.endFrame())
+        {
+            m_error = m_device.error();
+            return;
+        }
+        if (a.x1 > a.x0 && a.y1 > a.y0)
+            ok = m_device.readback(c, a, now);
+        // The draw's texture (when the device can read it back: made from a target or on the GPU): means of the whole texture and
+        // of its rows above/below the first target part's last row.
+        std::vector<uint8_t> texBytes;
+        bool texOk = false;
+        uint32_t texW = 0, texH = 0;
+        if (d.texture && g_drawTrace.tex.set && g_drawTrace.tex.storage)
+        {
+            Texture &tx = *const_cast<Texture *>(d.texture);
+            texW = tx.width;
+            texH = tx.height;
+            if (static_cast<uint64_t>(texW) * texH <= (4u << 20u))
+                texOk = m_device.readback(tx, Rect{0, 0, static_cast<int32_t>(texW), static_cast<int32_t>(texH)}, texBytes) &&
+                        texBytes.size() == static_cast<size_t>(texW) * texH * 4u;
+        }
+        if (!m_device.beginFrame(c, *m_scopeDepth))
+        {
+            m_error = m_device.error();
+            return;
+        }
+        const uint32_t aw = static_cast<uint32_t>(a.x1 - a.x0), ah = static_cast<uint32_t>(a.y1 - a.y0);
+        if (!ok || aw * ah == 0 || now.size() != static_cast<size_t>(aw) * ah * 4u)
+        {
+            std::fprintf(stderr, "[gs] draw-trace f%llu d%u: no read-back (area %dx%d, %zu bytes)\n", static_cast<unsigned long long>(g_drawTrace.field), index,
+                         a.x1 - a.x0, a.y1 - a.y0, now.size());
+            return;
+        }
+        std::vector<uint8_t> &shadow = g_drawTrace.shadow[&c];
+        const bool first = shadow.size() != static_cast<size_t>(W) * static_cast<size_t>(H) * 4u;
+        if (first)
+            shadow.assign(static_cast<size_t>(W) * static_cast<size_t>(H) * 4u, 0u);
+        uint64_t changed = 0, sum[4] = {}, all[4] = {}, delta = 0, hash = 1469598103934665603ull;
+        for (uint32_t y = 0; y < ah; ++y)
+        {
+            const uint8_t *row = now.data() + static_cast<size_t>(y) * aw * 4u;
+            uint8_t *old = shadow.data() + (static_cast<size_t>(a.y0) + y) * static_cast<size_t>(W) * 4u + static_cast<size_t>(a.x0) * 4u;
+            for (uint32_t x = 0; x < aw; ++x)
+            {
+                const uint8_t *p = row + 4u * x;
+                uint8_t *o = old + 4u * x;
+                bool diff = false;
+                for (int k = 0; k < 4; ++k)
+                {
+                    all[k] += p[k];
+                    hash = (hash ^ p[k]) * 1099511628211ull;
+                    if (p[k] != o[k])
+                    {
+                        diff = true;
+                        delta += p[k] > o[k] ? p[k] - o[k] : o[k] - p[k];
+                    }
+                }
+                if (diff)
+                {
+                    ++changed;
+                    for (int k = 0; k < 4; ++k)
+                        sum[k] += p[k];
+                    std::memcpy(o, p, 4);
+                }
+            }
+        }
+        const double n = static_cast<double>(aw) * ah, ch = static_cast<double>(std::max<uint64_t>(changed, 1));
+        const PipelineKey &pk = d.pipeline;
+        std::fprintf(stderr,
+                     "[gs] draw-trace f%llu d%u: target %llu %dx%d area %d,%d-%d,%d changed %llu of %.0f%s; mean RGBA of changed %.1f %.1f %.1f %.1f, dmean %.2f; "
+                     "area mean %.1f %.1f %.1f %.1f; hash %016llx; pipe %05x flags %06x alpha %x test %x fbmsk %08x tex %ux%u vtx %u\n",
+                     static_cast<unsigned long long>(g_drawTrace.field), index, static_cast<unsigned long long>(m_color ? m_color->id : 0), W, H, a.x0, a.y0, a.x1, a.y1,
+                     static_cast<unsigned long long>(changed), n, first ? " (first look)" : "", sum[0] / ch, sum[1] / ch, sum[2] / ch, sum[3] / ch,
+                     static_cast<double>(delta) / ch, all[0] / n, all[1] / n, all[2] / n, all[3] / n, static_cast<unsigned long long>(hash), pk.packed(),
+                     d.constants.flags, d.constants.alpha, d.constants.test, d.constants.fbmsk, d.texture ? d.constants.texSize & 0xFFFFu : 0u,
+                     d.texture ? d.constants.texSize >> 16 : 0u, d.vertexCount);
+        if (d.texture && g_drawTrace.tex.set)
+        {
+            const auto &x = g_drawTrace.tex;
+            std::fprintf(stderr,
+                         "[gs] draw-trace f%llu d%u tex: tbp0 %x tbw %u psm %x %ux%u cpsm %u csm %u csa %u clamp %u %u scale %u %s%s%s%s%s bands %u parts %u",
+                         static_cast<unsigned long long>(g_drawTrace.field), index, x.tbp0, x.tbw, x.psm, x.w, x.h, x.cpsm, x.csm, x.csa, x.wms, x.wmt, x.ts,
+                         x.hit ? "cached " : "", x.gpuDecode ? "gpu-decode " : "", x.cpuDecode ? "cpu-decode " : "", x.storage ? "storage " : "",
+                         x.whole ? "whole " : "", x.bands, x.parts);
+            for (uint32_t i = 0; i < x.parts; ++i)
+                std::fprintf(stderr, "; part%u target %llu block %x psm %x how %u area %d,%d-%d,%d", i, static_cast<unsigned long long>(x.tid[i]), x.block[i],
+                             x.tpsm[i], x.mode[i], x.area[i][0], x.area[i][1], x.area[i][2], x.area[i][3]);
+            if (texOk)
+            {
+                const uint32_t split = x.parts ? std::min<uint32_t>(texH, static_cast<uint32_t>(std::max(0, x.area[0][3])) * x.ts) : texH;
+                uint64_t top[4] = {}, low[4] = {}, hashTex = 1469598103934665603ull, hashTop = 1469598103934665603ull;
+                for (uint32_t y = 0; y < texH; ++y)
+                    for (uint32_t xx = 0; xx < texW; ++xx)
+                        for (int k = 0; k < 4; ++k)
+                        {
+                            const uint8_t v = texBytes[(static_cast<size_t>(y) * texW + xx) * 4u + k];
+                            (y < split ? top : low)[k] += v;
+                            hashTex = (hashTex ^ v) * 1099511628211ull;
+                            if (y < split)
+                                hashTop = (hashTop ^ v) * 1099511628211ull;
+                        }
+                const double nt = std::max<double>(1.0, static_cast<double>(texW) * split), nl = std::max<double>(1.0, static_cast<double>(texW) * (texH - split));
+                std::fprintf(stderr, "; texels %ux%u rows<%u mean %.1f %.1f %.1f %.1f; rest mean %.1f %.1f %.1f %.1f; hash %016llx; top hash %016llx", texW, texH, split, top[0] / nt, top[1] / nt,
+                             top[2] / nt, top[3] / nt, low[0] / nl, low[1] / nl, low[2] / nl, low[3] / nl, static_cast<unsigned long long>(hashTex), static_cast<unsigned long long>(hashTop));
+            }
+            // The draw's own inputs: its constants (clamp regions, texSize, scale) and up to 6 vertices (position, colour, uv).
+            std::fprintf(stderr, "; clampU %x clampV %x texScale %u exactFlags %x", d.constants.clampU, d.constants.clampV, d.constants.texScale, d.constants.exactFlags);
+            if (d.vertices)
+                for (uint32_t i = 0; i < d.vertexCount && i < 6u; ++i)
+                {
+                    const GpuVertex &v = d.vertices[i];
+                    std::fprintf(stderr, "; v%u xyz %.1f %.1f %.1f rgba %.1f %.1f %.1f %.1f stq %.4f %.4f %.4f", i, v.x, v.y, v.z, v.r, v.g, v.b, v.a, v.s, v.t, v.q);
+                }
+            if (texOk && d.vertices && d.vertexCount == 6u && (d.constants.flags & (1u << 17)) == 0u && d.pipeline.packed() == 0x10000u && (d.constants.test & 1u) == 0u &&
+                (d.constants.flags & 0xCu) == 0u && d.constants.fbmsk == 0u) // blend off, no alpha test, tfx 0, no frame mask: the draw is its texture's modulate
+                traceReference(d, texBytes, texW, texH, now, a, m_scale);
+            std::fputc('\n', stderr);
+        }
+    }
+
+    void GSRenderer::emit(const Draw &d)
+    {
+        if (!m_scopeDefer)
+        {
+            m_device.draw(d);
+            if (g_drawTrace.on)
+                traceDraw(d);
+            return;
+        }
+        PendingDraw p{d, 0};
+        p.draw.vertices = nullptr;
+        if (d.vertexCount && !d.pipeline.vu1 && d.vertices)
+        {
+            m_batchKept = true; // flush() keeps the tail of m_pendingVertices (setVertexDirect)
+            if (m_vertexDirect && d.vertices == m_pendingVertices.data() + m_batchStart)
+                p.vertices = m_batchStart; // n5-4: the batch is there already (both alpha test passes)
+            else
+            {
+                if (d.vertices != m_emitSource || d.vertexCount != m_emitCount)
+                {
+                    m_emitSource = d.vertices;
+                    m_emitCount = d.vertexCount;
+                    m_emitOffset = m_pendingVertices.size();
+                    m_pendingVertices.insert_end(d.vertices, d.vertices + d.vertexCount);
+                    m_stats.copiedVertices += d.vertexCount;
+                }
+                p.vertices = m_emitOffset;
+            }
+        }
+        if (d.texture)
+            m_pendingTextures.insert(d.texture);
+        m_pending.push_back(p);
+    }
+
+    bool GSRenderer::bind(const GSDrawState &st, uint32_t rows)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderBind); // R0d
+        const GSContext &c = st.context;
+        const uint32_t bw = std::max<uint32_t>(c.frame.fbw, 1u), colorBlock = c.frame.fbp << 5, zBlock = c.zbuf.zbp << 5;
+        const uint8_t colorPsm = targetFormat(c.frame.psm);
+        const bool z = usesDepth(c);
+        rows = std::min(rows, rowLimit(colorBlock, bw, colorPsm, false));
+        const uint32_t reach = std::min<uint32_t>(c.scissor.y1 + 1u, rowLimit(colorBlock, bw, colorPsm, false));
+        // Bound already (a draw without Z keeps whatever Z buffer is bound: it does not touch it), and no page written
+        // through GS memory since.
+        if (m_color && m_bound.colorBlock == colorBlock && m_bound.bw == bw && m_bound.colorPsm == colorPsm &&
+            m_color->height >= m_yOffset + rows && (!z || (m_bound.z && m_bound.zBlock == zBlock && m_bound.zPsm == c.zbuf.psm)) &&
+            m_color->stale.none() && (!m_depth || m_depth->stale.none()))
+            return true;
+        const bool sameColor = m_color && m_bound.colorBlock == colorBlock && m_bound.bw == bw && m_bound.colorPsm == colorPsm;
+        if (m_open)
+        {
+            // n4-b b4: the first draw with Z on the bound colour target of a scope whose draws so far had none (no Z
+            // write, no Z test that depends on the buffer) takes the Z buffer into the open scope: those draws read and
+            // write the same texels with it attached as with the scratch buffer, and its pending device ops (refresh)
+            // go in before the scope's draws as other ops do.
+            if (m_zJoin && m_scopeDefer && sameColor && z && !m_bound.z && m_yOffset == 0 && m_color->height >= rows &&
+                m_color->stale.none())
+            {
+                Target *const color = m_color;
+                Target *depth = acquire(zBlock, bw, c.zbuf.psm, true, color->height, color);
+                if (!depth && !m_error.empty())
+                    return false;
+                if (depth && m_open && m_color == color && depth->texture->width >= color->texture->width &&
+                    depth->texture->height >= color->texture->height && !m_pendingTextures.count(depth->texture.get()))
+                {
+                    if (!refresh(*depth))
+                        return false;
+                    if (m_open && m_color == color && color->stale.none())
+                    {
+                        m_depth = depth;
+                        m_scopeDepth = depth->texture.get();
+                        m_bound.z = true;
+                        m_bound.zBlock = zBlock;
+                        m_bound.zPsm = c.zbuf.psm;
+                        zRange(depth->psm, m_depthScale, m_zMax);
+                        ++m_stats.zJoined;
+                        return true;
+                    }
+                }
+            }
+            if (m_open)
+                ++m_stats.bindEnds[!sameColor                                                         ? 0
+                                   : z && !m_bound.z                                                  ? 1
+                                   : z && (m_bound.zBlock != zBlock || m_bound.zPsm != c.zbuf.psm) ? 2
+                                   : m_color->height < m_yOffset + rows                               ? 3
+                                                                                                      : 4];
+        }
+        close(EndTarget);
+        if (m_bindIdle)
+            ++m_stats.idleBinds;
+        // A draw without Z may draw into a view inside a bigger target (findView); with Z, colour and Z share coordinates.
+        uint32_t offset = 0;
+        Target *color = acquire(colorBlock, bw, colorPsm, false, rows, nullptr, reach, z ? nullptr : &offset);
+        if (!color)
+            return false;
+        Target *depth = nullptr;
+        if (z)
+        {
+            depth = acquire(zBlock, bw, c.zbuf.psm, true, color->height, color);
+            if (!depth && !m_error.empty())
+                return false;
+            if (depth && (depth->texture->width < color->texture->width || depth->texture->height < color->texture->height))
+                depth = nullptr;
+            if (!depth)
+                ++m_stats.inexact[DepthOnFrame];
+        }
+        if (!refresh(*color) || (depth && !refresh(*depth)))
+            return false;
+        m_color = color;
+        m_depth = depth;
+        m_yOffset = offset;
+        m_bound = {colorBlock, bw, zBlock, colorPsm, c.zbuf.psm, z};
+        m_width = color->width;
+        m_height = color->height;
+        zRange(depth ? depth->psm : c.zbuf.psm, m_depthScale, m_zMax);
+        m_bindIdle = true;
+        return true;
+    }
+
+    void GSRenderer::prepareTexture(const GSDrawState &st)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        chooseMode();
+        m_feedback = false;
+        m_feedbackColor = false;
+        if (!st.prim.tme)
+            return;
+        // A texture on target pages reads what was drawn there: it goes back into GS memory first. When it is one of
+        // the draw's own targets, every batch is its own draw (the GS reads its memory as it is then: a copy pass
+        // drawn twice reads the first pass's result).
+        const GSTex0Reg &t = st.context.tex0;
+        const auto pages = GSMemory::pagesOf(t.psm, t.tbp0, t.tbw, 0, 0, st.textureWidth, st.textureHeight);
+        // Only pages the draw can write (its scissor; Z only when written) make it read its own output: in a big target
+        // (a view, a target grown to its scissor) the texture is often another part of it.
+        const GSContext &c = st.context;
+        const auto writable = [&](const Target &t)
+        {
+            if (c.scissor.x1 < c.scissor.x0 || c.scissor.y1 < c.scissor.y0)
+                return std::bitset<512>{};
+            return GSMemory::pagesOf(t.psm, t.block, t.bw, c.scissor.x0, c.scissor.y0 + m_yOffset, c.scissor.x1 - c.scissor.x0 + 1u,
+                                     c.scissor.y1 - c.scissor.y0 + 1u) &
+                   t.pages;
+        };
+        const bool writesZ = usesDepth(c) && !c.zbuf.zmask;
+        const bool depthFeedback = m_depth && writesZ && (writable(*m_depth) & pages).any();
+        m_feedback = (m_color && (writable(*m_color) & pages).any()) || depthFeedback;
+        // Where it can, the GPU makes the texels from the target(s) drawn there (texture(): no read-back); the other
+        // targets' drawn pages go back into GS memory for the decode.
+        std::array<TexelSource, kTexelSources> parts{};
+        // A draw that reads its own colour target takes that one when others have drawn pages there too (setFeedbackSource).
+        Target *const ownColor = m_feedbackSource && m_texelSources && m_feedback && !depthFeedback ? m_color : nullptr;
+        const uint32_t count = m_gpuTextures && m_exact ? texelSources(st, pages, m_texelSources && !m_feedback, ownColor, parts.data()) : 0u;
+        m_source = count ? parts[0] : TexelSource{};
+        m_moreCount = count ? count - 1u : 0u;
+        for (uint32_t i = 0; i < m_moreCount; ++i)
+            m_moreSources[i] = parts[i + 1u];
+        m_feedbackColor = m_feedback && !depthFeedback && m_source.target && m_source.target == m_color;
+        m_syncReason = m_source.target ? "a texture (and another target)" : "a texture";
+        if (m_debugLines && !m_source.target)
+        {
+            const GSTex0Reg &tx = st.context.tex0;
+            for (const auto &target : m_targets)
+                if ((target->dirty & pages).any())
+                    std::fprintf(stderr, "[gs] native texture psm %x at %x (block %x) bw %u, %ux%u reads drawn pages of %s %x bw %u psm %x\n", tx.psm,
+                                 tx.tbp0 >> 5, tx.tbp0, tx.tbw, st.textureWidth, st.textureHeight, target->depth ? "Z" : "frame", target->block >> 5,
+                                 target->bw, target->psm);
+        }
+        // A target the texture reads through GS memory goes back whole (all its drawn pages, one read-back): an effect
+        // pass reads it a page at a time (garden: 56 PSMT8 textures over a Z16S buffer, a GPU round trip each).
+        std::bitset<512> own;
+        for (uint32_t i = 0; i < count; ++i)
+            own |= parts[i].target->pages;
+        std::bitset<512> wanted = pages & ~own;
+        for (const auto &target : m_targets)
+            if (std::none_of(parts.begin(), parts.begin() + count, [&](const TexelSource &part) { return part.target == target.get(); }) &&
+                (target->dirty & wanted).any())
+                wanted |= target->dirty & ~own;
+        // A texture the GPU decodes (mirror mode) reads the GPU's copy of GS memory: no read-back.
+        syncPages(wanted, FetchTexture, !gpuDecode(st));
+    }
+
+    uint32_t GSRenderer::texelSources(const GSDrawState &st, const std::bitset<512> &pages, bool several, Target *own, TexelSource *out) const
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        const GSTex0Reg &t = st.context.tex0;
+        uint32_t mode;
+        switch (t.psm)
+        {
+        case GS_PSM_CT32: mode = 0u; break;
+        case GS_PSM_CT24: mode = 1u; break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S: mode = 2u; break;
+        default: return 0u;
+        }
+        // A target with drawn pages there that is a colour target on the texture's own layout (base on a page, the same
+        // width; CT24 is read from a CT32 target's pixels), its texels for the texture; {} when it is not.
+        const auto sourceOf = [&](Target *source) -> TexelSource
+        {
+            if (source->depth || source->bw != std::max<uint32_t>(t.tbw, 1u) || (t.tbp0 & 31u) != 0u ||
+                source->psm != (mode == 2u ? t.psm : static_cast<uint8_t>(GS_PSM_CT32)))
+                return {};
+            // The texture's first page relative to the target's, in whole page rows (possibly above it) and pages across.
+            const uint32_t pageHeight = is16(source->psm) ? 64u : 32u;
+            int32_t pages0 = static_cast<int32_t>(t.tbp0 >> 5) - static_cast<int32_t>(source->block >> 5);
+            if (pages0 > 255)
+                pages0 -= 512; // GS memory wraps
+            else if (pages0 < -256)
+                pages0 += 512;
+            const int32_t bw = static_cast<int32_t>(source->bw);
+            const int32_t row = pages0 >= 0 ? pages0 / bw : -((-pages0 + bw - 1) / bw), col = pages0 - row * bw;
+            const int32_t dx = col * 64, dy = row * static_cast<int32_t>(pageHeight);
+            // Texels inside the target (a texel beyond the buffer's width is on another row of pages: not this mapping).
+            const int32_t x0 = 0, y0 = std::max(0, -dy);
+            const int32_t x1 = std::min(static_cast<int32_t>(st.textureWidth), static_cast<int32_t>(source->width) - dx);
+            const int32_t y1 = std::min(static_cast<int32_t>(st.textureHeight), static_cast<int32_t>(source->height) - dy);
+            if (x1 <= x0 || y1 <= y0)
+                return {};
+            TexelSource found;
+            found.target = source;
+            found.area = Rect{x0, y0, x1, y1};
+            found.x = static_cast<uint32_t>(x0 + dx);
+            found.y = static_cast<uint32_t>(y0 + dy);
+            // Every drawn page it reads must be under those texels.
+            const std::bitset<512> under = GSMemory::pagesOf(source->psm, source->block, source->bw, found.x, found.y,
+                                                             static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0));
+            if ((source->dirty & pages & ~under).any())
+                return {};
+            found.how.mode = mode;
+            found.how.ta0 = st.texa.ta0;
+            found.how.ta1 = st.texa.ta1;
+            found.how.aem = st.texa.aem != 0;
+            return found;
+        };
+        uint32_t count = 0;
+        if (!several)
+        {
+            // Only when one target has drawn pages there; or the draw's own colour target among several, when the texture
+            // starts in it and no other has drawn pages on any of its pages (the texture's are decoded outside its pages only:
+            // prepareTexture's wanted).
+            Target *source = nullptr;
+            bool more = false;
+            for (const auto &target : m_targets)
+                if ((target->dirty & pages).any())
+                {
+                    more = source != nullptr;
+                    if (more)
+                        break;
+                    source = target.get();
+                }
+            if (more)
+            {
+                if (!own || (own->dirty & pages).none() || !own->pages.test((t.tbp0 >> 5) & 511u))
+                    return 0u;
+                for (const auto &target : m_targets)
+                    if (target.get() != own && (target->dirty & pages & own->pages).any())
+                        return 0u;
+                source = own;
+            }
+            if (source && (out[0] = sourceOf(source)).target)
+                count = 1u;
+            return count;
+        }
+        for (const auto &target : m_targets)
+            if (count < kTexelSources && (target->dirty & pages).any() && (out[count] = sourceOf(target.get())).target)
+                ++count;
+        // In GS memory order: the texture's key and its slot list them so (texture()).
+        std::sort(out, out + count, [](const TexelSource &a, const TexelSource &b) { return a.target->block < b.target->block; });
+        return count;
+    }
+
+    void GSRenderer::submit(const GSPrimitiveBatch &batch)
+    {
+        ++m_stats.batches;
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        const bool sprite = st.prim.type == GS_PRIM_SPRITE && batch.vertexCount == 2;
+        const bool triangle = (st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP ||
+                               st.prim.type == GS_PRIM_TRIFAN) && batch.vertexCount == 3;
+        if (!sprite && !triangle)
+        {
+            ++m_stats.unsupported;
+            return;
+        }
+        if (m_haveMain && c.frame.fbp != m_mainFrame.fbp)
+            ++m_stats.otherTarget;
+        // The rows it reaches (within the scissor): the frame buffer's target must be that tall. The GS samples at
+        // integer positions, so a primitive ending at y covers rows below ceil(y).
+        float bottom = 0.0f;
+        for (uint32_t i = 0; i < batch.vertexCount; ++i)
+            bottom = std::max(bottom, batch.vertices[i].y - c.xyoffset.ofy / 16.0f);
+        const uint32_t rows = std::min({std::max(static_cast<uint32_t>(std::min(std::ceil(bottom), 4096.0f)), 1u), c.scissor.y1 + 1u,
+                                        rowLimit(c.frame.fbp << 5, std::max<uint32_t>(c.frame.fbw, 1u), targetFormat(c.frame.psm), false)});
+        // A new draw when the state changes, or when the CLUT buffer changed under an indexed texture. Its texture is
+        // resolved now: later CLUT loads (a TEX0 with CLD) must not reach batches submitted before them.
+        const bool clutChanged = m_clutVersion != m_memory.clutVersion() && st.prim.tme && isIndexedPsm(c.tex0.psm);
+        const bool same = m_haveState && m_color && !clutChanged && m_color->height >= m_yOffset + rows &&
+                          std::memcmp(&m_state, &st, sizeof(GSDrawState)) == 0;
+        // bloom-native: the primitives of a bloom pass are told apart by their geometry too, so a draw holds one shape (the
+        // state test runs once per state: m_bloomKey is the kept state's).
+        const bool bloomKey = m_bloom1x && (same ? m_bloomKey : st.prim.tme && bloomPass(st));
+        const uint32_t shape = bloomKey ? bloomShape(batch) : kBloomNone;
+        // A draw that reads its own colour target (an effect pass, a primitive at a time) goes on in the same draw
+        // while the texels this primitive reads are the texture's: inside its copied area, not drawn since, and nothing
+        // written through GS memory since (n4-b; the GS reads its memory as it is: those texels are what it reads).
+        const bool keep = same && shape == m_bloomShape &&
+                          (!m_feedback || (m_feedbackRuns && m_feedbackColor && m_texture && m_writeEpoch == m_feedbackEpoch && feedbackClean(batch, sprite)));
+        if (!keep)
+        {
+            // grow-keep: this primitive outgrows the bound target in the same state (the same frame buffer, no view offset,
+            // no Z, no read of its own target): the pending batch goes again into the grown target below the old height.
+            std::vector<GpuVertex> again;
+            int32_t againBox[4] = {};
+            bool againPerspective = false;
+            const uint32_t againRow = m_color ? m_color->height : 0u;
+            if (m_growKeep && m_mirror && m_scale > 1u && m_haveState && m_color && !clutChanged && !bloomKey && !m_feedback &&
+                m_yOffset == 0u && againRow < rows && m_box[3] >= static_cast<int32_t>(againRow) && !usesDepth(c) &&
+                std::memcmp(&m_state, &st, sizeof(GSDrawState)) == 0)
+            {
+                const bool direct = m_vertexDirect && m_scopeDefer;
+                const GpuVertex *v = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
+                again.assign(v, v + (direct ? m_pendingVertices.size() - m_batchStart : m_vertices.size()));
+                std::memcpy(againBox, m_box, sizeof(m_box));
+                againPerspective = m_perspective;
+                m_grewBlock = UINT32_MAX;
+            }
+            flush();
+            m_haveState = false;
+            if (!bind(st, rows))
+                return;
+            prepareTexture(st);
+            std::memcpy(&m_state, &st, sizeof(GSDrawState)); // with its padding, for the comparison above
+            m_haveState = true;
+            m_clutVersion = m_memory.clutVersion();
+            m_bloomKey = bloomKey;
+            m_bloomShape = shape;
+            m_texture = st.prim.tme ? texture(st) : nullptr;
+            m_textureKeptScale = m_textureScale;
+            m_textureKeptFromTarget = m_textureFromTarget;
+            m_feedbackDrawn[0] = m_feedbackDrawn[1] = INT32_MAX;
+            m_feedbackDrawn[2] = m_feedbackDrawn[3] = INT32_MIN;
+            m_feedbackEpoch = m_writeEpoch;
+            if (st.prim.tme && !m_texture)
+                return;
+            if (!again.empty() && !m_feedback && m_grewBlock == m_color->block && m_grewHeight == againRow && m_color->height > againRow &&
+                m_yOffset == 0u)
+            {
+                // Over row againRow only (the old target ended above it): what the batch drew there in a taller target.
+                m_spillRow0 = againRow;
+                m_spillRow1 = againRow + 1u;
+                std::memcpy(m_box, againBox, sizeof(m_box));
+                m_box[3] = std::max<int32_t>(m_box[3], static_cast<int32_t>(againRow) + 1);
+                Draw d;
+                d.vertices = again.data();
+                d.vertexCount = static_cast<uint32_t>(again.size());
+                issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, againPerspective, d);
+                m_spillRow0 = m_spillRow1 = 0u;
+                m_box[0] = m_box[1] = INT32_MAX;
+                m_box[2] = m_box[3] = INT32_MIN;
+                m_emitSource = nullptr;
+                if (m_vertexDirect && m_scopeDefer)
+                    m_batchStart = m_pendingVertices.size(); // this primitive's batch starts after the copy
+                ++m_growRedraws;
+            }
+        }
+        else if (m_feedback)
+            ++m_stats.feedbackKept;
+
+        // Target pixels: the frame buffer's, m_yOffset rows down in a target it is a view of.
+        const float ox = c.xyoffset.ofx / 16.0f, oy = c.xyoffset.ofy / 16.0f - static_cast<float>(m_yOffset);
+        int32_t box[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}; // this primitive's
+        for (uint32_t i = 0; i < batch.vertexCount; ++i)
+        {
+            const float x = std::clamp(batch.vertices[i].x - ox, -1.0f, 4096.0f), y = std::clamp(batch.vertices[i].y - oy, -1.0f, 4096.0f);
+            box[0] = std::min(box[0], static_cast<int32_t>(std::floor(x)));
+            box[1] = std::min(box[1], static_cast<int32_t>(std::floor(y)));
+            box[2] = std::max(box[2], static_cast<int32_t>(std::ceil(x)));
+            box[3] = std::max(box[3], static_cast<int32_t>(std::ceil(y)));
+        }
+        m_box[0] = std::min(m_box[0], box[0]);
+        m_box[1] = std::min(m_box[1], box[1]);
+        m_box[2] = std::max(m_box[2], box[2]);
+        m_box[3] = std::max(m_box[3], box[3]);
+        if (m_anisotropy && triangle && !st.prim.fst)
+            m_perspective = m_perspective || batch.vertices[0].q != batch.vertices[1].q || batch.vertices[0].q != batch.vertices[2].q;
+        if (m_feedbackColor)
+        {
+            // A pixel of margin each way (the upscaled sample positions).
+            m_feedbackDrawn[0] = std::min(m_feedbackDrawn[0], box[0] - 1);
+            m_feedbackDrawn[1] = std::min(m_feedbackDrawn[1], box[1] - 1);
+            m_feedbackDrawn[2] = std::max(m_feedbackDrawn[2], box[2] + 1);
+            m_feedbackDrawn[3] = std::max(m_feedbackDrawn[3], box[3] + 1);
+        }
+        // n5-4 (setVertexDirect): the batch goes straight to the scope's vertices.
+        const bool toScope = m_vertexDirect && m_scopeDefer;
+        const auto add = [&](const GSVertex &v, const GSVertex &colorFrom, const float *cover = nullptr)
+        {
+            const GSVertex &cv = st.prim.iip ? v : colorFrom; // flat shading: the last vertex's colour
+            GpuVertex o{};
+            o.x = v.x - ox;
+            o.y = v.y - oy;
+            o.z = static_cast<float>(v.z);
+            o.r = cv.r;
+            o.g = cv.g;
+            o.b = cv.b;
+            o.a = cv.a;
+            if (st.prim.fst)
+            {
+                o.s = v.u;
+                o.t = v.v;
+                o.q = 1.0f;
+            }
+            else
+            {
+                o.s = v.s;
+                o.t = v.t;
+                o.q = v.q;
+            }
+            o.fog = v.fog;
+            if (cover) // sprite cover: this corner's x, s, y, t
+            {
+                o.x = cover[0];
+                o.s = cover[1];
+                o.y = cover[2];
+                o.t = cover[3];
+            }
+            if (toScope)
+                m_pendingVertices.push_back(o);
+            else
+                m_vertices.push_back(o);
+        };
+        if (sprite)
+        {
+            // Two triangles; a sprite takes Z, colour and fog of its second vertex. Its texture coordinates go linearly
+            // from one vertex's S/Q, T/Q to the other's (as the GS draws sprites): Q 1 at the corners, which mix them.
+            GSVertex v0 = batch.vertices[0], v1 = batch.vertices[1];
+            if (!st.prim.fst)
+                for (GSVertex *v : {&v0, &v1})
+                    if (v->q != 0.0f)
+                    {
+                        v->s /= v->q;
+                        v->t /= v->q;
+                        v->q = 1.0f;
+                    }
+            GSVertex v2 = v0, v3 = v1;
+            v2.x = v1.x;
+            v2.s = v1.s;
+            v2.u = v1.u;
+            v3.x = v0.x;
+            v3.s = v0.s;
+            v3.u = v0.u;
+            v0.z = v2.z = v3.z = v1.z;
+            v0.fog = v2.fog = v3.fog = v1.fog;
+            const GSVertex &last = batch.vertices[1];
+            float corner[4][4]; // sprite cover: x, s, y, t of v0, v2, v1, v3
+            float band[2][4][2]; // sprite cover: per axis the pieces' edges (position, coordinate), low to high
+            int bands[2] = {0, 0};
+            bool covered = false;
+            if (m_spriteCover)
+            {
+                if (!st.prim.fst && (v0.q == 0.0f || v1.q == 0.0f))
+                    ++m_coverLeft; // S / Q, T / Q not known at the corners
+                else
+                {
+                    // Per axis v0's edge a and v1's edge b, each to ceil(e) - 0.5, the coordinate (S, T; U, V with FST, as add()
+                    // takes them) along the line through (a, ta) and (b, tb). An axis as wide as 0 stays as it is.
+                    float e[2][2], c[2][2]; // [axis][v0, v1]
+                    bool empty = false;
+                    for (int axis = 0; axis < 2; ++axis)
+                    {
+                        const float a = axis ? v0.y - oy : v0.x - ox, b = axis ? v1.y - oy : v1.x - ox;
+                        const float ta = st.prim.fst ? static_cast<float>(axis ? v0.v : v0.u) : (axis ? v0.t : v0.s);
+                        const float tb = st.prim.fst ? static_cast<float>(axis ? v1.v : v1.u) : (axis ? v1.t : v1.s);
+                        e[axis][0] = a;
+                        e[axis][1] = b;
+                        c[axis][0] = ta;
+                        c[axis][1] = tb;
+                        if (!(a != b))
+                            continue;
+                        const double na = std::ceil(static_cast<double>(a)) - 0.5, nb = std::ceil(static_cast<double>(b)) - 0.5;
+                        const double k = (static_cast<double>(tb) - ta) / (static_cast<double>(b) - a);
+                        e[axis][0] = static_cast<float>(na);
+                        e[axis][1] = static_cast<float>(nb);
+                        c[axis][0] = static_cast<float>(ta + k * (na - a));
+                        c[axis][1] = static_cast<float>(ta + k * (nb - a));
+                        empty = empty || na == nb;
+                        // the edge bands: lo .. first and last .. hi keep the coordinate at the GS's outermost samples first and
+                        // last (pixel centres; one pixel wide: first == last, two constant pieces)
+                        const double lo = std::min(na, nb), hi = std::max(na, nb), first = lo + 0.5, lastc = hi - 0.5;
+                        if (lo < hi)
+                        {
+                            const double p[4] = {lo, first, lastc, hi}, q[4] = {first, first, lastc, lastc};
+                            int n = 0;
+                            for (int j = 0; j < 4; ++j)
+                            {
+                                if (n && static_cast<float>(p[j]) == band[axis][n - 1][0])
+                                    continue;
+                                band[axis][n][0] = static_cast<float>(p[j]);
+                                band[axis][n][1] = static_cast<float>(ta + k * (q[j] - a));
+                                ++n;
+                            }
+                            bands[axis] = n;
+                        }
+                    }
+                    // v2 takes v1's x and v0's y, v3 the other way
+                    static constexpr int kx[4] = {0, 1, 1, 0}, ky[4] = {0, 0, 1, 1};
+                    for (int i = 0; i < 4; ++i)
+                    {
+                        corner[i][0] = e[0][kx[i]];
+                        corner[i][1] = c[0][kx[i]];
+                        corner[i][2] = e[1][ky[i]];
+                        corner[i][3] = c[1][ky[i]];
+                    }
+                    covered = true;
+                    ++m_coverSprites;
+                    if (empty)
+                        ++m_coverEmpty;
+                }
+            }
+            // the edge bands: a piece per pair of neighbouring band edges on each axis (one colour: v0's corners take
+            // v0's with Gouraud, so only when v0 and v1 have the same one)
+            const bool oneColour = !st.prim.iip || (v0.r == v1.r && v0.g == v1.g && v0.b == v1.b && v0.a == v1.a);
+            // without a texture S and T are not read: one piece covers the same subpixels with the same colour, Z and fog
+            if (covered && !st.prim.tme)
+                ++m_coverPlain;
+            // Nearest filter on a 1x texture: where the coordinates extended linearly to the moved edges (corner[]) pick, at every
+            // subpixel centre of the two edge bands, the texel the bands pick (the one at the first / last pixel centre), one piece
+            // reads the same texels as the pieces. Only at exactly 1 texel per 1x pixel: between the bands the one piece and the
+            // pieces interpolate from different vertices, and with hi - lo a whole number the two bands' centres hold every
+            // subpixel offset of the sprite, so every sample is then 0.05 texel or more from a texel edge (the GPU's
+            // interpolation error is far below that); anything else keeps the bands.
+            bool sameTexels = covered && st.prim.tme && !st.linearFilter && m_textureScale == 1u && bands[0] >= 2 && bands[1] >= 2 && oneColour;
+            for (int axis = 0; axis < 2 && sameTexels; ++axis)
+            {
+                const double unit = st.prim.fst ? 1.0 / 16.0 : static_cast<double>(1u << (axis ? st.context.tex0.th : st.context.tex0.tw));
+                const float *ca = corner[0], *cb = corner[axis ? 2 : 1]; // v0's and v1's end of this axis
+                const double pa = ca[axis * 2], pb = cb[axis * 2], ta = ca[axis * 2 + 1], tb = cb[axis * 2 + 1];
+                const double lo = std::min(pa, pb), hi = std::max(pa, pb), k = (tb - ta) / (pb - pa);
+                const double held[2] = {static_cast<double>(band[axis][0][1]) * unit, static_cast<double>(band[axis][bands[axis] - 1][1]) * unit};
+                const auto clear = [](double v) { const double f = v - std::floor(v); return f >= 0.05 && f <= 0.95; };
+                sameTexels = std::fabs(std::fabs(k * unit) - 1.0) <= 1e-6 && clear(held[0]) && clear(held[1]);
+                for (uint32_t j = 0; sameTexels && 2u * j + 1u < m_scale; ++j) // the centres less than half a pixel from an edge
+                {
+                    const double d = (static_cast<double>(j) + 0.5) / static_cast<double>(m_scale);
+                    const double e0 = (ta + k * (lo + d - pa)) * unit, e1 = (ta + k * (hi - d - pa)) * unit;
+                    sameTexels = clear(e0) && clear(e1) && std::floor(e0) == std::floor(held[0]) && std::floor(e1) == std::floor(held[1]);
+                }
+            }
+            if (sameTexels)
+                ++m_coverSame;
+            if (covered && st.prim.tme && !sameTexels && bands[0] >= 2 && bands[1] >= 2 && oneColour)
+            {
+                uint32_t pieces = 0;
+                for (int i = 0; i + 1 < bands[0]; ++i)
+                    for (int j = 0; j + 1 < bands[1]; ++j)
+                    {
+                        const float q[4][4] = {{band[0][i][0], band[0][i][1], band[1][j][0], band[1][j][1]},
+                                               {band[0][i + 1][0], band[0][i + 1][1], band[1][j][0], band[1][j][1]},
+                                               {band[0][i + 1][0], band[0][i + 1][1], band[1][j + 1][0], band[1][j + 1][1]},
+                                               {band[0][i][0], band[0][i][1], band[1][j + 1][0], band[1][j + 1][1]}};
+                        add(v0, last, q[0]);
+                        add(v0, last, q[1]);
+                        add(v0, last, q[2]);
+                        add(v0, last, q[0]);
+                        add(v0, last, q[2]);
+                        add(v0, last, q[3]);
+                        ++pieces;
+                    }
+                ++m_coverBands;
+                m_coverPieces += pieces;
+                m_stats.triangles += 2 * pieces;
+            }
+            else
+            {
+                add(v0, last, covered ? corner[0] : nullptr);
+                add(v2, last, covered ? corner[1] : nullptr);
+                add(v1, last, covered ? corner[2] : nullptr);
+                add(v0, last, covered ? corner[0] : nullptr);
+                add(v1, last, covered ? corner[2] : nullptr);
+                add(v3, last, covered ? corner[3] : nullptr);
+                m_stats.triangles += 2;
+            }
+            ++m_stats.sprites;
+            ++m_stats.primitives;
+        }
+        else
+        {
+            float corner[3][4]; // sprite cover: x, s, y, t of the three vertices
+            float piece[192][4]; // sprite cover with edge bands: x, s, y, t of the pieces' triangles (3 vertices each)
+            int pieceVertices = 0;
+            bool covered = false;
+            if (m_spriteCover)
+            {
+                // A triangle with its legs on the axes (its vertices on two x and two y values: half of a quad, as full-screen
+                // passes draw them) and flat (Z, fog, Q and with Gouraud the colour the same at the three) goes like a sprite: each
+                // vertex to ceil(e) - 0.5, S and T (U and V with FST) along the triangle's plane. The quad's two halves share
+                // their corners, which move the same (no gap, no overlap); every other triangle stays as it is.
+                const GSVertex &p0 = batch.vertices[0], &p1 = batch.vertices[1], &p2 = batch.vertices[2];
+                const auto two = [](float a, float b, float c) { return (a == b) + (b == c) + (a == c) == 1; };
+                const auto colour = [](const GSVertex &a, const GSVertex &b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
+                if (two(p0.x, p1.x, p2.x) && two(p0.y, p1.y, p2.y) && p0.z == p1.z && p1.z == p2.z && p0.fog == p1.fog && p1.fog == p2.fog &&
+                    (st.prim.fst || (p0.q == p1.q && p1.q == p2.q && p0.q != 0.0f)) && (!st.prim.iip || (colour(p0, p1) && colour(p1, p2))))
+                {
+                    const GSVertex *p[3] = {&p0, &p1, &p2};
+                    double x[3], y[3], s[3], t[3];
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        x[i] = static_cast<double>(p[i]->x - ox);
+                        y[i] = static_cast<double>(p[i]->y - oy);
+                        s[i] = st.prim.fst ? static_cast<double>(p[i]->u) : static_cast<double>(p[i]->s);
+                        t[i] = st.prim.fst ? static_cast<double>(p[i]->v) : static_cast<double>(p[i]->t);
+                    }
+                    const double dx1 = x[1] - x[0], dy1 = y[1] - y[0], dx2 = x[2] - x[0], dy2 = y[2] - y[0], den = dx1 * dy2 - dx2 * dy1;
+                    if (den != 0.0)
+                    {
+                        const double sa = ((s[1] - s[0]) * dy2 - (s[2] - s[0]) * dy1) / den, sb = (dx1 * (s[2] - s[0]) - dx2 * (s[1] - s[0])) / den;
+                        const double ta = ((t[1] - t[0]) * dy2 - (t[2] - t[0]) * dy1) / den, tb = (dx1 * (t[2] - t[0]) - dx2 * (t[1] - t[0])) / den;
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            const double nx = std::ceil(x[i]) - 0.5, ny = std::ceil(y[i]) - 0.5;
+                            corner[i][0] = static_cast<float>(nx);
+                            corner[i][1] = static_cast<float>(s[i] + sa * (nx - x[i]) + sb * (ny - y[i]));
+                            corner[i][2] = static_cast<float>(ny);
+                            corner[i][3] = static_cast<float>(t[i] + ta * (nx - x[i]) + tb * (ny - y[i]));
+                        }
+                        covered = true;
+                        ++m_coverTriangles;
+                        // the edge bands: S and T at the position clamped into [first, last] pixel centre on each axis (the GS's
+                        // outermost samples), the moved triangle cut at those centres into up to 3 x 3 cells
+                        struct Pt
+                        {
+                            double x, y;
+                        };
+                        const Pt tri[3] = {{corner[0][0], corner[0][2]}, {corner[1][0], corner[1][2]}, {corner[2][0], corner[2][2]}};
+                        const double xl = std::min({tri[0].x, tri[1].x, tri[2].x}), xh = std::max({tri[0].x, tri[1].x, tri[2].x});
+                        const double yl = std::min({tri[0].y, tri[1].y, tri[2].y}), yh = std::max({tri[0].y, tri[1].y, tri[2].y});
+                        const double area2 = (tri[1].x - tri[0].x) * (tri[2].y - tri[0].y) - (tri[2].x - tri[0].x) * (tri[1].y - tri[0].y);
+                        if (!st.prim.tme)
+                            ++m_coverPlain; // S and T are not read: the moved triangle in one piece
+                        else if (xl < xh && yl < yh && area2 != 0.0)
+                        {
+                            double gx[4], gy[4];
+                            int nx = 0, ny = 0;
+                            for (double v : {xl, xl + 0.5, xh - 0.5, xh})
+                                if (!nx || v > gx[nx - 1])
+                                    gx[nx++] = v;
+                            for (double v : {yl, yl + 0.5, yh - 0.5, yh})
+                                if (!ny || v > gy[ny - 1])
+                                    gy[ny++] = v;
+                            const auto inside = [&](double px, double py) // on an edge counts
+                            {
+                                for (int e = 0; e < 3; ++e)
+                                {
+                                    const Pt &a = tri[e], &b = tri[(e + 1) % 3];
+                                    if (((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) * area2 < 0.0)
+                                        return false;
+                                }
+                                return true;
+                            };
+                            const auto cut = [&](int e, int axis, double c, Pt &out)
+                            {
+                                Pt a = tri[e], b = tri[(e + 1) % 3];
+                                if (b.x < a.x || (b.x == a.x && b.y < a.y))
+                                    std::swap(a, b); // one order: the same point in every cell
+                                const double pa = axis ? a.y : a.x, pb = axis ? b.y : b.x;
+                                if (pa == pb || c < std::min(pa, pb) || c > std::max(pa, pb))
+                                    return false;
+                                const double u = (c - pa) / (pb - pa);
+                                out = axis ? Pt{a.x + u * (b.x - a.x), c} : Pt{c, a.y + u * (b.y - a.y)};
+                                return true;
+                            };
+                            bool full = false;
+                            for (int i = 0; i + 1 < nx && !full; ++i)
+                                for (int j = 0; j + 1 < ny && !full; ++j)
+                                {
+                                    const double X0 = gx[i], X1 = gx[i + 1], Y0 = gy[j], Y1 = gy[j + 1];
+                                    Pt poly[16];
+                                    int n = 0;
+                                    const auto put = [&](const Pt &p)
+                                    {
+                                        if (p.x < X0 || p.x > X1 || p.y < Y0 || p.y > Y1)
+                                            return;
+                                        for (int k = 0; k < n; ++k)
+                                            if (poly[k].x == p.x && poly[k].y == p.y)
+                                                return;
+                                        if (n < 16)
+                                            poly[n++] = p;
+                                    };
+                                    for (const Pt &p : tri)
+                                        put(p);
+                                    for (const Pt &p : {Pt{X0, Y0}, Pt{X1, Y0}, Pt{X1, Y1}, Pt{X0, Y1}})
+                                        if (inside(p.x, p.y))
+                                            put(p);
+                                    for (int e = 0; e < 3; ++e)
+                                        for (int axis = 0; axis < 2; ++axis)
+                                            for (double c : {axis ? Y0 : X0, axis ? Y1 : X1})
+                                            {
+                                                Pt p;
+                                                if (cut(e, axis, c, p))
+                                                    put(p);
+                                            }
+                                    if (n < 3)
+                                        continue;
+                                    double mx = 0.0, my = 0.0;
+                                    for (int k = 0; k < n; ++k)
+                                    {
+                                        mx += poly[k].x;
+                                        my += poly[k].y;
+                                    }
+                                    mx /= n;
+                                    my /= n;
+                                    // the order of atan2(y - my, x - mx) without the call: the half plane first ((-pi, 0) below the
+                                    // centre, 0 right of it, (0, pi) above, pi left), then the cross product's sign
+                                    std::sort(poly, poly + n, [&](const Pt &a, const Pt &b) {
+                                        const double ax = a.x - mx, ay = a.y - my, bx = b.x - mx, by = b.y - my;
+                                        const int ha = ay < 0.0 ? 0 : ay > 0.0 ? 2 : ax < 0.0 ? 3 : 1, hb = by < 0.0 ? 0 : by > 0.0 ? 2 : bx < 0.0 ? 3 : 1;
+                                        if (ha != hb)
+                                            return ha < hb;
+                                        return (ha == 0 || ha == 2) && ax * by - ay * bx > 0.0;
+                                    });
+                                    for (int k = 1; k + 1 < n; ++k)
+                                    {
+                                        const Pt *f[3] = {&poly[0], &poly[k], &poly[k + 1]};
+                                        if ((f[1]->x - f[0]->x) * (f[2]->y - f[0]->y) == (f[2]->x - f[0]->x) * (f[1]->y - f[0]->y))
+                                            continue; // no area
+                                        if (pieceVertices + 3 > 192)
+                                        {
+                                            full = true; // cannot happen (9 cells, 7 corners each); the triangle goes out as rev2's
+                                            break;
+                                        }
+                                        for (const Pt *p : f)
+                                        {
+                                            const double px = std::clamp(p->x, xl + 0.5, xh - 0.5), py = std::clamp(p->y, yl + 0.5, yh - 0.5);
+                                            float *o = piece[pieceVertices++];
+                                            o[0] = static_cast<float>(p->x);
+                                            o[1] = static_cast<float>(s[0] + sa * (px - x[0]) + sb * (py - y[0]));
+                                            o[2] = static_cast<float>(p->y);
+                                            o[3] = static_cast<float>(t[0] + ta * (px - x[0]) + tb * (py - y[0]));
+                                        }
+                                    }
+                                }
+                            if (full)
+                                pieceVertices = 0;
+                            else
+                            {
+                                ++m_coverBands;
+                                m_coverPieces += static_cast<uint64_t>(pieceVertices / 3);
+                            }
+                        }
+                    }
+                }
+            }
+            if (pieceVertices)
+            {
+                for (int k = 0; k < pieceVertices; ++k)
+                    add(batch.vertices[0], batch.vertices[2], piece[k]);
+                m_stats.triangles += static_cast<uint64_t>(pieceVertices / 3);
+            }
+            else
+            {
+                add(batch.vertices[0], batch.vertices[2], covered ? corner[0] : nullptr);
+                add(batch.vertices[1], batch.vertices[2], covered ? corner[1] : nullptr);
+                add(batch.vertices[2], batch.vertices[2], covered ? corner[2] : nullptr);
+                ++m_stats.triangles;
+            }
+            ++m_stats.primitives;
+        }
+    }
+
+    bool GSRenderer::feedbackClean(const GSPrimitiveBatch &batch, bool sprite) const
+    {
+        if (m_feedbackDrawn[0] > m_feedbackDrawn[2])
+            return true; // nothing drawn since the texture was made
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        const int32_t w = static_cast<int32_t>(st.textureWidth), h = static_cast<int32_t>(st.textureHeight);
+        // The texel coordinates (before the wrap) its pixels can sample, as gs_draw.hlsl's sampleTexture makes them:
+        // U/V in 1/16 texels; S/T over Q (screen-linear S, T, Q: between the vertices' S/Q, T/Q while every Q has the same
+        // sign; a sprite's S/Q, T/Q go linearly from one vertex's to the other's).
+        float u0 = INFINITY, v0 = INFINITY, u1 = -INFINITY, v1 = -INFINITY;
+        const bool positive = batch.vertices[0].q > 0.0f;
+        for (uint32_t i = 0; i < batch.vertexCount; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            float u, t;
+            if (st.prim.fst)
+            {
+                u = v.u / 16.0f;
+                t = v.v / 16.0f;
+            }
+            else
+            {
+                if (!(std::fabs(v.q) > 1.0e-6f) || (!sprite && (v.q > 0.0f) != positive))
+                    return false;
+                u = v.s / v.q * static_cast<float>(w);
+                t = v.t / v.q * static_cast<float>(h);
+            }
+            if (!(std::fabs(u) < 65536.0f) || !(std::fabs(t) < 65536.0f))
+                return false;
+            u0 = std::min(u0, u);
+            u1 = std::max(u1, u);
+            v0 = std::min(v0, t);
+            v1 = std::max(v1, t);
+        }
+        // Nearest takes int(uv), bilinear floor(uv - 0.5) and the texel after it: two texels of margin each way.
+        int32_t r[4] = {static_cast<int32_t>(std::floor(u0)) - 2, static_cast<int32_t>(std::floor(v0)) - 2,
+                        static_cast<int32_t>(std::floor(u1)) + 2, static_cast<int32_t>(std::floor(v1)) + 2};
+        // Then the wrap mode (inclusive bounds; every mode keeps their order).
+        const auto wrap = [](int32_t &lo, int32_t &hi, uint32_t mode, int32_t rmin, int32_t rmax, int32_t size)
+        {
+            switch (mode)
+            {
+            case 0u: // REPEAT
+                if (lo < 0 || hi >= size)
+                {
+                    lo = 0;
+                    hi = size - 1;
+                }
+                return true;
+            case 1u: // CLAMP
+                lo = std::clamp(lo, 0, size - 1);
+                hi = std::clamp(hi, 0, size - 1);
+                return true;
+            case 2u: // REGION_CLAMP
+                if (rmin > rmax)
+                    return false;
+                lo = std::clamp(lo, rmin, rmax);
+                hi = std::clamp(hi, rmin, rmax);
+                return true;
+            default: // REGION_REPEAT: (c & MINU) | MAXU
+                lo = rmax;
+                hi = rmin | rmax;
+                return true;
+            }
+        };
+        if (!wrap(r[0], r[2], static_cast<uint32_t>(c.clamp & 3u), static_cast<int32_t>((c.clamp >> 4) & 0x3FFu),
+                  static_cast<int32_t>((c.clamp >> 14) & 0x3FFu), w) ||
+            !wrap(r[1], r[3], static_cast<uint32_t>((c.clamp >> 2) & 3u), static_cast<int32_t>((c.clamp >> 24) & 0x3FFu),
+                  static_cast<int32_t>((c.clamp >> 34) & 0x3FFu), h))
+            return false;
+        // Only texels copied from the target (the others come from GS memory, where the draws do not go).
+        const Rect &a = m_source.area;
+        if (r[0] < a.x0 || r[1] < a.y0 || r[2] >= a.x1 || r[3] >= a.y1)
+            return false;
+        // In target pixels: they must miss everything drawn since the copy.
+        const int32_t dx = static_cast<int32_t>(m_source.x) - a.x0, dy = static_cast<int32_t>(m_source.y) - a.y0;
+        return r[2] + dx < m_feedbackDrawn[0] || r[0] + dx > m_feedbackDrawn[2] || r[3] + dy < m_feedbackDrawn[1] ||
+               r[1] + dy > m_feedbackDrawn[3];
+    }
+
+    const Texture *GSRenderer::texture(const GSDrawState &st)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        const GSTex0Reg &t = st.context.tex0;
+        const uint32_t w = st.textureWidth, h = st.textureHeight;
+        m_textureScale = 1u; // scale-native: the returned texture's CachedTexture::scale (1 on every other path)
+        m_textureFromTarget = false;
+        // prepareTexture's sources (n4-b b7: up to kTexelSources, in GS memory order).
+        std::array<TexelSource, kTexelSources> parts{};
+        uint32_t partCount = 0;
+        if (m_source.target)
+        {
+            parts[partCount++] = m_source;
+            for (uint32_t i = 0; i < m_moreCount; ++i)
+                parts[partCount++] = m_moreSources[i];
+        }
+        std::bitset<512> own;
+        for (uint32_t i = 0; i < partCount; ++i)
+        {
+            if (!refresh(*parts[i].target)) // pages written through GS memory since: into the target first
+                return nullptr;
+            own |= parts[i].target->pages;
+        }
+        Target *const source = partCount ? parts[0].target : nullptr;
+        // The write count of its pages: a transfer or a target copied back may have changed the texels.
+        const std::bitset<512> pages = GSMemory::pagesOf(t.psm, t.tbp0, t.tbw, 0, 0, w, h);
+        const uint64_t version = m_memory.version(pages);
+        // The key leaves out that write count and the source target's version: a texture whose texels changed is
+        // filled again in place, not made and freed again (a render-to-texture pass changes it every field).
+        std::vector<uint64_t> key = {t.tbp0, t.tbw, t.psm, w, h, t.cpsm, t.csm, t.csa, m_memory.paletteHash(t)};
+        m_stats.paletteHashes = m_memory.paletteHashes();
+        m_stats.paletteHits = m_memory.paletteHashHits();
+        m_stats.clutHashHits = m_memory.clutHashHits();
+        if (t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S || isIndexedPsm(t.psm))
+            key.push_back(st.texa.ta0 | (st.texa.ta1 << 8) | (st.texa.aem ? 0x10000u : 0u));
+        if (partCount && !m_texelSources)
+            key.push_back(source->id); // made from the target on the GPU
+        else if (partCount)
+        {
+            // n4-b b7: by the targets' places, not their ids (a target made again each field keeps its textures).
+            key.push_back(0x8000000000000000ull | partCount);
+            for (uint32_t i = 0; i < partCount; ++i)
+                key.push_back(parts[i].target->block);
+        }
+        // From GS memory, unless the targets cover all of it (their drawn pages are not in GS memory then) or only the
+        // targets changed since the texture was filled from them and it. The rows no target covers across the texture
+        // are decoded (bands; b7: on the GPU only those, the targets' texels copied over them after).
+        std::array<Rect, kTexelSources + 1> bands{};
+        uint32_t bandCount = 0;
+        {
+            std::array<std::pair<int32_t, int32_t>, kTexelSources> rows{};
+            uint32_t full = 0;
+            for (uint32_t i = 0; i < partCount; ++i)
+                if (parts[i].area.x0 == 0 && parts[i].area.x1 == static_cast<int32_t>(w))
+                    rows[full++] = {parts[i].area.y0, parts[i].area.y1};
+            std::sort(rows.begin(), rows.begin() + full);
+            int32_t y = 0;
+            for (uint32_t i = 0; i < full; ++i)
+            {
+                if (rows[i].first > y)
+                    bands[bandCount++] = Rect{0, y, static_cast<int32_t>(w), rows[i].first};
+                y = std::max(y, rows[i].second);
+            }
+            if (y < static_cast<int32_t>(h))
+                bands[bandCount++] = Rect{0, y, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+        }
+        if (!m_texelSources && bandCount != 0) // off: all of it, as before b7
+        {
+            bands[0] = Rect{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+            bandCount = 1;
+        }
+        // scale-native: made at the targets' scale (its own key: a draw that cannot read it scaled gets the 1x one).
+        const uint32_t wms = static_cast<uint32_t>(st.context.clamp & 3u), wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3u);
+        bool scaled = m_rtScale && partCount && !isIndexedPsm(t.psm) && wms != 3u && wmt != 3u;
+        bool mean = false;
+        if (scaled && m_bloomShape >= kBloomReduce && m_bloomShape <= kBloomHalfTexel) // bloom-native: the targets' centre samples
+        {
+            scaled = false;
+            mean = m_bloomMean; // bloom-even: the mean of their 2x2 centre samples, its own key (another draw's 1x texture has the centre sample)
+            ++m_bloomDraws;
+        }
+        if (mean)
+            key.push_back(0x2000000000000000ull | m_scale);
+        if (scaled)
+            key.push_back(0x4000000000000000ull | m_scale);
+        auto found = m_textures.find(key);
+        if (scaled && found == m_textures.end())
+        {
+            size_t held = 0;
+            for (const auto &[k, c] : m_textures)
+                held += c.scale > 1u ? c.bytes : 0u;
+            if (held + static_cast<size_t>(w) * h * 4u * m_scale * m_scale > kScaledBudget)
+            {
+                scaled = false; // past the budget: at 1x, as without the knob
+                ++m_scaledFallback;
+                key.pop_back();
+                found = m_textures.find(key);
+            }
+        }
+        const bool known = found != m_textures.end();
+        const auto sameRect = [](const Rect &a, const Rect &b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1; };
+        bool sameArea = known && found->second.partCount == partCount;
+        bool sameParts = sameArea;
+        for (uint32_t i = 0; sameArea && i < partCount; ++i)
+        {
+            const CachedTexture::Part &had = found->second.parts[i];
+            sameArea = sameRect(had.area, parts[i].area);
+            sameParts = sameParts && had.id == parts[i].target->id && had.version == parts[i].target->version;
+        }
+        sameParts = sameParts && sameArea;
+        if (known && sameParts && found->second.version == version)
+        {
+            ++m_stats.textureHits;
+            found->second.used = m_field;
+            m_textureScale = m_rtScale ? found->second.scale : 1u;
+            m_textureFromTarget = found->second.fromTarget;
+            if (g_drawTrace.on)
+                traceTextureInfo(st, parts, partCount, wms, wmt, found->second.scale, true, false, false, 0u, found->second.storage, false);
+            return found->second.texture.get();
+        }
+        // Stats::copyWhy: no texture yet / the source drew since / another area / GS memory newer.
+        const uint32_t copyWhy = !known ? 0u : !sameArea ? 2u : found->second.version != version ? 3u : 1u;
+        const uint32_t decodeWhy = !known ? 0u : found->second.version != version ? 1u : 2u; // Stats::decodeWhy
+        uint32_t memoryBy = 0; // GS memory newer: what wrote its newest page (Stats::decodeMemoryBy)
+        if (decodeWhy == 1u)
+        {
+            uint64_t newest = 0;
+            for (uint32_t page = 0; page < 512u; ++page)
+                if (pages[page] && m_memory.pageVersion(page) > newest)
+                {
+                    newest = m_memory.pageVersion(page);
+                    memoryBy = m_memory.pageBy(page);
+                }
+        }
+        uint64_t untimed = 0;
+        Timer timer{m_mirror ? untimed : m_stats.decodeMicros}; // mirror mode: the CPU decode alone
+        const bool whole = partCount && bandCount == 0;
+        const bool decode = !whole && !(known && sameArea && found->second.decoded && found->second.version == version);
+        // Mirror mode: decoded on the GPU from its copy of GS memory (into a texture made for it), else on the CPU.
+        // scale-native: the rows no target covers are decoded at the scale too: on the GPU (each texel scale x scale) where
+        // the 1x texture would be, else on the CPU and written at the scale (writeBands). A CPU decode in mirror mode
+        // needs GS memory read back from the GPU (a full GPU wait per texture): the per-field cost of PC packet-scale-1118.
+        const bool gpu = decode && gpuDecode(st) && (!known || found->second.storage);
+        std::vector<uint32_t> texels;
+        if (decode && !gpu)
+        {
+            // prepareTexture fetched the pages for a CPU decode; a cached texture the GPU cannot write needs them too.
+            if (m_mirror && !fetch(pages & ~own, FetchTexture))
+                return nullptr;
+            Timer cpu{m_mirror ? m_stats.decodeMicros : untimed};
+            if (!m_memory.decodeTexture(t, st.texa, w, h, texels))
+                ++m_stats.inexact[TextureFormat];
+            if (onTextureDecoded)
+                onTextureDecoded(st, texels, w, h);
+        }
+        // 1x: the whole texture from the decode; scaled: each band (rows no target part covers) up to the scale, the
+        // parts' copies below fill the rest.
+        const auto writeBands = [&](Texture &into) {
+            const int32_t S = scaled ? static_cast<int32_t>(m_scale) : 1;
+            const uint32_t n = scaled ? bandCount : 1u;
+            for (uint32_t i = 0; i < n; ++i)
+            {
+                const Rect band = scaled ? bands[i] : Rect{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)};
+                if (!m_device.writeTarget(into, Rect{0, band.y0 * S, static_cast<int32_t>(w) * S, band.y1 * S}, static_cast<uint32_t>(S),
+                                          texels.data() + static_cast<size_t>(band.y0) * w))
+                {
+                    m_error = m_device.error();
+                    return false;
+                }
+            }
+            return true;
+        };
+        Texture *texture = nullptr;
+        if (known)
+        {
+            // In order: the draws before read the old texels (or a spare takes the new ones while kept draws read them).
+            texture = refillTexture(found->second, !texels.empty() || gpu || whole);
+            if (!texture)
+                return nullptr;
+            if (!texels.empty() && !writeBands(*texture))
+                return nullptr;
+        }
+        else
+        {
+            const bool storage = source != nullptr || m_mirror;
+            const uint32_t ts = scaled ? m_scale : 1u;
+            auto created = m_device.createTexture(w * ts, h * ts, texels.empty() || scaled ? nullptr : texels.data(), storage);
+            if (!created)
+            {
+                m_error = m_device.error();
+                return nullptr;
+            }
+            texture = created.get();
+            CachedTexture &slot = m_textures[key];
+            slot.texture = std::move(created);
+            slot.bytes = static_cast<size_t>(w) * h * 4u * ts * ts;
+            slot.storage = storage;
+            slot.scale = ts;
+            m_textureBytes += slot.bytes;
+            found = m_textures.find(key);
+            if (scaled && !texels.empty() && !writeBands(*texture))
+                return nullptr;
+            if (scaled)
+            {
+                ++m_scaledMade;
+                size_t held = 0;
+                for (const auto &[k, c] : m_textures)
+                    held += c.scale > 1u ? c.bytes : 0u;
+                m_scaledPeak = std::max(m_scaledPeak, held);
+            }
+        }
+        if (gpu)
+        {
+            closeUnless(EndDecode, nullptr); // not a texture the kept draws read (refillTexture)
+            if (!uploadMirror(pages))
+                return nullptr;
+            Timer gpuTimer{m_stats.mirrorMicros};
+            GsMemoryOp op;
+            op.kind = GsMemoryOp::Decode;
+            op.image = texture;
+            GsMemoryConstants &k = op.constants;
+            k.block = t.tbp0;
+            k.bw = t.tbw;
+            k.psm = t.psm;
+            k.flags = static_cast<uint32_t>(st.texa.ta0) | static_cast<uint32_t>(st.texa.ta1) << 8 | (st.texa.aem ? 1u << 16 : 0u);
+            k.height = h;
+            k.scale = scaled ? m_scale : 1u;
+            if (isIndexedPsm(t.psm))
+            {
+                // The CLUT entries (TEXA applied) as decodeTexture takes them.
+                std::array<uint32_t, 256> palette{};
+                const uint32_t entries = t.psm == GS_PSM_T8 || t.psm == GS_PSM_T8H ? 256u : 16u;
+                for (uint32_t i = 0; i < entries; ++i)
+                    palette[i] = m_memory.clutEntry(st.texa, i, t);
+                const GsMemoryRange range{kGsMemoryPalette, entries * 4u, palette.data()};
+                if (!m_device.gsMemoryWrite(&range, 1))
+                {
+                    m_error = m_device.error();
+                    return nullptr;
+                }
+            }
+            for (uint32_t i = 0; i < bandCount; ++i)
+            {
+                const Rect &band = bands[i];
+                k.origin[0] = static_cast<uint32_t>(band.x0);
+                k.origin[1] = static_cast<uint32_t>(band.y0);
+                k.size[0] = static_cast<uint32_t>(band.x1 - band.x0);
+                k.size[1] = static_cast<uint32_t>(band.y1 - band.y0);
+                if (!m_device.gsMemoryOp(op))
+                {
+                    m_error = m_device.error();
+                    return nullptr;
+                }
+                m_stats.decodeTexels += static_cast<uint64_t>(k.size[0]) * k.size[1];
+            }
+            ++m_stats.gpuDecodes;
+            ++m_stats.decodeWhy[decodeWhy];
+            if (decodeWhy == 1u)
+                ++m_stats.decodeMemoryBy[memoryBy & 3u];
+        }
+        if (partCount)
+        {
+            const int32_t S = static_cast<int32_t>(m_scale);
+            for (uint32_t i = 0; i < partCount; ++i)
+            {
+                const TexelSource &part = parts[i];
+                closeUnless(EndCopy, part.target); // after the draws into the target, before the draw that reads it
+                // scale-native: every target pixel of the area (scale 1 over area * S), else its centre samples.
+                const Rect area = scaled ? Rect{part.area.x0 * S, part.area.y0 * S, part.area.x1 * S, part.area.y1 * S} : part.area;
+                TargetTexels how = part.how;
+                how.mean = mean;
+                if (!m_device.copyTargetToTexture(*texture, area, *part.target->texture, static_cast<int32_t>(part.x) * S,
+                                                  static_cast<int32_t>(part.y) * S, scaled ? 1u : m_scale, how))
+                {
+                    m_error = m_device.error();
+                    return nullptr;
+                }
+                part.target->used = m_field;
+                m_stats.copyFeedback += part.target == m_color ? 1u : 0u;
+                m_stats.copyTexels += static_cast<uint64_t>(part.area.x1 - part.area.x0) * static_cast<uint64_t>(part.area.y1 - part.area.y0);
+            }
+            ++m_stats.gpuTextures;
+            ++m_stats.copyWhy[copyWhy];
+            m_stats.copyWhole += whole ? 1u : 0u;
+        }
+        ++m_stats.textures;
+        CachedTexture &slot = found->second;
+        slot.used = m_field;
+        slot.pages = pages;
+        slot.version = version;
+        slot.partCount = partCount;
+        for (uint32_t i = 0; i < kTexelSources; ++i)
+            slot.parts[i] = i < partCount ? CachedTexture::Part{parts[i].target->id, parts[i].target->version, parts[i].area} : CachedTexture::Part{};
+        slot.decoded = !whole;
+        m_textureScale = m_rtScale ? slot.scale : 1u;
+        // anisotropy: made from targets, or decoded from pages a draw was the last to write.
+        slot.fromTarget = partCount != 0;
+        if (m_anisotropy)
+            for (uint32_t page = 0; page < 512u && !slot.fromTarget; ++page)
+                slot.fromTarget = pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu;
+        m_textureFromTarget = slot.fromTarget;
+        if (g_drawTrace.on)
+            traceTextureInfo(st, parts, partCount, wms, wmt, slot.scale, false, gpu, decode && !gpu, bandCount, slot.storage, whole);
+        return texture;
+    }
+
+    void GSRenderer::textureFlush()
+    {
+        flush();
+        m_haveState = false;
+        m_feedback = false;
+    }
+
+    void GSRenderer::clear(const GSContext &context, uint32_t rgba)
+    {
+        GSPrimitiveBatch b{};
+        b.state.context = context;
+        b.state.context.zbuf.zmask = true;
+        b.state.context.test = 1ull << 16 | 1ull << 17; // ZTE, ZTST always
+        b.state.context.frame.fbmsk = context.frame.fbmsk;
+        b.state.prim.type = GS_PRIM_SPRITE;
+        b.state.colclamp = 1;
+        b.vertexCount = 2;
+        const float ox = context.xyoffset.ofx / 16.0f, oy = context.xyoffset.ofy / 16.0f;
+        b.vertices[0].x = context.scissor.x0 + ox;
+        b.vertices[0].y = context.scissor.y0 + oy;
+        b.vertices[1].x = context.scissor.x1 + 1.0f + ox;
+        b.vertices[1].y = context.scissor.y1 + 1.0f + oy;
+        for (GSVertex &v : b.vertices)
+        {
+            v.r = rgba & 0xFFu;
+            v.g = (rgba >> 8) & 0xFFu;
+            v.b = (rgba >> 16) & 0xFFu;
+            v.a = rgba >> 24;
+        }
+        submit(b);
+    }
+
+    void GSRenderer::loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        if (tex0.cld != 0 && isIndexedPsm(tex0.psm))
+        {
+            // The CLUT's source in GS memory: 16 x 16 (or 8 x 2) entries at CBP, or one CSM2 row at (COU * 16, COV).
+            std::bitset<512> pages;
+            if (tex0.csm == 0)
+            {
+                m_syncReason = "a CLUT load";
+                pages = GSMemory::pagesOf(tex0.cpsm, tex0.cbp, 1, 0, 0, 16, 16);
+            }
+            else
+            {
+                m_syncReason = "a CLUT load (CSM2)";
+                pages = GSMemory::pagesOf(GS_PSM_CT16, tex0.cbp, texclut.cbw, texclut.cou * 16u, texclut.cov, 256, 1);
+            }
+            if (syncTargets(pages) && m_mirror)
+            {
+                // n4-2: with masked writes a CLUT upload into a page the GPU drew leaves the page stale; the load
+                // right after it read the whole page back (a wait for the GPU) for texels the CPU had just written.
+                const std::bitset<512> stale = pages & m_cpuStale;
+                GSMemory::ClutSource source = GSMemory::ClutSource::Stale;
+                if (m_maskedWrite && m_clutFromCpu && stale.any())
+                    source = m_memory.clutSource(tex0, texclut, stale);
+                if (source == GSMemory::ClutSource::Stale)
+                    fetch(pages, FetchTexture);
+                else
+                {
+                    ++(source == GSMemory::ClutSource::Written ? m_stats.clutCpuLoads : m_stats.clutNoLoads);
+                    if (m_clutVerify && source == GSMemory::ClutSource::Written && !clutMatchesGpu(tex0, texclut, stale))
+                        ++m_stats.clutCpuMismatches;
+                }
+            }
+        }
+        m_memory.loadClut(tex0, texclut);
+        m_stats.clutLoads = m_memory.clutLoads();
+        m_stats.clutSame = m_memory.clutLoadsSame();
+        m_stats.clutReplays = m_memory.clutReplays();
+    }
+
+    void GSRenderer::beginTransfer(const GSTransferCommand &command)
+    {
+        const GSBitBltBuf &b = command.bitbltbuf;
+        const GSTrxPos &p = command.trxpos;
+        const GSTrxReg &r = command.trxreg;
+        m_transferPages.reset();
+        if (command.direction == 2u)
+        {
+            m_syncReason = "a transfer's source";
+            syncPages(GSMemory::pagesOf(b.spsm, b.sbp, b.sbw, p.ssax, p.ssay, r.rrw, r.rrh));
+        }
+        if (command.direction == 0u || command.direction == 2u)
+        {
+            m_transferPages = GSMemory::pagesOf(b.dpsm, b.dbp, b.dbw, p.dsax, p.dsay, r.rrw, r.rrh);
+            writePages(m_transferPages);
+        }
+        m_memory.beginTransfer(command);
+        if (command.direction == 2u)
+            m_transferPages.reset(); // copied at once
+    }
+
+    void GSRenderer::upload(const uint8_t *data, size_t bytes)
+    {
+        // Draws between the pieces of a transfer may have drawn there again (and refreshed the pages).
+        if (m_transferPages.any())
+            writePages(m_transferPages);
+        m_memory.upload(data, bytes);
+        m_stats.memoryWrites = m_memory.writes();
+        m_stats.unchangedWrites = m_memory.unchangedWrites();
+        m_stats.fastPixels = m_memory.fastUploadPixels();
+        m_stats.spanGroups = m_memory.uploadSpanGroups();
+    }
+
+    void GSRenderer::writeVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
+    {
+        writePages(GSMemory::pagesOf(psm, block, bw, x, y, 1, 1));
+        m_memory.write(psm, block, bw, x, y, value);
+        m_stats.memoryWrites = m_memory.writes();
+        m_stats.unchangedWrites = m_memory.unchangedWrites();
+    }
+
+    bool GSRenderer::localToHost(const GSTransferCommand &command, std::vector<uint8_t> &out)
+    {
+        out.clear();
+        const GSBitBltBuf &b = command.bitbltbuf;
+        const GSTrxPos &p = command.trxpos;
+        const uint32_t rrw = command.trxreg.rrw, rrh = command.trxreg.rrh, sbw = std::max<uint32_t>(b.sbw, 1u);
+        if (rrw == 0u || rrh == 0u)
+            return m_error.empty();
+        m_syncReason = "a local-to-host transfer";
+        syncPages(GSMemory::pagesOf(b.spsm, b.sbp, sbw, p.ssax, p.ssay, rrw, rrh));
+        if (!m_error.empty())
+            return false;
+        uint32_t bpp = 32;
+        switch (b.spsm)
+        {
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+            bpp = 24;
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            bpp = 16;
+            break;
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+            bpp = 8;
+            break;
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            bpp = 4;
+            break;
+        default:
+            break;
+        }
+        const uint32_t total = rrw * rrh;
+        out.reserve((static_cast<size_t>(total) * bpp + 7u) / 8u);
+        const auto at = [&](uint32_t pixel) { return m_memory.read(b.spsm, b.sbp, sbw, pixel % rrw + p.ssax, pixel / rrw + p.ssay); };
+        for (uint32_t pixel = 0; pixel < total; ++pixel)
+        {
+            const uint32_t v = at(pixel);
+            if (bpp == 4u)
+            {
+                if ((pixel & 1u) == 0u)
+                    out.push_back(static_cast<uint8_t>((v & 0x0Fu) | (pixel + 1u < total ? (at(pixel + 1u) & 0x0Fu) << 4u : 0u)));
+                continue;
+            }
+            for (uint32_t i = 0; i < bpp / 8u; ++i)
+                out.push_back(static_cast<uint8_t>(v >> (8u * i)));
+        }
+        return true;
+    }
+
+    bool GSRenderer::readVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t &value)
+    {
+        m_syncReason = "a VRAM read";
+        syncPages(GSMemory::pagesOf(psm, block, bw, x, y, 1, 1));
+        value = m_memory.read(psm, block, bw, x, y);
+        return m_error.empty();
+    }
+
+    std::vector<GSRenderer::TargetInfo> GSRenderer::targetInfo() const
+    {
+        std::vector<TargetInfo> out;
+        for (const auto &t : m_targets)
+            out.push_back(TargetInfo{t->block, t->bw, t->width, t->height, t->psm, t->depth});
+        return out;
+    }
+
+    bool GSRenderer::syncAll()
+    {
+        m_syncReason = "a read of all of GS memory";
+        syncPages(std::bitset<512>{}.set());
+        return m_error.empty();
+    }
+
+    bool GSRenderer::rescue()
+    {
+        if (!m_device.error().empty())
+            return false;
+        const std::string why = std::move(m_error);
+        m_error.clear();
+        m_syncReason = "the CPU GS taking over";
+        syncPages(std::bitset<512>{}.set());
+        const bool ok = m_error.empty();
+        m_error = why;
+        return ok;
+    }
+
+    void GSRenderer::reset(bool fetchFirst)
+    {
+        close(EndFrame);
+        // GSMemory has all of GS memory again first (its new contents usually follow: GSMemory::load makes every page
+        // newer than the GPU's copy). Not when the caller loads all of GSMemory next: that read-back is wasted.
+        if (fetchFirst && m_mirror && m_error.empty())
+        {
+            m_syncReason = "a reset";
+            fetch(m_cpuStale, FetchRead);
+        }
+        m_cpuStale.reset();
+        m_memory.releaseWrites(std::bitset<512>().set());
+        m_gpuPages.reset();
+        m_color = m_depth = nullptr;
+        m_yOffset = 0;
+        m_source = {};
+        m_moreCount = 0;
+        m_targets.clear();
+        m_heights.clear();
+        m_textures.clear();
+        m_textureBytes = 0;
+        m_haveState = false;
+        m_texture = nullptr;
+        m_feedback = false;
+        m_feedbackColor = false;
+        m_transferPages.reset();
+    }
+
+    bool GSRenderer::end()
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        close(EndFrame);
+        m_haveState = false;
+        return m_error.empty();
+    }
+
+    bool GSRenderer::readFrame(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, std::vector<uint32_t> &pixels, uint32_t &width,
+                               uint32_t &height)
+    {
+        bw = std::max<uint32_t>(bw, 1u);
+        uint32_t offset = 0;
+        Target *t = findView(block, bw, targetFormat(psm), false, offset);
+        // Other targets on the frame buffer's pages (below this one, another format): their contents into GSMemory.
+        std::bitset<512> pages = GSMemory::pagesOf(psm, block, bw, 0, 0, bw * 64u, std::max(rows, 1u));
+        if (t)
+            pages &= ~t->pages;
+        m_syncReason = "a frame shown";
+        {
+            Timer timer{m_stats.frameSyncMicros};
+            syncPages(pages);
+        }
+        const bool reloaded = t && t->stale.any();
+        if (!t || !refresh(*t))
+            return false;
+        close(EndFrame);
+        if (m_debugLines != 0)
+        {
+            --m_debugLines;
+            std::fprintf(stderr, "[gs] native frame shown: frame %x bw %u psm %x, target %llu version %llu%s, field %llu (read back)\n", block >> 5,
+                         bw, psm, static_cast<unsigned long long>(t->id), static_cast<unsigned long long>(t->version),
+                         reloaded ? ", pages reloaded from GS memory" : "", static_cast<unsigned long long>(m_field));
+        }
+        // From the frame buffer's first row (a view inside the target: `offset` rows down).
+        const int32_t S = static_cast<int32_t>(m_scale);
+        const uint64_t waited = m_device.counters().waitMicros;
+        bool ok;
+        {
+            Timer timer{m_stats.frameReadMicros};
+            ok = m_device.readback(*t->texture,
+                                   Rect{0, static_cast<int32_t>(offset) * S, static_cast<int32_t>(t->width) * S, static_cast<int32_t>(t->height) * S},
+                                   m_frameBytes);
+        }
+        m_stats.frameWaitMicros += m_device.counters().waitMicros - waited;
+        if (!ok)
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        t->used = m_field;
+        width = t->width;
+        height = t->height - offset;
+        pixels.resize(m_frameBytes.size() / 4);
+        std::memcpy(pixels.data(), m_frameBytes.data(), pixels.size() * 4);
+        return true;
+    }
+
+    bool GSRenderer::frameTarget(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, Texture *&texture, uint32_t &originRows,
+                                 uint32_t &width, uint32_t &height)
+    {
+        bw = std::max<uint32_t>(bw, 1u);
+        uint32_t offset = 0;
+        m_frameMiss = "no view";
+        Target *t = findView(block, bw, targetFormat(psm), false, offset);
+        if (!t)
+            return false;
+        std::bitset<512> pages = GSMemory::pagesOf(psm, block, bw, 0, 0, bw * 64u, std::max(rows, 1u)) & ~t->pages;
+        m_syncReason = "a frame shown";
+        {
+            Timer timer{m_stats.frameSyncMicros};
+            syncPages(pages, FetchRead, false); // the CPU does not read the frame: no copy to it
+        }
+        const bool reloaded = t->stale.any();
+        m_frameMiss = "error";
+        if (!m_error.empty())
+            return false;
+        m_frameMiss = "refresh";
+        if (!refresh(*t))
+            return false;
+        m_frameMiss = "";
+        close(EndFrame);
+        if (m_debugLines != 0)
+        {
+            --m_debugLines;
+            std::fprintf(stderr, "[gs] native frame shown: frame %x bw %u psm %x, target %llu version %llu%s, field %llu\n", block >> 5, bw, psm,
+                         static_cast<unsigned long long>(t->id), static_cast<unsigned long long>(t->version),
+                         reloaded ? ", pages reloaded from GS memory" : "", static_cast<unsigned long long>(m_field));
+        }
+        t->used = m_field;
+        texture = t->texture.get();
+        originRows = offset * m_scale;
+        width = t->width;
+        height = t->height - offset;
+        return true;
+    }
+
+    void GSRenderer::trim()
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
+        ++m_field;
+        close(EndOther);
+        m_haveState = false; // its texture may go
+        m_texture = nullptr;
+        // Textures changed in place keep their key (texture()); unused ones go after kTextureFields fields, and one made
+        // from a target that went at once (its key can never be found again).
+        for (auto it = m_textures.begin(); it != m_textures.end();)
+        {
+            const CachedTexture &c = it->second;
+            const bool sourceGone = !m_texelSources && c.partCount != 0 && // b7 keys by the targets' places instead
+                                    std::none_of(m_targets.begin(), m_targets.end(), [&](const auto &t) { return t->id == c.parts[0].id; });
+            if (c.used + kTextureFields < m_field || sourceGone)
+            {
+                m_textureBytes -= c.bytes;
+                it = m_textures.erase(it);
+            }
+            else
+                ++it;
+        }
+        if (m_textureBytes > kTextureBudget)
+        {
+            std::vector<std::pair<uint64_t, std::map<std::vector<uint64_t>, CachedTexture>::iterator>> byUse;
+            byUse.reserve(m_textures.size());
+            for (auto it = m_textures.begin(); it != m_textures.end(); ++it)
+                byUse.emplace_back(it->second.used, it);
+            std::sort(byUse.begin(), byUse.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            for (const auto &[used, it] : byUse)
+            {
+                if (m_textureBytes <= kTextureBudget / 4u * 3u)
+                    break;
+                m_textureBytes -= it->second.bytes;
+                m_textures.erase(it);
+            }
+        }
+        for (size_t i = 0; i < m_targets.size();)
+        {
+            Target *t = m_targets[i].get();
+            if (t->used + kTargetFields < m_field && !isMain(t->block, t->bw, t->psm, t->depth))
+            {
+                m_syncReason = "unused";
+                if (!sync(*t, t->pages))
+                    return;
+                drop(t, "unused");
+                continue;
+            }
+            ++i;
+        }
+    }
+
+    void GSRenderer::flush()
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderFlush); // R0d
+        const bool direct = m_vertexDirect && m_scopeDefer;
+        const size_t count = direct ? m_pendingVertices.size() - m_batchStart : m_vertices.size();
+        if (count == 0)
+            return;
+        Draw d;
+        d.vertices = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
+        d.vertexCount = static_cast<uint32_t>(count);
+        m_batchKept = false;
+        issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, m_perspective, d);
+        m_perspective = false;
+        if (direct)
+        {
+            // A batch issue() dropped (no scope, no texture) leaves the scope's vertices; a kept one stays where it is.
+            if (!m_batchKept)
+                m_pendingVertices.shrink(m_batchStart);
+            else if (m_pendingVertices.size() == m_batchStart + count)
+                m_stats.directVertices += count;
+            m_batchStart = m_pendingVertices.size();
+        }
+        else
+            m_vertices.clear();
+        m_box[0] = m_box[1] = INT32_MAX;
+        m_box[2] = m_box[3] = INT32_MIN;
+    }
+
+    void GSRenderer::issue(const GSDrawState &st, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &d)
+    {
+        const GSContext &c = st.context;
+        if ((st.prim.tme && !texture) || !open())
+            return;
+        m_emitSource = nullptr; // m_vertices is filled again for each primitive
+        // The targets' GPU copies of the pages it draws on are now the newer ones (Z only when written). The scissor in
+        // target rows (m_yOffset: a view inside the target).
+        int32_t sy0 = static_cast<int32_t>(c.scissor.y0 + m_yOffset), sy1 = static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1;
+        if (m_spillRow1 > m_spillRow0) // grow-keep: a batch drawn again over these rows only
+        {
+            sy0 = std::max(sy0, static_cast<int32_t>(m_spillRow0));
+            sy1 = std::min(sy1, static_cast<int32_t>(m_spillRow1));
+        }
+        const int32_t bx0 = std::max(m_box[0], static_cast<int32_t>(c.scissor.x0)), by0 = std::max(m_box[1], sy0);
+        const int32_t bx1 = std::min({m_box[2], static_cast<int32_t>(c.scissor.x1) + 1, static_cast<int32_t>(m_width)});
+        const int32_t by1 = std::min({m_box[3], sy1, static_cast<int32_t>(m_height)});
+        if (bx0 < bx1 && by0 < by1)
+        {
+            const auto mark = [&](Target &t)
+            {
+                t.dirty |= GSMemory::pagesOf(t.psm, t.block, t.bw, bx0, by0, bx1 - bx0, by1 - by0) & t.pages;
+                t.used = m_field;
+                ++t.version;
+            };
+            mark(*m_color);
+            if (m_depth && !c.zbuf.zmask)
+                mark(*m_depth);
+        }
+        DrawConstants &k = d.constants;
+        k.ndcScale[0] = 2.0f / m_width;
+        k.ndcScale[1] = -2.0f / m_height;
+        // GS pixels sample at integer positions, GPU pixels at +0.5.
+        k.ndcOffset[0] = 1.0f / m_width - 1.0f;
+        k.ndcOffset[1] = 1.0f - 1.0f / m_height;
+        k.fogColor[0] = st.fogR;
+        k.fogColor[1] = st.fogG;
+        k.fogColor[2] = st.fogB;
+        k.depthScale = m_depthScale;
+        k.zMax = m_zMax;
+        // SwRounding copies the CPU GS's float Gouraud interpolation, which lands just below an integer colour. A sprite and a
+        // flat-shaded primitive take the vertex colour as it is there (no interpolation), so the colour must stay exact:
+        // a constant alpha of 128 truncated to 127 turned FBA's 0x80 into 0xFD where the CPU GS has 0xFF (fight-231 fade).
+        const bool flatColour = st.prim.type == GS_PRIM_SPRITE || !st.prim.iip;
+        uint32_t flags = (m_swRounding && !flatColour) ? DrawFlag::SwRounding : 0u;
+        if (st.prim.fge)
+            flags |= DrawFlag::Fge;
+        if (st.prim.tme)
+        {
+            d.texture = texture;
+            if (!d.texture)
+                return;
+            flags |= DrawFlag::Tme | (c.tex0.tcc ? DrawFlag::Tcc : 0u) | (static_cast<uint32_t>(c.tex0.tfx & 3u) << DrawFlag::TfxShift);
+            if (st.linearFilter)
+                flags |= DrawFlag::Linear;
+            if (st.prim.fst)
+                flags |= DrawFlag::Fst;
+            flags |= static_cast<uint32_t>(c.clamp & 3u) << DrawFlag::WmsShift;
+            flags |= static_cast<uint32_t>((c.clamp >> 2) & 3u) << DrawFlag::WmtShift;
+            k.texSize = st.textureWidth | (static_cast<uint32_t>(st.textureHeight) << 16);
+            // scale-native: the scale texture() made it at (its slot's, 1 with the knob off), never guessed from its width.
+            k.texScale = texScale;
+            m_scaledDraws += k.texScale > 1u ? 1u : 0u;
+            // Anisotropic filtering: the bilinear triangles of 3D geometry (S, T, Q; not a sprite) with a texture from GS
+            // memory, by state alone. A texture the GS drew (a target, a copy of one) keeps its filter, and so does one at
+            // the targets' scale. The taps count by their alpha where it decides what is seen (alpha test, source alpha).
+            if (m_anisotropy && !st.prim.fst && st.linearFilter && texScale <= 1u &&
+                (st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN))
+            {
+                const bool tested = (c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u;
+                const bool blended = st.prim.abe && ((c.alpha >> 4) & 3u) == 0u; // C = As
+                if (fromTarget)
+                    ++m_anisoTarget;
+                else if (!perspective)
+                    ++m_anisoFlat;
+                else
+                {
+                    flags |= (m_anisotropy << DrawFlag::AnisoShift) | (c.tex0.tcc && (tested || blended) ? DrawFlag::AnisoAlpha : 0u);
+                    ++m_anisoDraws;
+                }
+            }
+            k.clampU = static_cast<uint32_t>((c.clamp >> 4) & 0x3FFu) | (static_cast<uint32_t>((c.clamp >> 14) & 0x3FFu) << 16);
+            k.clampV = static_cast<uint32_t>((c.clamp >> 24) & 0x3FFu) | (static_cast<uint32_t>((c.clamp >> 34) & 0x3FFu) << 16);
+        }
+        if ((c.fba & 1u) && c.frame.psm != GS_PSM_CT24)
+            flags |= DrawFlag::Fba;
+        const int32_t S = static_cast<int32_t>(m_scale), W = static_cast<int32_t>(m_width) * S, H = static_cast<int32_t>(m_height) * S;
+        d.scissor = {std::clamp<int32_t>(c.scissor.x0 * S, 0, W), std::clamp<int32_t>(sy0 * S, 0, H),
+                     std::clamp<int32_t>((c.scissor.x1 + 1) * S, 0, W), std::clamp<int32_t>(sy1 * S, 0, H)};
+        if (st.dthe & 1u)
+            ++m_stats.inexact[Dither];
+        if (c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24)
+            ++m_stats.inexact[FrameFormat];
+
+        if (m_exact)
+        {
+            // The shader does the alpha test, DATE, the Z test and write, blending, FBA and FBMSK per pixel.
+            d.pipeline.exact = true;
+            k.flags = flags;
+            k.alpha = static_cast<uint32_t>(c.alpha & 0xFFu) | (static_cast<uint32_t>((c.alpha >> 32) & 0xFFu) << 8);
+            k.test = static_cast<uint32_t>(c.test & 0x7FFFFu);
+            k.fbmsk = c.frame.fbmsk;
+            k.exactFlags = (st.prim.abe ? ExactFlag::Abe : 0u) | (st.pabe ? ExactFlag::Pabe : 0u) |
+                           ((st.colclamp & 1u) ? ExactFlag::ColClamp : 0u) | (c.zbuf.zmask ? ExactFlag::Zmsk : 0u) |
+                           (c.frame.psm == GS_PSM_CT24 ? ExactFlag::Ct24 : 0u);
+            emit(d);
+            ++m_stats.draws;
+            return;
+        }
+
+        PipelineKey &p = d.pipeline;
+        // Z: ZTE 0 means no test; ZTST never, always, greater-equal, greater.
+        static const CompareOp tests[4] = {CompareOp::Never, CompareOp::Always, CompareOp::GreaterEqual, CompareOp::Greater};
+        p.depthTest = ((c.test >> 16) & 1u) ? tests[(c.test >> 17) & 3u] : CompareOp::Always;
+        p.depthWrite = !c.zbuf.zmask;
+        // Frame buffer write mask: whole channels.
+        p.colorMask = 0;
+        for (uint32_t ch = 0; ch < 4; ++ch)
+        {
+            const uint32_t bits = (c.frame.fbmsk >> (8 * ch)) & 0xFFu;
+            if (bits != 0xFFu)
+                p.colorMask |= 1u << ch;
+            if (bits != 0u && bits != 0xFFu)
+                ++m_stats.inexact[PartialFbMask];
+        }
+        if (c.frame.psm == GS_PSM_CT24)
+            p.colorMask &= 7u;
+
+        // Blending: ((A - B) * C >> 7) + D, A, B, D in {Cs, Cd, 0}, C in {As, Ad, FIX}.
+        if (st.prim.abe)
+        {
+            const uint32_t A = c.alpha & 3u, B = (c.alpha >> 2) & 3u, C = (c.alpha >> 4) & 3u, D = (c.alpha >> 6) & 3u;
+            const Coefficient cs{D == 0 ? 1 : 0, (A == 0 ? 1 : 0) - (B == 0 ? 1 : 0)};
+            const Coefficient cd{D == 1 ? 1 : 0, (A == 1 ? 1 : 0) - (B == 1 ? 1 : 0)};
+            const bool destAlpha = C == 1;
+            if (destAlpha)
+                ++m_stats.inexact[BlendDestAlpha];
+            if (C == 2)
+            {
+                flags |= DrawFlag::BlendFix;
+                k.blendFix = static_cast<float>((c.alpha >> 32) & 0xFFu) / 128.0f;
+            }
+            const BlendFactor F = destAlpha ? BlendFactor::DstAlpha : BlendFactor::Src1Alpha;
+            const BlendFactor invF = destAlpha ? BlendFactor::InvDstAlpha : BlendFactor::InvSrc1Alpha;
+            bool negative = false;
+            const auto factor = [&](const Coefficient &k2)
+            {
+                if (k2.f == 0)
+                    return k2.one ? BlendFactor::One : BlendFactor::Zero;
+                if (k2.f > 0)
+                {
+                    if (k2.one)
+                        ++m_stats.inexact[BlendOverOne];
+                    return k2.one ? BlendFactor::One : F;
+                }
+                if (k2.one)
+                    return invF; // 1 - factor
+                negative = true;
+                return F;
+            };
+            p.blend = true;
+            p.src = factor(cs);
+            const bool srcNegative = negative;
+            negative = false;
+            p.dst = factor(cd);
+            p.op = srcNegative ? BlendOp::ReverseSubtract : negative ? BlendOp::Subtract : BlendOp::Add;
+            // Floor emulation (gs_draw.hlsl) for the additive forms; a subtracted source would need the other sign.
+            if (p.op == BlendOp::Add && m_blendFloor)
+                flags |= (p.src == F ? 1u : p.src == BlendFactor::One ? 2u : p.src == invF ? 3u : 0u) << DrawFlag::BiasShift;
+            if ((st.colclamp & 1u) == 0u)
+                ++m_stats.inexact[ColClampOff];
+        }
+        if ((c.test >> 14) & 1u)
+            ++m_stats.inexact[DestAlphaTest];
+        if (st.pabe)
+            ++m_stats.inexact[Pabe];
+
+
+        // Alpha test: pixels that fail it may still write some of colour, alpha and Z (AFAIL). A second pass draws
+        // them with the inverted test and the writes AFAIL leaves.
+        const bool ate = (c.test & 1u) != 0u;
+        const uint32_t atst = (c.test >> 1) & 7u, afail = (c.test >> 12) & 3u;
+        k.alphaRef = (c.test >> 4) & 0xFFu;
+        if (!ate || atst == 1u)
+        {
+            k.flags = flags;
+            emit(d);
+            ++m_stats.draws;
+        }
+        else
+        {
+            if (atst != 0u)
+            {
+                k.flags = flags | DrawFlag::Ate | (atst << DrawFlag::AtstShift);
+                emit(d);
+                ++m_stats.draws;
+            }
+            if (afail != 0u)
+            {
+                ++m_stats.inexact[AlphaTestTwoPass];
+                Draw second = d;
+                second.constants.flags = flags | DrawFlag::Ate | DrawFlag::AteInvert | (atst << DrawFlag::AtstShift);
+                if (afail == 1u) // FB_ONLY
+                    second.pipeline.depthWrite = false;
+                else if (afail == 2u) // ZB_ONLY
+                    second.pipeline.colorMask = 0;
+                else // RGB_ONLY (with a 32-bit frame buffer; else as FB_ONLY)
+                {
+                    second.pipeline.depthWrite = false;
+                    if (c.frame.psm == GS_PSM_CT32)
+                        second.pipeline.colorMask &= 7u;
+                }
+                emit(second);
+                ++m_stats.draws;
+            }
+        }
+    }
+
+    void GSRenderer::submitVu1(const uint8_t *vuMemory, uint32_t top, uint32_t itop, uint32_t kind, const GSPrimitiveBatch &batch,
+                               bool snap, bool secondPass)
+    {
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        if (m_haveMain && c.frame.fbp != m_mainFrame.fbp)
+            ++m_stats.otherTarget;
+        flush(); // the level A draw before it, in order
+        m_haveState = false;
+        m_bloomKey = false; // bloom-native: not a bloom pass
+        m_bloomShape = kBloomNone;
+        if (!bind(st, c.scissor.y1 + 1u))
+            return;
+        prepareTexture(st);
+        m_feedback = false;
+        m_feedbackColor = false;
+        const Texture *texture = st.prim.tme ? this->texture(st) : nullptr;
+        if (st.prim.tme && !texture)
+            return;
+        auto vu = m_device.createBuffer(vuMemory, 0x4000);
+        if (!vu)
+        {
+            m_error = m_device.error();
+            return;
+        }
+        Draw d;
+        d.pipeline.vu1 = true;
+        d.vu = vu.get();
+        d.vertexCount = itop;
+        d.constants.vuTop = top;
+        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (snap ? 0x100u : 0u) | (secondPass ? 0x200u : 0u);
+        d.constants.gsOffset[0] = c.xyoffset.ofx / 16.0f;
+        d.constants.gsOffset[1] = c.xyoffset.ofy / 16.0f - static_cast<float>(m_yOffset);
+        m_vuBuffers.push_back(std::move(vu));
+        m_box[0] = c.scissor.x0;
+        m_box[1] = static_cast<int32_t>(c.scissor.y0 + m_yOffset);
+        m_box[2] = c.scissor.x1 + 1;
+        m_box[3] = static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1;
+        ++m_stats.vu1Runs;
+        m_stats.vu1Triangles += itop >= 2 ? itop - 2 : 0;
+        issue(st, texture, m_textureScale, m_textureFromTarget, true, d); // the program's Q is 1 / w
+        m_box[0] = m_box[1] = INT32_MAX;
+        m_box[2] = m_box[3] = INT32_MIN;
+    }
+
+    // Level B: lbgpuWrite / lbgpuFlush in vk_device.cpp.
+    void lbgpuWrite(Buffer &buffer, uint32_t offset, const void *data, uint32_t bytes);
+    void lbgpuFlush(Buffer &buffer, uint32_t offset, uint32_t bytes);
+
+    namespace
+    {
+        // The frame's GPU ring: chunks of 256 windows of 1024 qwords (4 MB, one VU buffer each, kept in m_vuBuffers so
+        // it goes with the frame's other level B buffers once the GPU is done with them).
+        constexpr uint32_t kLbWindows = 256u, kLbGroup = 128u;
+        struct LbRing
+        {
+            const void *owner = nullptr;
+            const Buffer *chunk = nullptr;
+            size_t index = 0;
+            uint32_t used = 0;
+        };
+        LbRing g_lbRing;
+    }
+
+    uint32_t GSRenderer::lbgpuDraw(const uint32_t *seqs, uint32_t count, uint32_t kind, const GSPrimitiveBatch &batch, bool secondPass)
+    {
+        using namespace toa_lbgpu;
+        count = std::min(count, kLbGroup);
+        if (count == 0u || !g_runs)
+            return 0u;
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        if (m_haveMain && c.frame.fbp != m_mainFrame.fbp)
+            ++m_stats.otherTarget;
+        flush(); // the level A draw before it, in order
+        m_haveState = false;
+        m_bloomKey = false;
+        m_bloomShape = kBloomNone;
+        if (!bind(st, c.scissor.y1 + 1u))
+            return 0u;
+        prepareTexture(st);
+        m_feedback = false;
+        m_feedbackColor = false;
+        const Texture *texture = st.prim.tme ? this->texture(st) : nullptr;
+        if (st.prim.tme && !texture)
+            return 0u;
+        // The windows (after bind / texture, which may have closed the frame): the frame's chunk, or a new one.
+        LbRing &ring = g_lbRing;
+        const uint32_t need = count + (count > 1u ? 1u : 0u);
+        const bool valid = ring.owner == this && ring.index < m_vuBuffers.size() && m_vuBuffers[ring.index].get() == ring.chunk;
+        if (!valid || ring.used + need > kLbWindows)
+        {
+            auto chunk = m_device.createBuffer(nullptr, kLbWindows * 0x4000u);
+            if (!chunk)
+            {
+                m_error = m_device.error();
+                return 0u;
+            }
+            ring.owner = this;
+            ring.chunk = chunk.get();
+            ring.index = m_vuBuffers.size();
+            ring.used = 0u;
+            m_vuBuffers.push_back(std::move(chunk));
+            ++g_gs.chunks;
+        }
+        Buffer &buffer = *m_vuBuffers[ring.index];
+        uint32_t table[kLbGroup][4];
+        uint32_t drawn = 0u, maxItop = 0u;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            const Run &r = g_runs[seqs[i] % kRuns];
+            if (r.seq.load(std::memory_order_acquire) != seqs[i])
+            {
+                ++g_gs.overrun;
+                continue;
+            }
+            const uint32_t window = ring.used + drawn;
+            const uint32_t top = r.top, itop = r.itop, ranges = std::min<uint32_t>(r.ranges, kMaxRanges);
+            uint32_t lo = 0x400u, hi = 0u;
+            for (uint32_t k = 0; k < ranges; ++k)
+            {
+                const uint32_t a = std::min<uint32_t>(r.lo[k], 0x400u), b = std::min<uint32_t>(r.hi[k], 0x400u);
+                if (a >= b)
+                    continue;
+                lbgpuWrite(buffer, window * 0x4000u + a * 16u, r.mem + a * 16u, (b - a) * 16u);
+                lo = std::min(lo, a);
+                hi = std::max(hi, b);
+                g_gs.uploadBytes += (b - a) * 16u;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (r.seq.load(std::memory_order_relaxed) != seqs[i] || itop == 0u)
+            {
+                ++g_gs.overrun; // written again while copied: left out (its window is used by the next run)
+                continue;
+            }
+            if (lo < hi)
+                lbgpuFlush(buffer, window * 0x4000u + lo * 16u, (hi - lo) * 16u);
+            table[drawn][0] = (top & 0x3FFu) | (window << 10);
+            table[drawn][1] = itop;
+            table[drawn][2] = table[drawn][3] = 0u;
+            maxItop = std::max(maxItop, itop);
+            ++drawn;
+        }
+        if (drawn == 0u)
+            return 0u;
+        Draw d;
+        d.pipeline.vu1 = true;
+        d.vu = &buffer;
+        const bool snap = m_scale == 1u; // as render_proto's default
+        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (snap ? 0x100u : 0u) | (secondPass ? 0x200u : 0u);
+        if (drawn == 1u)
+        {
+            d.vertexCount = table[0][1];
+            d.constants.vuTop = table[0][0];
+            ring.used += 1u;
+        }
+        else
+        {
+            const uint32_t tableWindow = ring.used + drawn;
+            lbgpuWrite(buffer, tableWindow * 0x4000u, table, drawn * 16u);
+            lbgpuFlush(buffer, tableWindow * 0x4000u, drawn * 16u);
+            d.vertexCount = maxItop;
+            d.constants.vuTop = tableWindow * 1024u;
+            d.constants.vuInfo |= 0x400u | (drawn << 16);
+            ring.used += drawn + 1u;
+        }
+        d.constants.gsOffset[0] = c.xyoffset.ofx / 16.0f;
+        d.constants.gsOffset[1] = c.xyoffset.ofy / 16.0f - static_cast<float>(m_yOffset);
+        m_box[0] = c.scissor.x0;
+        m_box[1] = static_cast<int32_t>(c.scissor.y0 + m_yOffset);
+        m_box[2] = c.scissor.x1 + 1;
+        m_box[3] = static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1;
+        m_stats.vu1Runs += drawn;
+        for (uint32_t i = 0; i < drawn; ++i)
+            m_stats.vu1Triangles += table[i][1] >= 2u ? table[i][1] - 2u : 0u;
+        issue(st, texture, m_textureScale, m_textureFromTarget, true, d);
+        m_box[0] = m_box[1] = INT32_MAX;
+        m_box[2] = m_box[3] = INT32_MIN;
+        return drawn;
+    }
+
+    bool GSRenderer::readColor(std::vector<uint32_t> &rgba)
+    {
+        const uint32_t bw = std::max<uint32_t>(m_mainFrame.fbw, 1u);
+        close(EndFrame);
+        Target *t = m_haveMain ? acquire(m_mainFrame.fbp << 5, bw, targetFormat(m_mainFrame.psm), false, m_mainHeight, nullptr) : nullptr;
+        std::vector<uint8_t> bytes;
+        if (!t || !refresh(*t) || !m_device.readback(*t->texture, bytes))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        rgba.resize(bytes.size() / 4);
+        std::memcpy(rgba.data(), bytes.data(), rgba.size() * 4);
+        return true;
+    }
+
+    bool GSRenderer::readDepth(std::vector<float> &z)
+    {
+        const uint32_t bw = std::max<uint32_t>(m_mainFrame.fbw, 1u);
+        Target *color = m_haveMain ? find(m_mainFrame.fbp << 5, bw, targetFormat(m_mainFrame.psm), false) : nullptr;
+        close(EndFrame);
+        Target *t = m_haveMain ? acquire(m_mainZbuf.zbp << 5, bw, m_mainZbuf.psm, true, m_mainHeight, color) : nullptr;
+        std::vector<uint8_t> bytes;
+        if (!t || !refresh(*t) || !m_device.readback(*t->texture, bytes))
+        {
+            m_error = m_device.error();
+            return false;
+        }
+        z.resize(bytes.size() / 4);
+        if (m_exact)
+        {
+            for (size_t i = 0; i < z.size(); ++i)
+            {
+                uint32_t v;
+                std::memcpy(&v, bytes.data() + i * 4, 4);
+                z[i] = static_cast<float>(v);
+            }
+            return true;
+        }
+        float scale, max;
+        zRange(m_mainZbuf.psm, scale, max);
+        std::memcpy(z.data(), bytes.data(), z.size() * 4);
+        for (float &v : z)
+            v /= scale;
+        return true;
+    }
+}

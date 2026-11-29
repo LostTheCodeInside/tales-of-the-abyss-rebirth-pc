@@ -1,0 +1,19 @@
+# Credits
+
+| What | Used for | Licence |
+|---|---|---|
+| [PS2Recomp](https://github.com/ran-j/PS2Recomp) (ran-j), its [`sotc-port` fork](https://github.com/TaylorNAlbarnaz/PS2Recomp) (TaylorNAlbarnaz) and the [Urban Reign port](https://github.com/thiagordsfx/urban-reign-recomp) (thiagordsfx) | `runtime/`: the recompiler, the runtime and the IOP; `thirdparty/pcsx2-gs` | GPL-3.0, `runtime/LICENSE` |
+| [Ace Combat 5 static recompilation](https://github.com/sal063/Ace-Combat-5-Static-recompilation) | the IPU decoder in `runtime/ps2xRuntime/src/lib/ipu/` | Apache-2.0, `licenses/AC5-Recomp-APACHE-2.0.txt` |
+| [PCSX2](https://github.com/PCSX2/pcsx2) | the GS renderer, `thirdparty/pcsx2` (commit `2954ebe`) | GPL-3.0, `thirdparty/pcsx2/COPYING.GPLv3`; bundled libraries' licences in their folders |
+| [DirectX-Headers](https://github.com/microsoft/DirectX-Headers) | Direct3D 12 headers, `thirdparty/directx-headers` | MIT |
+| ELFIO, toml11, fmt, rabbitizer; libdwarf | the recompiler (fetched by `cmake/deps.cmake`) | MIT; LGPL-2.1 |
+| raylib, SDL3, Dear ImGui, rlImGui | the runtime's window, controllers and debug UI (fetched by `cmake/deps.cmake`) | zlib, zlib, MIT, zlib; SDL3 `licenses/SDL3-zlib.txt` |
+| [hidapi](https://github.com/libusb/hidapi) (Alan Ott, Signal 11 Software), bundled in SDL3 | SDL3's HID controller drivers (PlayStation, Switch and other pads) | BSD-3-Clause option of its licence, `licenses/SDL3-hidapi-BSD.txt` |
+| [libmpeg2](https://libmpeg2.sourceforge.io/) 0.5.1 (Aaron Holtzman, Michel Lespinasse) | the native movie player's MPEG-1/2 video decoder, `src/fmv` (fetched by `cmake/deps.cmake`) | GPL-2.0-or-later |
+| [WebView2 SDK](https://www.nuget.org/packages/Microsoft.Web.WebView2) (Microsoft) | `toa_launcher.exe`: `WebView2.h` and the static loader (fetched by `cmake/deps.cmake`) | BSD-3-Clause, `licenses/WebView2-SDK-LICENSE.txt` |
+| [Material Icons](https://fonts.google.com/icons) (Google) | the launcher's icons, `launcher/ui/icons.svg` | Apache-2.0, `licenses/Material-Icons-APACHE-2.0.txt` |
+| [Redump](http://redump.org/disc/3798/) | the reference hashes of the USA disc in `tools/disc.py` | - |
+| [decomp.me compiler builds](https://github.com/decompme/compilers) and [wibo](https://github.com/decompals/wibo) | test compiles that identified the game's compiler ([finding 002](findings/002-compiler.md)); not part of the build | - |
+
+*Tales of the Abyss* and its data, names and trademarks belong to their owners. This project is not
+affiliated with them.

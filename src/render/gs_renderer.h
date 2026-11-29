@@ -1,0 +1,700 @@
+// Level A of the native renderer (finding 011): draws decoded GS primitives (GSPrimitiveBatch, as the GS front end
+// hands them to a GSRasterBackend) with a graphics API through render_device.h, at any integer scale. Consecutive
+// batches with the same GS state become one draw; textures are decoded from GSMemory when a draw needs them and
+// cached by their registers, palette and the write count of their pages.
+//
+// Render targets: every frame buffer and Z buffer drawn into is a GPU target, found by its base, width and format,
+// as tall as its draws reached. Each 8 KB page of GS memory belongs to at most one target; while a target is dirty
+// (drawn since) its GPU copy is the newer one, otherwise GSMemory holds the truth. Before GS memory is read through
+// GSMemory (a texture, a CLUT load, the source of a transfer) the targets on those pages copy themselves back into it
+// (sync); a write through GSMemory (a transfer, single pixels) or a new target on the same pages drops them, and the
+// next draw takes their pages from GSMemory again (at 1x: an upscaled target loses its detail there).
+#pragma once
+
+#include "gs_memory.h"
+#include "native_frame_timing.h"
+#include "render_device.h"
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace toa::render
+{
+    class GSRenderer
+    {
+    public:
+        // GS features a draw used that this renderer does not reproduce exactly (counted per draw).
+        enum Inexact
+        {
+            BlendDestAlpha,     // blend factor Ad: Ad/255 instead of Ad/128
+            BlendOverOne,       // a blend coefficient of 1 + factor: clamped to 1
+            ColClampOff,        // COLCLAMP 0 (wrap): the target clamps
+            DestAlphaTest,      // DATE
+            Pabe,
+            Dither,
+            PartialFbMask,      // FBMSK not whole channels
+            FrameFormat,        // frame buffer not PSMCT32/PSMCT24
+            TextureFormat,      // a texture format the decoder does not know
+            AlphaTestTwoPass,   // AFAIL other than KEEP: a second pass, exact unless primitives of one draw overlap
+                                // (all of the above: fixed-function mode only; exact mode does them per pixel)
+            DepthOnFrame,       // Z buffer on the frame buffer's pages: drawn without Z
+            InexactCount
+        };
+
+        struct Stats
+        {
+            uint32_t batches = 0;
+            uint32_t triangles = 0;
+            uint32_t draws = 0;          // draw calls (two-pass alpha tests count twice)
+            uint32_t textures = 0;       // made or filled again (decoded and uploaded, or made from a target)
+            uint32_t textureHits = 0;
+            uint32_t otherTarget = 0;    // batches for another frame buffer than begin()'s (drawn into their own target)
+            uint32_t unsupported = 0;    // points, lines
+            uint32_t targetReads = 0;    // targets copied back into GS memory (a texture, CLUT or transfer reads them)
+            uint32_t targetsCreated = 0; // targets made from GS memory (first draw, after a drop, taller)
+            uint32_t targetsDropped = 0; // targets dropped (written through GS memory, another target on their pages)
+            uint64_t syncMicros = 0;     // time in target copies back into GS memory, targets made, textures decoded
+            uint64_t createMicros = 0;
+            uint64_t decodeMicros = 0;
+            // readFrame (the shown frame): other targets' pages read back into GS memory first, then the shown target's
+            // read-back - the time in it, and the part of that the CPU waited for the GPU (the field's work finishing).
+            uint64_t frameSyncMicros = 0;
+            uint64_t frameReadMicros = 0;
+            uint64_t frameWaitMicros = 0;
+            uint32_t vu1Runs = 0;        // level B: VU1 runs drawn from their VU memory
+            uint32_t gpuTextures = 0;    // textures made from a target on the GPU (no read-back)
+            uint32_t vu1Triangles = 0;
+            uint32_t inexact[InexactCount] = {};
+            // GS memory on the GPU (setGpuMemory, B5): pages written from GSMemory into the GPU's copy, target stores
+            // into it (no read-back), textures decoded from it, and the GPU's copy read back into GSMemory per reason
+            // (FetchTexture: a texture or CLUT the CPU decodes; FetchWrite: a write through GS memory; FetchRead: a CPU
+            // read). mirrorConflicts: pages newer in both copies (a bug: stays 0). mirrorMicros: the CPU time in it all.
+            uint32_t mirrorUploads = 0, mirrorUploadPages = 0;
+            uint32_t mirrorStores = 0;
+            uint32_t gpuDecodes = 0;
+            uint32_t fetches[3] = {}, fetchPages = 0;
+            uint32_t mirrorConflicts = 0;
+            uint64_t mirrorMicros = 0;
+            uint32_t maskedMerges = 0, maskedPages = 0; // masked writes: Merge passes, pages merged
+            // CLUT loads from stale pages without a read-back (n4-2): every texel written since the GPU's last store /
+            // no load with these registers.
+            uint32_t clutCpuLoads = 0, clutNoLoads = 0, clutCpuMismatches = 0;
+            // Render scopes (n4-b): opened, with no draw, opened on the same target as the scope before; why each one
+            // ended (ScopeEnd); textures made from a target per reason (no texture / the source drew since / another
+            // area / GS memory newer), of them covering the whole texture (no decode) and on the target being drawn
+            // (feedback), the texels copied, and the texels GPU decodes made.
+            uint32_t scopes = 0, emptyScopes = 0, sameTargetScopes = 0;
+            uint32_t scopeEnds[11] = {};
+            uint32_t copyWhy[4] = {}, copyWhole = 0, copyFeedback = 0;
+            uint32_t feedbackKept = 0; // primitives that kept their own target's texture (setFeedbackRuns)
+            // setScopeDefer: device ops recorded before the open scope's draws instead of ending it, refills that went
+            // into a texture's spare while the scope's draws still read the old texels, and refills that ended the
+            // scope anyway (the spare read by them as well, or a copy over part of the old texels).
+            uint32_t hoisted = 0, renamed = 0, renameClosed = 0;
+            // n4-b b4: binds that ended the open scope by reason (another colour target / a Z buffer on the bound one,
+            // not joined / another Z buffer / more rows / stale pages), Z buffers taken into the open scope instead
+            // (setZJoin), binds of a target no draw followed before the next one, and rename ends by reason (a refill
+            // of part of the texture / its spare read by the kept draws as well).
+            uint32_t bindEnds[5] = {}, zJoined = 0, idleBinds = 0, renameWhy[2] = {};
+            uint64_t copyTexels = 0, decodeTexels = 0;
+            // n4-b b6: GPU decodes by reason (no texture yet / GS memory newer / other: another area, the source drew),
+            // and the pixels written through GS memory, of them leaving the bytes as they were (setSameWrites).
+            uint32_t decodeWhy[3] = {};
+            uint32_t decodeMemoryBy[4] = {}; // b7: of decodeWhy[1], newest page by a write / a write into a captured page / a GPU store / a load
+            uint64_t memoryWrites = 0, unchangedWrites = 0;
+            // n5: the knobs on (bit 0 fast upload, bit 1 palette cache, bit 2 vertex direct), pixels the fast upload path
+            // stored, paletteHash() calls and cache hits, CLUT loads and of them the ones that left every entry as it was,
+            // the kept draws' vertices built in place (n5-4) and copied into the scope's list.
+            uint32_t n5Knobs = 0;
+            uint64_t fastPixels = 0, paletteHashes = 0, paletteHits = 0, clutLoads = 0, clutSame = 0;
+            uint64_t directVertices = 0, copiedVertices = 0;
+            // n5-4 part 2 (bit 3 vertex span): spans opened, vertices drawn from them, spans that ran full (copied to
+            // host memory) and scopes the device gave none.
+            uint64_t spanScopes = 0, spanVertices = 0, spanSpills = 0, spanMisses = 0;
+            // n6: the knobs on (bit 0 upload span) and the groups of a block row the n6-1 upload loop stored.
+            uint32_t n6Knobs = 0;
+            uint64_t spanGroups = 0;
+            uint64_t clutReplays = 0, clutHashHits = 0; // n6-2
+            // n6-3 (counters only): primitives drawn and the sprites among them (two triangles, six vertices each).
+            uint64_t primitives = 0, sprites = 0;
+        };
+        // Why a render scope ended (Stats::scopeEnds).
+        enum ScopeEnd : uint8_t
+        {
+            EndOther, EndTarget, EndCopy, EndDecode, EndRefill, EndMasked, EndUpload, EndStore, EndRefresh, EndFetch, EndFrame,
+            ScopeEndCount
+        };
+        static_assert(sizeof(Stats::scopeEnds) / sizeof(uint32_t) == ScopeEndCount);
+        enum FetchReason
+        {
+            FetchTexture,
+            FetchWrite,
+            FetchRead
+        };
+
+        static const char *inexactName(int which);
+        // A 16-bit frame buffer pixel from its widened form in a target (readFrame).
+        static uint32_t packCt16(uint32_t widened);
+
+        GSRenderer(Device &device, GSMemory &memory, uint32_t scale);
+        ~GSRenderer();
+
+        // render_proto: the frame buffer `frame` and Z buffer `zbuf`, width x height GS pixels, as targets made from
+        // their contents in GSMemory; readColor/readDepth read them.
+        bool begin(const GSFrameReg &frame, const GSZbufReg &zbuf, uint32_t width, uint32_t height);
+        void submit(const GSPrimitiveBatch &batch);
+        // TEXFLUSH: the next batch starts a new draw, so a texture that is a render target is read again.
+        void textureFlush();
+        // Level B: a VU1 run of the field (kind 0), skinned (kind 1), two-pass field (kind 2, once per pass) or field with
+        // scrolling S, T (kind 3)
+        // renderer drawn from its 16 KB of VU memory, with the GS state of its (pass's) first primitive (`batch`);
+        // stands for the run's primitives, which are not submitted. Snap: positions to 1/16 pixel as the GS gets them.
+        void submitVu1(const uint8_t *vuMemory, uint32_t top, uint32_t itop, uint32_t kind, const GSPrimitiveBatch &batch, bool snap,
+                       bool secondPass = false);
+        // Level B (Vulkan only, default off): runs of the shared ring (runtime/gs/gs_levelb.h, by sequence number) drawn
+        // with vs_vu1 from windows of the frame's GPU ring (file-static in gs_renderer.cpp: no data member, the layout
+        // other files see stays), with `batch`'s GS state: one draw (count 1) or one instanced draw (count up to 128, same
+        // kind and state). A run overwritten in the ring meanwhile is left out. Returns the runs drawn.
+        uint32_t lbgpuDraw(const uint32_t *seqs, uint32_t count, uint32_t kind, const GSPrimitiveBatch &batch, bool secondPass);
+        // ClearFramebuffer: the scissor rectangle of the context's frame buffer filled with RGBA (FBA applies), as an
+        // untextured sprite without Z.
+        void clear(const GSContext &context, uint32_t rgba);
+
+        // GS memory through the renderer, which keeps the targets on the pages involved coherent.
+        void loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+        void beginTransfer(const GSTransferCommand &command);
+        void upload(const uint8_t *data, size_t bytes);
+        void writeVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t value);
+        // GSMemory got new contents (a save state): every target and texture goes. fetchFirst: GSMemory gets the GPU's
+        // newer pages back first (false when the caller overwrites all of GSMemory next: the read-back is wasted).
+        void reset(bool fetchFirst = true);
+
+        // CPU reads of GS memory answered here, with no CPU GS behind (finding 011 section 3.19, B1); the pages first
+        // get the newer contents of any target drawn on them. False when the GPU path failed (error()).
+        // The bytes of a local-to-host transfer, packed as GSCpuBackend::PerformLocalToHostTransfer packs them.
+        bool localToHost(const GSTransferCommand &command, std::vector<uint8_t> &out);
+        // One pixel, as GSCpuBackend::ReadVram gives it.
+        bool readVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t &value);
+        // Every target's drawn pages into GSMemory: GSMemory is then all of GS memory.
+        bool syncAll();
+        // The pages whose GSMemory contents came back from a target (drawn on the GPU) since the last reset.
+        const std::bitset<512> &gpuPages() const { return m_gpuPages; }
+        // The GPU work so far, done.
+        bool end();
+
+        // The frame buffer at `block` (64-pixel width bw, `psm`), when a target holds it: its pixels at the output
+        // scale (raw GS values: 32-bit RGBA with r in the low byte, 16-bit formats widened), width x height. False
+        // when no target holds it; then GSMemory does, the newer contents of any target on its pages copied there.
+        bool readFrame(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, std::vector<uint32_t> &pixels, uint32_t &width,
+                       uint32_t &height);
+        // readFrame without the read-back (n3 S4b, Device::presentMerged): the target holding the frame buffer at
+        // `block`, brought up to date, its first row of the frame buffer (output pixels) and the frame's size from
+        // there in GS pixels. Other targets' newer contents on the frame buffer's pages go into GS memory without a
+        // copy to the CPU. False when no target holds it (then readFrame).
+        bool frameTarget(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, Texture *&texture, uint32_t &originRows,
+                         uint32_t &width, uint32_t &height);
+        // Why the last frameTarget returned false: "no view", "error" or "refresh" ("" after a true).
+        const char *frameMiss() const { return m_frameMiss; }
+        // Once a field: textures whose pages were written since (never found again), not used for a while or least
+        // recently used above a budget go, and targets not drawn or read for a while.
+        void trim();
+
+        // begin()'s targets at the output scale: RGBA8 (r in the low byte) and Z in GS units.
+        bool readColor(std::vector<uint32_t> &rgba);
+        bool readDepth(std::vector<float> &z);
+
+        uint32_t width() const { return m_mainWidth * m_scale; }
+        uint32_t height() const { return m_mainHeight * m_scale; }
+        uint32_t scale() const { return m_scale; }
+        const Stats &stats() const { return m_stats; }
+        size_t targetCount() const { return m_targets.size(); }
+        // Where each target sits in GS memory (diagnostics: shadow mode's comparison per target).
+        struct TargetInfo
+        {
+            uint32_t block, bw, width, height;
+            uint8_t psm;
+            bool depth;
+        };
+        std::vector<TargetInfo> targetInfo() const;
+        size_t textureCount() const { return m_textures.size(); }
+        size_t textureBytes() const { return m_textureBytes; }
+
+        // Emulate the GS's floored blend results with fixed-function blending (gs_draw.hlsl); on by default.
+        void setBlendFloor(bool on) { m_blendFloor = on; }
+        // Exact mode (render_device.h, ps_exact): the GS's pixel operations in the shader, when the device has
+        // interlock/ROVs; on by default. exact() tells what the renderer chose (fixed at its first target).
+        void setExact(bool on) { m_wantExact = on; }
+        // Textures read from a target made from it on the GPU (Device::copyTargetToTexture) instead of a read-back into GS
+        // memory and a decode; exact mode, formats CT32, CT24, CT16 and CT16S on the target's own layout. On by default.
+        void setGpuTextures(bool on) { m_gpuTextures = on; }
+        // n4-b b7 (PS2X_NATIVE_TEXEL_SOURCES, on by default): a texture over several targets' drawn pages is made from
+        // each colour target on its layout, and only the rows none of them covers are decoded from GS memory (off: one
+        // target at most, the whole texture decoded under its copy, as before).
+        void setTexelSources(bool on) { m_texelSources = on; }
+        // PS2X_NATIVE_FEEDBACK_SOURCE (on by default): a texture that starts in the draw's own colour target is made from that target
+        // also when other targets have drawn pages under it (a 512-row texture over a 448-row frame reaches the Z buffer):
+        // those go back into GS memory and only the rows the target does not cover are decoded (off: none is a source then,
+        // the whole texture comes from GS memory at 1x, as before).
+        void setFeedbackSource(bool on) { m_feedbackSource = on; }
+        // n4-b: a draw whose texture is its own colour target keeps that texture (and its draw) for the next primitive
+        // while the texels that primitive reads were not drawn since the texture was made (PS2X_NATIVE_FEEDBACK_RUNS=0:
+        // every primitive is its own draw with a new copy, as before). On by default.
+        void setFeedbackRuns(bool on) { m_feedbackRuns = on; }
+        // n4-b: a render scope's draws are kept until the scope ends and recorded then, as one rendering scope; device
+        // ops that touch neither of its targets go in before them instead of ending it (GS memory uploads, masked
+        // merges and read-backs, stores and loads of other targets, texture refills; a texture the kept draws read is
+        // refilled into a spare of it). PS2X_NATIVE_SCOPE_DEFER=0: every draw is recorded at once and each of those
+        // ops ends the scope, as before (A/B). On by default; set before the first draw.
+        void setScopeDefer(bool on) { m_scopeDefer = on; }
+        // PS2X_NATIVE_DRAW_TRACE=<field> (test, default off; the backend turns scope defer off): for the draws that arrive while the backend's
+        // field counter is `field`, one line per draw: the target, the area the draw may touch (its scissor), how many pixels of it changed since the last
+        // look, their mean RGBA, a hash of the area, and the draw's state words. Numbers only; the same field on two machines gives comparable lines
+        // (draw_trace_diff.py finds the first draw where they differ).
+        void setDrawTrace(bool on, uint64_t field);
+        void traceMark(uint64_t tick); // PS2X_NATIVE_DRAW_TRACE_FIELDS: a field boundary inside the traced window
+        // n4-b b4: the first draw with Z on the bound colour target of an open scope whose draws so far had none takes
+        // its Z buffer into the scope instead of ending it (those draws neither test against nor write Z: ZMSK on and
+        // ZTE off or ZTST never / always). Only with setScopeDefer. PS2X_NATIVE_Z_JOIN=0 ends the scope, as before (A/B).
+        void setZJoin(bool on) { m_zJoin = on; }
+        // n5-4: with setScopeDefer, the primitive builder writes its vertices straight to m_pendingVertices (the pending
+        // batch is its tail from m_batchStart) instead of m_vertices, and emit() keeps the batch's offset: no copy per
+        // draw. PS2X_NATIVE_VERTEX_DIRECT=1; off by default; set before the first draw.
+        void setVertexDirect(bool on)
+        {
+            m_vertexDirect = on;
+            m_stats.n5Knobs = on ? (m_stats.n5Knobs | 4u) : (m_stats.n5Knobs & ~4u);
+        }
+        // n5-4 part 2: with setScopeDefer, the scope's vertices are written straight into device memory
+        // (Device::beginVertices: no copy per draw on the device) instead of host memory. PS2X_NATIVE_VERTEX_SPAN=1; off
+        // by default; set before the first draw.
+        void setVertexSpan(bool on)
+        {
+            m_pendingVertices.enable(on ? &m_device : nullptr, &m_stats);
+            m_stats.n5Knobs = on ? (m_stats.n5Knobs | 8u) : (m_stats.n5Knobs & ~8u);
+        }
+        // GS memory on the GPU as well (Device::gsMemoryOp, B5): targets are stored into the GPU's copy and textures
+        // decoded from it there; GSMemory gets the GPU's copy back only when the CPU reads or writes those pages.
+        // Exact mode with GPU textures, where the device has it; on by default, fixed at the first target.
+        void setGpuMemory(bool on) { m_wantMirror = on; }
+        bool gpuMemory() const { return m_mirror; }
+        // Masked writes (s4g; off here, the game's back end turns them on unless PS2X_NATIVE_MASKED_WRITE=0, n4-1): a
+        // write through GS memory into pages whose GPU copy is newer no longer reads them back first; GSMemory records
+        // the bits it writes there and they are merged into the GPU's copy (GsMemoryOp::Merge) before its next use or
+        // read-back.
+        void setMaskedWrite(bool on) { m_maskedWrite = on; }
+        // n4-b b8 (PS2X_NATIVE_MERGE_TOUCHED, on by default; =0 every masked page at each merge, as before): a pass,
+        // upload or decode merges the masked pages it touches alone; the others wait for the op that touches them (a
+        // read-back or CLUT check still merges them all), so several transfers' pages go into one merge.
+        void setMergeTouched(bool on) { m_mergeTouched = on; }
+        // n4-b b6 (PS2X_NATIVE_SAME_WRITES, on by default): writes through GS memory that leave the bytes as they were
+        // do not make the page newer (its textures and the GPU's copy stay valid).
+        void setSameWrites(bool on) { m_memory.setSameWrites(on); }
+        // n5-1 (PS2X_NATIVE_FAST_UPLOAD, default off): host-to-local uploads store runs of pixels per format (GSMemory).
+        void setFastUpload(bool on)
+        {
+            m_memory.setFastUpload(on);
+            m_stats.n5Knobs = on ? (m_stats.n5Knobs | 1u) : (m_stats.n5Knobs & ~1u);
+        }
+        // n6-1 (PS2X_NATIVE_UPLOAD_SPAN, default off, acts with setFastUpload): the fast upload loop takes one address
+        // per group of a block row's pixels (GSMemory::uploadSpan); the same result as n5-1's loop.
+        void setUploadSpan(bool on)
+        {
+            m_memory.setUploadSpan(on);
+            m_stats.n6Knobs = on ? (m_stats.n6Knobs | 1u) : (m_stats.n6Knobs & ~1u);
+        }
+        // n6-2 (PS2X_NATIVE_CLUT_PAGES, default off): a CLUT load whose source pages are unchanged since the same load
+        // takes that load's entries, and its palette hash (GSMemory::setClutPages); the same result.
+        void setClutPages(bool on)
+        {
+            m_memory.setClutPages(on);
+            m_stats.n6Knobs = on ? (m_stats.n6Knobs | 2u) : (m_stats.n6Knobs & ~2u);
+        }
+        // n5-2 (PS2X_NATIVE_PALETTE_CACHE, default off): cached palette hashes; a CLUT load that changes no entry keeps
+        // the open draw going (GSMemory).
+        void setPaletteCache(bool on)
+        {
+            m_memory.setPaletteCache(on);
+            m_stats.n5Knobs = on ? (m_stats.n5Knobs | 2u) : (m_stats.n5Knobs & ~2u);
+        }
+        // n4-2 (PS2X_NATIVE_CLUT_CPU, on by default, acts with masked writes only): a CLUT load whose texels the CPU
+        // wrote since the GPU last stored into their pages reads GSMemory's copy without fetching those pages.
+        void setClutFromCpu(bool on, bool verify = false)
+        {
+            m_clutFromCpu = on;
+            m_clutVerify = verify;
+        }
+        // Truncate Gouraud colour and fog like the port's software GS (DrawFlag::SwRounding), for comparisons with it.
+        void setSoftwareRounding(bool on) { m_swRounding = on; }
+        // PS2X_NATIVE_ANISOTROPY: the most taps (2, 4, 8, 16) of a 3D draw's bilinear filter, 0 off (the default). Needs a
+        // device made with DeviceOptions::anisotropy; issue() flags the draws, gs_draw.hlsl (GS_ANISO) filters them.
+        void setAnisotropy(uint32_t limit) { m_anisotropy = limit; }
+        bool exact() const { return m_exact; }
+
+        // A target made again starts as tall as it has been (m_heights); on by default.
+        void setHeightHints(bool on) { m_heightHints = on; }
+        // Debugging: the first `lines` target events (made, grown, dropped and why) on stderr.
+        void setDebug(uint32_t lines) { m_debugLines = lines; }
+        // Debugging: called with every texture decoded (RGBA8, its draw's state).
+        std::function<void(const GSDrawState &, const std::vector<uint32_t> &, uint32_t, uint32_t)> onTextureDecoded;
+        const std::string &error() const { return m_error; }
+        // Testing (PS2X_NATIVE_FAIL_AT): the GPU path fails as if a device call had.
+        void fail(const std::string &why)
+        {
+            if (m_error.empty())
+                m_error = why;
+        }
+        // After a failure: every target's drawn pages into GS memory if the device still works (a failure that was not
+        // the device's); true when they all came back. error() stays.
+        bool rescue();
+
+    private:
+        struct Target
+        {
+            uint32_t block = 0, bw = 1;       // FBP / ZBP in blocks, FBW
+            uint8_t psm = 0;                  // CT32 (also CT24), CT16, CT16S or a Z format
+            bool depth = false;
+            uint32_t width = 0, height = 0;   // GS pixels
+            std::unique_ptr<Texture> texture; // at the output scale
+            std::bitset<512> pages;
+            std::bitset<512> dirty;           // its pages drawn since they were last copied into GS memory
+            std::bitset<512> stale;           // its pages written through GS memory since (refresh: GS memory into it)
+            uint64_t used = 0;                // m_field when last drawn or read
+            uint64_t id = 0, version = 0;     // which target, and a count of its content changes (textures made from it)
+        };
+        static constexpr uint32_t kTexelSources = 4; // n4-b b7: targets one texture is made from at most
+        struct CachedTexture
+        {
+            std::unique_ptr<Texture> texture;
+            uint64_t used = 0;
+            std::bitset<512> pages; // its texels' pages and their write count when it was decoded (part of its key)
+            uint64_t version = 0;
+            size_t bytes = 0;
+            struct Part
+            {
+                uint64_t id = 0, version = 0; // made from that target (id) at that version on the GPU
+                Rect area{};                  // the texels made from it
+            };
+            std::array<Part, kTexelSources> parts{}; // texelSources' targets (the first partCount)
+            uint32_t partCount = 0;
+            bool decoded = false;                   // the other texels are GS memory's at `version`
+            bool storage = false;                   // made gpuWritten: the GPU can decode into it (B5)
+            uint32_t scale = 1;                     // scale-native: texels per GS texel (m_scale for a scaled one)
+            bool fromTarget = false;                // anisotropy: some texels were drawn by the GS (kept for the draws: never filtered)
+            std::unique_ptr<Texture> spare;         // setScopeDefer: the other texture of a refill the kept draws read
+        };
+
+        void flush();
+        // fromTarget: CachedTexture::fromTarget of `texture`; perspective: the draw has a triangle whose Q changes.
+        void issue(const GSDrawState &state, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &draw);
+        // Targets for a draw of `state` reaching `rows` rows; false when there is none (error, or nothing to draw).
+        bool bind(const GSDrawState &state, uint32_t rows);
+        Target *find(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const;
+        // find, or a target of the same layout (width, format) that starts whole page rows before `block` and reaches
+        // it: the same memory, `offset` rows down in that target.
+        Target *findView(uint32_t block, uint32_t bw, uint8_t psm, bool depth, uint32_t &offset) const;
+        bool isMain(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const;
+        // The most rows a target there can have (begin()'s: their height).
+        uint32_t rowLimit(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const;
+        // The target, at least `rows` tall, made from GS memory when missing or too short (as tall as `reach`, the rows the
+        // draw's scissor allows, when no other target is there); others on its pages copied back and dropped. nullptr
+        // when `keep` (the draw's frame buffer) is on its pages. With `offset`, a view inside a target of the same layout
+        // (findView) is that target, `*offset` rows down.
+        Target *acquire(uint32_t block, uint32_t bw, uint8_t psm, bool depth, uint32_t rows, const Target *keep, uint32_t reach = 0,
+                        uint32_t *offset = nullptr);
+        // keep (grow-keep): the target's texture is moved there instead of freed (a taller target copies from it).
+        void drop(Target *target, const char *why, std::unique_ptr<Texture> *keep = nullptr);
+        // grow-keep: `old`'s pixels (a target `width` x `height` on the same layout, gone) on `pages` into `target`.
+        bool keepGrown(Target &target, Texture &old, uint32_t width, uint32_t height, const std::bitset<512> &pages);
+        void event(const char *what, const Target &target, const char *why);
+        // The target's dirty pages among `pages` copied back into GS memory.
+        bool sync(Target &target, const std::bitset<512> &pages);
+        // GS memory on the GPU (B5). chooseMode: exact and mirror mode, fixed at the first call. store: sync into the
+        // GPU's copy only (no read-back). uploadMirror: pages GSMemory has newer into the GPU's copy. fetch: pages the
+        // GPU's copy has newer back into GSMemory (outside a frame). mirrorBox: a target's pixels on `pages`.
+        void chooseMode();
+        bool store(Target &target, const std::bitset<512> &pages);
+        bool uploadMirror(const std::bitset<512> &pages);
+        bool flushMasked(); // masked writes into the GPU's copy (all pages GSMemory recorded bits on)
+        bool flushMasked(const std::bitset<512> &pages); // those of `pages` (all with setMergeTouched off)
+        bool fetch(const std::bitset<512> &pages, FetchReason why);
+        bool mirrorPass(GsMemoryOp::Kind kind, Target &target, const std::bitset<512> &pages);
+        bool gpuDecode(const GSDrawState &state) const;
+        static std::bitset<512> spill(const Target &target, const std::bitset<512> &pages);
+        // Targets on `pages` copied back into GS memory (a read through it), or that and their copies of `pages` stale (a
+        // write through it: refreshed from GS memory before the target is drawn or read again).
+        // In mirror mode (setGpuMemory) the targets go into the GPU's copy and GSMemory gets the pages back (fetch) unless
+        // `toCpu` is false (the GPU decodes the texture that reads them).
+        void syncPages(const std::bitset<512> &pages, FetchReason why = FetchRead, bool toCpu = true);
+        bool syncTargets(const std::bitset<512> &pages);
+        bool clutMatchesGpu(const GSTex0Reg &tex0, const GSTexClutReg &texclut, const std::bitset<512> &stale); // syncPages without the fetch; false: a store failed
+        void writePages(const std::bitset<512> &pages);
+        // A target's stale pages from GS memory (page-row runs, at 1x, scaled up by the device).
+        bool refresh(Target &target);
+        // Part of a target from GS memory at 1x, as the target holds it.
+        void readMemory(const Target &target, uint32_t x0, uint32_t y0, uint32_t width, uint32_t height, std::vector<uint32_t> &out) const;
+        bool open();
+        void close(ScopeEnd why = EndOther);
+        void prepareTexture(const GSDrawState &state);
+        // The one target whose drawn pages a texture reads, when the GPU can make the texels from it (setGpuTextures).
+        struct TexelSource
+        {
+            Target *target = nullptr;
+            Rect area;              // the texels it holds (the texture may start above it or reach below it)
+            uint32_t x = 0, y = 0;  // the target pixel of texel (area.x0, area.y0)
+            TargetTexels how;
+        };
+        // Those targets in `out` (at most kTexelSources), their number returned; 0: none, the texels are decoded from GS
+        // memory. `several` (n4-b b7, setTexelSources; not for a draw that reads its own targets): every target drawn
+        // there that is such a source (up to kTexelSources), the drawn pages of the others there going back into GS
+        // memory and being decoded with the texels no source covers; else only when one target drew there.
+        // own: the target to take when several is off, more than one has drawn pages there and the texture starts in it (null: none).
+        uint32_t texelSources(const GSDrawState &state, const std::bitset<512> &pages, bool several, Target *own, TexelSource *out) const;
+        // setFeedbackRuns: the texels the primitive can read (its U/V bounds, the wrap mode) are inside the texture's
+        // copied area and were not drawn since the copy (m_feedbackDrawn).
+        bool feedbackClean(const GSPrimitiveBatch &batch, bool sprite) const;
+        const Texture *texture(const GSDrawState &state);
+        Texture *scratchDepth(uint32_t width, uint32_t height);
+        // setScopeDefer: flushes the pending primitive, then ends the open scope unless deferral is on and the device op
+        // that follows touches neither of its targets (`a`, `b`; null: no target), which then goes in before its draws.
+        void closeUnless(ScopeEnd why, const Target *a, const Target *b = nullptr);
+        // The texture a refill of `slot` writes: its own, or its spare when the kept draws read it and the refill writes
+        // every texel (`whole`); else the scope ends first. nullptr: error.
+        Texture *refillTexture(CachedTexture &slot, bool whole);
+        void emit(const Draw &draw); // to the device, or kept for the scope's end (setScopeDefer)
+        void traceDraw(const Draw &draw); // PS2X_NATIVE_DRAW_TRACE: the draw's effect on its target, read back (numbers only)
+
+        Device &m_device;
+        ClassClock *m_cls = nativeClassClockR(); // R0d: PS2X_NATIVE_FRAME_TIMING >= 3, the shared class clock, else null
+        GSMemory &m_memory;
+        uint32_t m_scale;
+        std::vector<std::unique_ptr<Target>> m_targets;
+        // The tallest each layout's target has been (key: block, bw, psm, depth), kept when the target goes: made again,
+        // it starts that tall where the pages are free (s4c: a game that draws a buffer strip by strip every frame
+        // made it a page row taller per strip, each step a store, a drop and a new target).
+        std::map<uint64_t, uint32_t> m_heights;
+        Target *m_color = nullptr, *m_depth = nullptr; // the draws' (m_depth null: no Z, a scratch buffer)
+        uint32_t m_yOffset = 0;                        // the draws' rows down in m_color (a view inside it, findView)
+        struct BindKey
+        {
+            uint32_t colorBlock = 0, bw = 0, zBlock = 0;
+            uint8_t colorPsm = 0, zPsm = 0;
+            bool z = false;
+        } m_bound;                                     // what bind() bound them for
+        bool m_open = false;                           // the device records draws into them
+        uint64_t m_lastScopeTarget = 0;                // Stats::sameTargetScopes
+        uint32_t m_scopeDraws = 0;                     // Stats::draws when the scope opened
+        bool m_scopeDefer = true;
+        bool m_zJoin = true; // setZJoin
+        bool m_vertexDirect = false; // setVertexDirect
+        size_t m_batchStart = 0;     // setVertexDirect: the pending batch's first vertex in m_pendingVertices
+        bool m_batchKept = false;    // setVertexDirect: emit() kept a draw of the batch being issued
+        bool m_bindIdle = false; // Stats::idleBinds: a target bound since the last scope opened
+        Texture *m_scopeColor = nullptr, *m_scopeDepth = nullptr; // the open scope's targets
+        struct PendingDraw
+        {
+            Draw draw;
+            size_t vertices = 0; // its first vertex in m_pendingVertices
+        };
+        std::vector<PendingDraw> m_pending; // setScopeDefer: the open scope's draws, recorded when it ends
+        // The scope's vertices. Without setVertexSpan a std::vector, as before. With it, a device span opened at the
+        // first vertex and ended by clear() once the scope's draws are recorded; a span that runs full is copied to
+        // host memory (the rest of the scope goes there) and the next one asks the device for more room. Only written
+        // (device memory may be write-combined); the device draws the vertices inside its span where they are.
+        class VertexSink
+        {
+        public:
+            ~VertexSink() { end(0); }
+            void enable(Device *device, Stats *stats)
+            {
+                clear();
+                m_device = device;
+                m_stats = stats;
+            }
+            size_t size() const { return m_span ? m_size : m_host.size(); }
+            bool empty() const { return size() == 0; }
+            GpuVertex *data() { return m_span ? m_span : m_host.data(); }
+            void push_back(const GpuVertex &v)
+            {
+                if (room(1))
+                    m_span[m_size++] = v;
+                else
+                    m_host.push_back(v);
+            }
+            void insert_end(const GpuVertex *first, const GpuVertex *last)
+            {
+                const size_t n = static_cast<size_t>(last - first);
+                if (room(n))
+                {
+                    std::memcpy(m_span + m_size, first, n * sizeof(GpuVertex));
+                    m_size += n;
+                }
+                else
+                    m_host.insert(m_host.end(), first, last);
+            }
+            void shrink(size_t n) // to n vertices (n <= size())
+            {
+                if (m_span)
+                    m_size = std::min(m_size, n);
+                else
+                    m_host.resize(std::min(m_host.size(), n));
+            }
+            // After the scope's draws: the span ends with its vertices (the device keeps them until the GPU drew them).
+            void clear()
+            {
+                end(m_size);
+                m_host.clear();
+                m_tried = false;
+            }
+
+        private:
+            // True: n more vertices go to the span (opened at the scope's first vertex). False: to m_host.
+            bool room(size_t n)
+            {
+                if (m_span)
+                {
+                    if (m_cap - m_size >= n)
+                        return true;
+                    spill();
+                    return false;
+                }
+                return m_device && !m_tried && m_host.empty() && attach(n);
+            }
+            bool attach(size_t n);
+            void spill();
+            void end(size_t count);
+
+            Device *m_device = nullptr; // setVertexSpan
+            Stats *m_stats = nullptr;
+            std::vector<GpuVertex> m_host;
+            GpuVertex *m_span = nullptr;
+            size_t m_size = 0, m_cap = 0;
+            uint32_t m_ask = 16384u; // vertices asked for at least (grows after a spill)
+            bool m_tried = false;    // a span was asked for in this scope already
+        };
+        VertexSink m_pendingVertices;
+        std::unordered_set<const Texture *> m_pendingTextures; // the textures they read
+        const GpuVertex *m_emitSource = nullptr;              // issue()'s vertices kept last (both alpha test passes)
+        uint32_t m_emitCount = 0;
+        size_t m_emitOffset = 0;
+        uint32_t m_width = 0, m_height = 0;            // m_color's, GS pixels
+        float m_depthScale = 1.0f / 65536.0f;
+        float m_zMax = 65535.0f;
+        std::map<std::pair<uint32_t, uint32_t>, std::unique_ptr<Texture>> m_scratch; // depth for draws without Z
+        // begin()'s targets (render_proto).
+        GSFrameReg m_mainFrame{};
+        GSZbufReg m_mainZbuf{};
+        uint32_t m_mainWidth = 0, m_mainHeight = 0;
+        bool m_haveMain = false;
+        std::map<std::vector<uint64_t>, CachedTexture> m_textures;
+        size_t m_textureBytes = 0;
+        GSDrawState m_state{};
+        bool m_haveState = false;
+        const Texture *m_texture = nullptr; // the current draw's, decoded when its first batch arrived
+        uint64_t m_clutVersion = 0;
+        bool m_blendFloor = true;
+        bool m_wantExact = true, m_exact = false, m_modeChosen = false, m_swRounding = false;
+        bool m_feedback = false;     // the current draw's texture is one of its targets: one batch a draw
+        bool m_feedbackColor = false; // m_feedback through the colour target alone, its texels copied from it on the GPU
+        bool m_feedbackRuns = true;
+        uint64_t m_writeEpoch = 0, m_feedbackEpoch = 0; // writePages calls, and their count when the texture was made
+        // The target pixels drawn since the texture was made (inclusive, a pixel of margin; empty when x0 > x1).
+        int32_t m_feedbackDrawn[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+        bool m_gpuTextures = true;
+        std::unique_ptr<Texture> m_samples; // sync at an upscale: a target's centre samples, read back at 1x
+        TexelSource m_source;        // prepareTexture's for texture()
+        std::array<TexelSource, kTexelSources - 1> m_moreSources{}; // the others texture() makes its texels from (b7)
+        uint32_t m_moreCount = 0;
+        bool m_texelSources = true;
+        bool m_feedbackSource = true;
+        // scale-native (PS2X_NATIVE_RT_SCALE=1, off by default; read by the constructor, upscaled targets only): a texture
+        // the targets cover whole (no band from GS memory), not indexed and not REGION_REPEAT, is made at m_scale texels
+        // per GS texel from the targets' own pixels instead of their centre samples; gs_draw.hlsl samples it through
+        // DrawConstants::texScale. Past kScaledBudget bytes of such textures a new one is made at 1x. Exit line: counts.
+        bool m_rtScale = false;
+        uint64_t m_scaledMade = 0, m_scaledFallback = 0, m_scaledDraws = 0;
+        size_t m_scaledPeak = 0;
+        // bloom-native (PS2X_NATIVE_BLOOM_1X=1, off by default; read by the constructor, needs m_rtScale; an even scale also needs
+        // Device::texelsMeanSupported, m_bloomMean: the mean of the 2x2 centre samples of each block, bloom-even): a
+        // pass of the game's bloom chain reads the centre samples of its target (a 1x texture) instead of its scaled texels. The GS
+        // filters a target one GS texel at a time; between the scaled texels the footprint is 1 / m_scale of that, so every
+        // stage of the chain blurred too little and the halo came out 1 / m_scale as wide. bloomPass() and bloomShape()
+        // (gs_renderer.cpp) say which draws. m_bloomKey: the kept state is a bloom pass; m_bloomShape: bloomShape() of the
+        // current draw's first primitive, 0 when it is not one. Exit line: the draws that read the 1x texture.
+        bool m_bloom1x = false, m_bloomKey = false, m_bloomMean = false;
+        uint32_t m_bloomShape = 0;
+        uint64_t m_bloomDraws = 0;
+        // grow-keep (PS2X_NATIVE_GROW_KEEP=1, off by default; read by the constructor, needs m_rtScale and
+        // Device::targetCopySupported, used in mirror mode; seam-1126): a target that has to grow is made again (acquire)
+        // from GS memory at 1x, so the pages it had drawn at the scale came back as m_scale x m_scale blocks, a seam at its old
+        // height in every texture made from it. With the knob the old target's own pixels are copied into the new one after
+        // that load, on its pages nothing wrote in GS memory since (not stale: transfers and CPU writes there come from GS
+        // memory); its store into GS memory stays. Exit line: counts.
+        bool m_growKeep = false;
+        uint64_t m_growTargets = 0, m_growPages = 0, m_growStalePages = 0;
+        // grow-keep, the batch drawn again (submit): at an upscale the block of a target row y starts above y (its first
+        // S / 2 rows sample inside row y - 1), so a primitive ending in the old target's last row also draws on the top of the
+        // next row's block, outside the old target; when a primitive outgrows the bound target in the same state, the pending
+        // batch of that state (drawn into the old target) goes again into the grown one over that next row only.
+        // m_grewBlock / m_grewHeight: the last kept grow (keepGrown); m_spillRow0 / 1: issue()'s scissor rows meanwhile.
+        uint32_t m_grewBlock = UINT32_MAX, m_grewHeight = 0, m_spillRow0 = 0, m_spillRow1 = 0;
+        uint64_t m_growRedraws = 0;
+        // sprite cover (PS2X_NATIVE_SPRITE_COVER=1, off by default; read by the constructor, a scale above 1; top-edge-1126):
+        // GPU pixel i samples GS (i + 0.5) / S - 0.5, so at an upscale a sprite from a whole GS coordinate e leaves the first
+        // subpixel row (column) of pixel e's block, which samples e - (S - 1) / 2S, and draws the first one of the block past
+        // its end; a sprite from e - 1/16 (a filter's half-texel strip) leaves it too, a dark line on the top and left of a
+        // picture made of them. With the knob each edge goes to ceil(e) - 0.5 (the edge of the 1x pixels the GS covers), S and T
+        // (U and V with FST) extended along the same line: every subpixel is drawn iff the GS draws its 1x pixel. Exit line.
+        // A triangle with its legs on the axes (vertices on two x and two y values: half of a quad, as full-screen passes draw
+        // them) and Z, fog, Q (with Gouraud the colour) the same at its vertices goes the same way: each vertex to ceil(e) - 0.5,
+        // S and T along its plane; a quad's halves share their corners, which move the same. Other triangles stay as they are.
+        // rev3: a sprite's edge band (its subpixels between a moved edge and the GS's outermost sample on that axis, the 1x
+        // pixel centre ceil(e) at the low edge, ceil(e) - 1 at the high one) keeps S, T (U, V) at that centre's value: the GS
+        // reads no texel past it for that pixel, so the band reads none either (extended along the line, a bilinear REPEAT
+        // read the texture's far side there: a 1-subpixel line). Such a sprite goes out as up to 3 x 3 quads (S follows x
+        // only, T y only); a Gouraud sprite with two colours stays one quad. A covered triangle is cut at those centres into up to
+        // 3 x 3 cells (convex polygons, fanned), S and T on its plane at the position clamped into the centres' range.
+        bool m_spriteCover = false;
+        uint64_t m_coverSprites = 0, m_coverEmpty = 0, m_coverLeft = 0, m_coverTriangles = 0, m_coverBands = 0;
+        uint64_t m_coverPlain = 0, m_coverSame = 0, m_coverPieces = 0; // rev4: one piece (no texture / the same texels), pieces of the edge bands
+        uint32_t m_textureScale = 1;     // CachedTexture::scale of the texture texture() last returned (1 with the knob off)
+        uint32_t m_textureKeptScale = 1; // m_textureScale of m_texture (the kept batch's texture)
+        // PS2X_NATIVE_ANISOTROPY (setAnisotropy): the limit (0 off), CachedTexture::fromTarget of the texture texture() last
+        // returned and of m_texture, whether the pending batch has a triangle whose Q changes (3D: 2D triangles have one
+        // Q), and the exit line's counts: draws filtered, left out as 2D, left out for a texture made from a target.
+        uint32_t m_anisotropy = 0;
+        bool m_textureFromTarget = false, m_textureKeptFromTarget = false, m_perspective = false;
+        uint64_t m_anisoDraws = 0, m_anisoFlat = 0, m_anisoTarget = 0;
+        uint64_t m_nextTargetId = 1;
+        std::bitset<512> m_transferPages; // the destination of the transfer under way
+        uint64_t m_field = 0;
+        std::vector<uint8_t> m_frameBytes; // readFrame's read-back, kept (about 10 MB at 3x)
+        uint32_t m_debugLines = 0;
+        const char *m_syncReason = ""; // why the next copy back happens (debug lines)
+        const char *m_frameMiss = "";  // frameMiss()
+        std::bitset<512> m_gpuPages;   // gpuPages()
+        bool m_wantMirror = true, m_mirror = false;
+        bool m_maskedWrite = false, m_mergeTouched = true;
+        bool m_clutFromCpu = true, m_clutVerify = false;
+        std::vector<uint8_t> m_clutVerifyCopy; // PS2X_NATIVE_CLUT_CPU=verify: the GPU's copy of the pages of a CLUT load
+        bool m_heightHints = true;
+        // The GSMemory page version the GPU's copy of each page holds (UINT64_MAX: unknown), and the pages whose GPU copy
+        // is newer than GSMemory's (a target stored there). GSMemory never writes those before fetch().
+        std::array<uint64_t, 512> m_mirrorVersion;
+        std::bitset<512> m_cpuStale;
+        std::vector<GpuVertex> m_vertices;
+        int32_t m_box[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}; // the pending draw's pixels (x1, y1 exclusive)
+        std::vector<std::unique_ptr<Buffer>> m_vuBuffers; // level B draws of the frame
+        Stats m_stats;
+        std::string m_error;
+    };
+}

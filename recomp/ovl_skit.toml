@@ -1,0 +1,18 @@
+# ps2_recomp configuration for the SKIT code overlay (tools/ovl2elf.py output). Paths are relative to the
+# repository root (run from there). The four overlays share their addresses: module gives each its own names.
+[general]
+input = "build/OV_PDVD_SKIT_US.elf"
+output = "build/recomp-out/ovl_skit"
+module = "skit"
+single_file_output = false
+output_worker_threads = 8
+# Function map (tools/funcmap.py; build.bat writes it): adds the functions only reached through pointers.
+ghidra_output = "build/ovl_skit_functions.csv"
+ghidra_map_merge = true
+patch_syscalls = false
+patch_cop0 = false
+patch_cache = false
+auto_stub_by_name = false
+direct_tail_calls = false
+skip = []
+stubs = []

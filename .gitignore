@@ -1,0 +1,54 @@
+# Nothing from the game may be committed: no disc image, no files from the disc, no code translated from it.
+
+# build output: the executable holds the translated game code (it ships only in release zips)
+/build/
+# recompiler output: the game's program translated to C++
+/generated/
+# files extracted from the disc (tools/disc.py extract)
+/disc/
+# disc images
+*.iso
+*.bin
+*.cue
+*.img
+*.mdf
+*.mds
+*.chd
+*.cso
+*.zso
+# ...but PCSX2 GS's prebuilt shader cache is part of the source
+!/thirdparty/pcsx2-gs/shadercache/*.bin
+
+# release packages
+/dist/
+
+# settings, logs and memory cards of a local run
+toa.ini
+toa.ini.tmp
+toa.log
+memcards/
+/mc0/
+/mc1/
+*.ps2
+states/
+logs/
+backups/
+# the player's own pictures for the launcher
+launcher-art/
+
+# local test tools (a link to a folder outside the repository)
+/tools/local
+
+# editors, OS, Python
+.vs/
+.vscode/
+*.user
+Thumbs.db
+desktop.ini
+__pycache__/
+
+# pinned dependency archives (cmake/deps.cmake)
+/.deps/
+
+# game art: the icon built from the user's own disc (cmake/toa_icon.cmake); never committed or published
+/assets-private/

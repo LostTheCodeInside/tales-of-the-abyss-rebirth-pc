@@ -1,0 +1,393 @@
+// The Controls page: player 1's bindings (toa.ini [Pad1]) for the keyboard and the first gamepad. A binding changes
+// by pressing the key or the gamepad control; the pad map lights up what is held, to check the bindings live.
+import { state } from './app.js';
+import { call } from './bridge.js';
+import { h, icon, clear, snackbar, dialog, paragraphs } from './ui.js';
+import {
+  ACTIONS, RESERVED, keyFromCode, keyLabel, padElements, firstPad, padFamily, padLabel, parseBinding, formatBinding,
+} from './input.js';
+
+let bindings = null; // action key -> parseBinding()
+let capturing = false;
+let frame = 0;
+let section = null;
+const keysDown = new Set();
+let lastPadId = '';
+
+function load() {
+  bindings = Object.fromEntries(ACTIONS.map(({ key }) => [key, parseBinding(state.pad[key])]));
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+async function save(previous, message) {
+  const pad = Object.fromEntries(ACTIONS.map(({ key }) => [key, formatBinding(bindings[key])]));
+  try {
+    await call('savePad', { pad });
+    state.pad = pad;
+    if (message) {
+      snackbar(message, previous ? {
+        label: 'Undo',
+        run: () => {
+          bindings = previous;
+          save(null, 'Undone');
+          render();
+        },
+      } : null);
+    }
+  } catch (error) {
+    snackbar(error.message);
+    load();
+  }
+  render();
+}
+
+function actionOf(key) {
+  return ACTIONS.find((action) => action.key === key);
+}
+
+function sameElement(a, b) {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+// Puts a key or a gamepad control on an action; another action that had it loses it (one control, one action).
+function assign(actionKey, device, value) {
+  const previous = clone(bindings);
+  const list = device === 'pad' ? 'pad' : 'keys';
+  const moved = [];
+  for (const { key } of ACTIONS) {
+    if (key === actionKey) continue;
+    const before = bindings[key][list].length;
+    bindings[key][list] = bindings[key][list].filter((item) => !sameElement(item, value));
+    if (bindings[key][list].length !== before) moved.push(actionOf(key).label);
+  }
+  bindings[actionKey][list] = [value];
+  const label = device === 'pad' ? padLabel(value, padFamily(firstPad())) : keyLabel(value);
+  const action = actionOf(actionKey).label;
+  save(previous, moved.length ? `${label} moved from ${moved.join(', ')} to ${action}` : `${action}: ${label}`);
+}
+
+function clearBinding(actionKey, device) {
+  const previous = clone(bindings);
+  bindings[actionKey][device === 'pad' ? 'pad' : 'keys'] = [];
+  save(previous, `${actionOf(actionKey).label}: ${device === 'pad' ? 'gamepad' : 'keyboard'} cleared`);
+}
+
+function resetAction(actionKey) {
+  const previous = clone(bindings);
+  const fallback = parseBinding(state.init.padDefaults[actionKey]);
+  for (const { key } of ACTIONS) {
+    if (key === actionKey) continue;
+    bindings[key].keys = bindings[key].keys.filter((item) => !fallback.keys.some((other) => sameElement(item, other)));
+    bindings[key].pad = bindings[key].pad.filter((item) => !fallback.pad.some((other) => sameElement(item, other)));
+  }
+  bindings[actionKey] = fallback;
+  save(previous, `${actionOf(actionKey).label}: back to the default`);
+}
+
+async function resetAll() {
+  const choice = await dialog({
+    title: 'Reset every control?',
+    iconName: 'reset',
+    body: paragraphs('All buttons and stick directions go back to the defaults: face buttons on the arrow keys, the left stick on WASD, and the gamepad as on a PS2 pad.'),
+    actions: [
+      { label: 'Cancel', value: false, autofocus: true },
+      { label: 'Reset', value: true, kind: 'filled' },
+    ],
+  });
+  if (!choice) return;
+  const previous = clone(bindings);
+  bindings = Object.fromEntries(ACTIONS.map(({ key }) => [key, parseBinding(state.init.padDefaults[key])]));
+  save(previous, 'Controls reset to the defaults');
+}
+
+// ---- Capture -----------------------------------------------------------------------------------------------
+
+async function capture(actionKey, device) {
+  if (capturing) return;
+  capturing = true;
+  const action = actionOf(actionKey);
+  const pad = firstPad();
+  const error = h('div', { class: 'capture__error', role: 'alert' });
+  const hint = device === 'pad'
+    ? (pad ? `Listening to ${shortName(pad.id)}.` : 'No gamepad seen yet: connect it and press any button on it.')
+    : 'Esc, F1 to F5, F8, F9 and F11 belong to the game window.';
+  const body = h('div', { class: 'capture' },
+    h('div', { class: 'capture__icon' }, icon(device === 'pad' ? 'gamepad' : 'keyboard', 'icon--lg')),
+    h('div', {}, device === 'pad' ? 'Press a button or push a stick' : 'Press a key'),
+    h('div', { class: 'capture__hint' }, hint),
+    error);
+  let cleanup = () => {};
+  const result = await dialog({
+    title: `${action.label} · ${device === 'pad' ? 'gamepad' : 'keyboard'}`,
+    body,
+    actions: [
+      { label: 'Clear', value: { clear: true } },
+      { label: 'Cancel', value: null },
+    ],
+    dismissValue: null,
+    onOpen: (element, finish) => {
+      if (device === 'keyboard') {
+        const onKey = (event) => {
+          if (event.code === 'Escape') return; // the dialog's own cancel
+          event.preventDefault();
+          event.stopPropagation();
+          const key = keyFromCode(event.code);
+          if (!key) {
+            error.textContent = 'The game has no name for that key; choose another.';
+            return;
+          }
+          if (RESERVED[key]) {
+            error.textContent = `${RESERVED[key]}; choose another key.`;
+            return;
+          }
+          finish({ value: key });
+        };
+        element.addEventListener('keydown', onKey, true);
+        cleanup = () => element.removeEventListener('keydown', onKey, true);
+      } else {
+        let baseline = padElements(firstPad());
+        let running = true;
+        const poll = () => {
+          if (!running) return;
+          const held = padElements(firstPad());
+          const fresh = [...held].find((item) => !baseline.has(item));
+          if (fresh) {
+            finish({ value: fresh });
+            return;
+          }
+          baseline = new Set([...baseline].filter((item) => held.has(item))); // released: may count again
+          requestAnimationFrame(poll);
+        };
+        requestAnimationFrame(poll);
+        cleanup = () => { running = false; };
+      }
+    },
+  });
+  cleanup();
+  capturing = false;
+  if (!result) return;
+  if (result.clear) clearBinding(actionKey, device);
+  else assign(actionKey, device, result.value);
+}
+
+function shortName(id) {
+  return (id || 'gamepad').replace(/\s*\((?:STANDARD GAMEPAD|XInput)[^)]*\)\s*/gi, ' ').replace(/\s+/g, ' ').trim() || 'gamepad';
+}
+
+// ---- Live check --------------------------------------------------------------------------------------------
+
+function live() {
+  frame = requestAnimationFrame(live);
+  if (!section || capturing) return;
+  const pad = firstPad();
+  const id = pad?.id ?? '';
+  if (id !== lastPadId) {
+    lastPadId = id;
+    renderStatus();
+  }
+  const held = padElements(pad);
+  for (const { key } of ACTIONS) {
+    const binding = bindings[key];
+    const active = binding.keys.some((item) => keysDown.has(item.toLowerCase()))
+      || binding.pad.some((item) => held.has(item) || (!/^[+-]/.test(item) && (held.has(`+${item}`) || held.has(`-${item}`))));
+    for (const element of section.querySelectorAll(`[data-live="${key}"]`)) element.classList.toggle('is-live', active);
+  }
+}
+
+function onKeyDown(event) {
+  if (capturing) return;
+  const key = keyFromCode(event.code);
+  if (key) keysDown.add(key.toLowerCase());
+}
+function onKeyUp(event) {
+  const key = keyFromCode(event.code);
+  if (key) keysDown.delete(key.toLowerCase());
+}
+function onBlur() {
+  keysDown.clear();
+}
+
+export function showControls() {
+  cancelAnimationFrame(frame);
+  frame = requestAnimationFrame(live);
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('blur', onBlur);
+}
+
+export function hideControls() {
+  cancelAnimationFrame(frame);
+  window.removeEventListener('keydown', onKeyDown);
+  window.removeEventListener('keyup', onKeyUp);
+  window.removeEventListener('blur', onBlur);
+  keysDown.clear();
+}
+
+// ---- Page --------------------------------------------------------------------------------------------------
+
+function focusRow(actionKey) {
+  const row = section?.querySelector(`#bind-${actionKey}`);
+  if (!row) return;
+  row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  row.classList.remove('is-flash');
+  void row.offsetWidth;
+  row.classList.add('is-flash');
+}
+
+function mapKey(actionKey, text, extra = '') {
+  const action = actionOf(actionKey);
+  const bound = bindings[actionKey].keys.length + bindings[actionKey].pad.length + bindings[actionKey].other.length > 0;
+  return h('button', {
+    class: `key ${extra} ${bound ? '' : 'is-unbound'}`, type: 'button', 'data-live': actionKey,
+    'data-face': action.face ? actionKey : null, 'aria-label': `${action.label}${bound ? '' : ' (unbound)'}`,
+    title: action.label, onclick: () => focusRow(actionKey),
+  }, text);
+}
+
+function padMap() {
+  const stick = (side) => {
+    const prefix = side === 'left' ? 'L' : 'R';
+    return h('div', { class: `padmap__group padmap__${side}stick` },
+      h('div', { class: 'padmap__cross' },
+        mapKey(`${prefix}Up`, '↑', 'key--round'), mapKey(`${prefix}Right`, '→', 'key--round'),
+        mapKey(`${prefix}Down`, '↓', 'key--round'), mapKey(`${prefix}Left`, '←', 'key--round'),
+        mapKey(`${prefix}3`, `${prefix}3`, 'key--stick')),
+      h('div', { class: 'padmap__stick-label' }, `${side === 'left' ? 'Left' : 'Right'} stick`));
+  };
+  return h('div', { class: 'padmap', 'aria-label': 'PS2 pad: pick a control to find its row' },
+    h('div', { class: 'padmap__top' },
+      h('div', { class: 'padmap__shoulders' }, mapKey('L2', 'L2', 'key--bumper'), mapKey('L1', 'L1', 'key--bumper')),
+      h('div', { class: 'padmap__shoulders' }, mapKey('R1', 'R1', 'key--bumper'), mapKey('R2', 'R2', 'key--bumper'))),
+    h('div', { class: 'padmap__body' },
+      h('div', { class: 'padmap__cross padmap__dpad' },
+        mapKey('Up', '↑'), mapKey('Right', '→'), mapKey('Down', '↓'), mapKey('Left', '←')),
+      stick('left'),
+      h('div', { class: 'padmap__middle' }, mapKey('Select', 'SELECT', 'key--wide'), mapKey('Start', 'START', 'key--wide')),
+      stick('right'),
+      h('div', { class: 'padmap__cross padmap__face' },
+        mapKey('Triangle', icon('face-triangle', 'icon--sm'), 'key--round key--face'),
+        mapKey('Circle', icon('face-circle', 'icon--sm'), 'key--round key--face'),
+        mapKey('Cross', icon('face-cross', 'icon--sm'), 'key--round key--face'),
+        mapKey('Square', icon('face-square', 'icon--sm'), 'key--round key--face'))),
+    h('ul', { class: 'padmap__legend' },
+      h('li', {}, h('span', { class: 'swatch swatch--live' }), 'pressed now'),
+      h('li', {}, h('span', { class: 'swatch swatch--unbound' }), 'nothing bound'),
+      h('li', {}, 'Pick a control to jump to its row')));
+}
+
+function caps(actionKey, device) {
+  const binding = bindings[actionKey];
+  const family = padFamily(firstPad());
+  const items = device === 'pad'
+    ? binding.pad.map((item) => h('span', { class: 'cap cap--pad' }, padLabel(item, family)))
+    : [...binding.keys.map((item) => h('span', { class: 'cap' }, keyLabel(item))),
+      ...binding.other.map((item) => h('span', { class: 'cap cap--other', title: item }, item))];
+  return items.length ? items : [h('span', { class: 'bind__none' }, 'Not set')];
+}
+
+function bindCell(actionKey, device) {
+  const action = actionOf(actionKey);
+  const bound = device === 'pad' ? bindings[actionKey].pad.length > 0 : bindings[actionKey].keys.length > 0;
+  const deviceName = device === 'pad' ? 'gamepad' : 'keyboard';
+  return h('div', {
+    class: 'bind', role: 'button', tabindex: '0', 'aria-label': `${action.label}, ${deviceName}: change`,
+    onclick: () => capture(actionKey, device),
+    onkeydown: (event) => {
+      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault();
+        capture(actionKey, device);
+      }
+    },
+  },
+  h('span', { class: 'bind__caps' }, caps(actionKey, device)),
+  bound ? h('button', {
+    class: 'icon-button icon-button--small bind__clear', type: 'button', 'aria-label': `Clear the ${deviceName} binding of ${action.label}`,
+    title: 'Clear', onclick: (event) => {
+      event.stopPropagation();
+      clearBinding(actionKey, device);
+    },
+  }, icon('close')) : null);
+}
+
+function table() {
+  const rows = [];
+  let group = '';
+  for (const action of ACTIONS) {
+    if (action.group !== group) {
+      group = action.group;
+      rows.push(h('div', { class: 'bindings__group' }, group));
+    }
+    rows.push(h('div', { class: 'binding', id: `bind-${action.key}`, 'data-live': action.key },
+      h('div', { class: 'binding__action' },
+        h('span', {
+          class: `binding__glyph ${action.glyph.length > 2 ? 'binding__glyph--text' : ''}`,
+          'data-face': action.face ? action.key : null, 'aria-hidden': 'true',
+        }, action.face ? icon(`face-${action.key.toLowerCase()}`, 'icon--sm') : action.glyph),
+        action.label),
+      bindCell(action.key, 'pad'),
+      bindCell(action.key, 'keyboard'),
+      h('button', {
+        class: 'icon-button icon-button--small', type: 'button', 'data-action': 'default',
+        'aria-label': `Default for ${action.label}`, title: 'Default', onclick: () => resetAction(action.key),
+      }, icon('reset'))));
+  }
+  return h('div', { class: 'card bindings' },
+    h('div', { class: 'bindings__head' },
+      h('span', {}, 'PS2 control'),
+      h('span', {}, icon('gamepad', 'icon--sm'), 'Gamepad'),
+      h('span', {}, icon('keyboard', 'icon--sm'), 'Keyboard'),
+      h('span', {})),
+    rows);
+}
+
+function renderStatus() {
+  const element = section?.querySelector('#pad-status');
+  if (!element) return;
+  const pad = firstPad();
+  element.classList.toggle('is-connected', Boolean(pad));
+  clear(element).append(icon('gamepad'),
+    h('span', {}, pad ? `${shortName(pad.id)}: press a button to see it light up.`
+      : 'No gamepad seen yet: press a button on it. The game uses the first gamepad.'));
+}
+
+// The keys the game window keeps for itself (input.js RESERVED): the player's first, then the ones for testing.
+function gameKeys() {
+  const row = (key, text) => h('li', { class: 'game-keys__row' }, h('span', { class: 'cap' }, key), h('span', {}, text));
+  return h('section', { class: 'card game-keys', 'aria-labelledby': 'game-keys-title' },
+    h('h2', { class: 'game-keys__title', id: 'game-keys-title' }, 'Keys of the game window'),
+    h('p', { class: 'game-keys__lead' }, 'They always do the same thing, so they cannot be bound to a button.'),
+    h('ul', { class: 'game-keys__list' },
+      row('F2', 'Opens the in-game menu'), row('F3', 'Shows the frame rate'), row('F5', 'Saves a save state'),
+      row('F9', 'Loads the save state'), row('F11', 'Switches full screen'), row('Esc', 'Lets go of the mouse')),
+    h('div', { class: 'game-keys__sub' }, 'Testing keys'),
+    h('ul', { class: 'game-keys__list game-keys__list--testing' },
+      row('F1', 'A panel that shows what the game is doing'), row('F4', 'Reloads the patch files (.pnach)'),
+      row('F8', 'Writes a test capture of about 32 MB into the game\'s folder')));
+}
+
+function render() {
+  const unbound = ACTIONS.filter(({ key }) => bindings[key].keys.length + bindings[key].pad.length + bindings[key].other.length === 0).length;
+  if (!section) return;
+  clear(section).append(
+    h('header', { class: 'banner banner--pad' },
+      h('div', { class: 'banner__text' },
+        h('div', { class: 'banner__overline' }, h('span', { class: 'serial' }, 'Player 1'), 'Keyboard and the first gamepad',
+          unbound ? h('span', { class: 'chip chip--error' }, icon('warning'), `${unbound} not bound`) : null),
+        h('h1', { id: 'controls-title' }, 'Controls'),
+        h('p', { class: 'banner__lead' }, 'Pick a binding in the table, then press the key or the control.'),
+        h('div', { class: 'pad-status', id: 'pad-status', role: 'status' })),
+      h('button', { class: 'button button--outlined banner__corner', type: 'button', onclick: resetAll }, icon('reset'), 'Reset all'),
+      padMap()),
+    table(),
+    gameKeys());
+  renderStatus();
+}
+
+export function renderControls(element) {
+  section = element;
+  if (!bindings) load();
+  render();
+}

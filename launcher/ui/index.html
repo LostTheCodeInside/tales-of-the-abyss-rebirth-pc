@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: https://art.toa-launcher.example toa-app://art; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tales of the Abyss</title>
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/app.css">
+  <script type="module" src="js/app.js"></script>
+</head>
+<body>
+  <div class="app">
+    <nav class="rail" aria-label="Sections">
+      <a class="rail__item" href="#play" data-page="play" aria-current="page">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#play"/></svg></span>
+        <span class="rail__label">Play</span>
+      </a>
+      <a class="rail__item" href="#settings" data-page="settings">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#settings"/></svg></span>
+        <span class="rail__label">Settings</span>
+      </a>
+      <a class="rail__item" href="#controls" data-page="controls">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#gamepad"/></svg></span>
+        <span class="rail__label">Controls</span>
+      </a>
+      <a class="rail__item" href="#saves" data-page="saves">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#save"/></svg></span>
+        <span class="rail__label">Saves</span>
+      </a>
+      <a class="rail__item" href="#tools" data-page="tools">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#tools"/></svg></span>
+        <span class="rail__label">Tools</span>
+      </a>
+      <span class="rail__status" id="rail-status" hidden>
+        <span class="rail__dot" aria-hidden="true"></span>
+        <span>In game</span>
+      </span>
+    </nav>
+
+    <main class="pane" id="pane">
+      <section class="page" id="page-play" data-page="play" aria-labelledby="play-title"></section>
+      <section class="page" id="page-settings" data-page="settings" aria-labelledby="settings-title" hidden></section>
+      <section class="page" id="page-controls" data-page="controls" aria-labelledby="controls-title" hidden></section>
+      <section class="page" id="page-saves" data-page="saves" aria-labelledby="saves-title" hidden></section>
+      <section class="page" id="page-tools" data-page="tools" aria-labelledby="tools-title" hidden></section>
+    </main>
+  </div>
+
+  <div class="drop-hint" id="drop-hint" hidden>
+    <svg class="icon icon--xl" aria-hidden="true"><use href="icons.svg#disc"/></svg>
+    <p>Drop the disc image to use it</p>
+  </div>
+  <div class="snackbar" id="snackbar" role="status" aria-live="polite" hidden>
+    <span class="snackbar__text"></span>
+    <button class="button button--text snackbar__action" type="button" hidden></button>
+  </div>
+  <dialog class="dialog" id="dialog"></dialog>
+</body>
+</html>

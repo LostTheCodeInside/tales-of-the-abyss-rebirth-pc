@@ -1,0 +1,2161 @@
+// toa_launcher.exe: the settings, controls and saves of the Tales of the Abyss port in a window (WebView2 showing
+// the page in launcher-ui\ next to the program), and the button that starts toa.exe.
+//
+//   toa_launcher.exe [--play]
+//
+// --play (the desktop shortcut "Play") starts the game at once; the window only opens when the game fails.
+//
+// The page and this program exchange JSON strings (launcher/ui/js/bridge.js): {id, cmd, args} from the page,
+// {id, ok, result | error} and {event, data} back. Everything the page asks for is checked here: settings against
+// the allowlist of config.cpp, names against childPath. Test hooks: TOA_LAUNCHER_DEVTOOLS=1 opens the developer
+// tools; TOA_LAUNCHER_DEVTOOLS_PORT=<port> opens the DevTools protocol on localhost; TOA_LAUNCHER_CAPTURE=<file.png>
+// (with TOA_LAUNCHER_PAGE=<page>, TOA_LAUNCHER_THEME=light|dark and
+// TOA_LAUNCHER_SIZE=<width>x<height>) saves the rendered page as an image and exits (launcher-shots).
+#include "com.h"
+#include "config.h"
+#include "disc.h"
+#include "display_auto.h"
+#include "game_icon.h"
+#include "json.h"
+#include "memcard.h"
+#include "saves.h"
+#include "util.h"
+
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#include <tlhelp32.h>
+
+#include <WebView2.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <exception>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    using json::Value;
+    using namespace toa;
+
+    constexpr const char *kVersion = TOA_VERSION; // project(VERSION) in the top CMakeLists.txt
+    constexpr wchar_t kWindowClass[] = L"ToaLauncherWindow";
+    constexpr wchar_t kTitle[] = L"Tales of the Abyss";
+    constexpr wchar_t kAppHost[] = L"app.toa-launcher.example"; // .example: a name no real site can have
+    constexpr wchar_t kArtHost[] = L"art.toa-launcher.example";
+    constexpr wchar_t kAppOrigin[] = L"https://app.toa-launcher.example/";
+    constexpr const char *kDefaultIso = "Tales of the Abyss (USA).iso"; // next to the repository, as toa.exe looks for it
+
+    constexpr UINT WM_APP_POST = WM_APP + 1;   // lParam: std::string * with a message for the page (worker threads)
+    constexpr UINT WM_APP_EXITED = WM_APP + 2; // the game ended; wParam: its exit code
+    constexpr UINT_PTR kLogTimer = 1;
+    constexpr UINT_PTR kCaptureTimer = 2;
+    constexpr ULONG_PTR kCopyShow = 0x544F4100u; // WM_COPYDATA from a second start: show this window
+    constexpr ULONG_PTR kCopyPlay = 0x544F4101u; // ... and start the game
+
+    constexpr size_t kMaxPendingLines = 4000u;
+    constexpr size_t kMaxTailLines = 40u;
+    constexpr size_t kMaxLineBytes = 2000u;
+    constexpr uint64_t kMaxLogBytes = 64ull << 20;
+    constexpr size_t kMaxMessageBytes = 1u << 20;
+
+    // The settings toa.exe takes from the environment before toa.ini (src/main.cpp): set, they win over the page.
+    constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
+                                          "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
+                                          "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_SPU2_INTERP",
+                                          "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE",
+                                          "PS2X_BUTTON_ICONS", "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY"};
+
+    // The page's surface and on-surface colours (launcher/ui/css/tokens.css), for the title bar and the first frame.
+    constexpr COLORREF kSurfaceLight = RGB(0xF6, 0xFA, 0xF8);
+    constexpr COLORREF kSurfaceDark = RGB(0x10, 0x14, 0x14);
+    constexpr COLORREF kOnSurfaceLight = RGB(0x18, 0x1C, 0x1C);
+    constexpr COLORREF kOnSurfaceDark = RGB(0xDF, 0xE3, 0xE2);
+
+    struct Game
+    {
+        HANDLE process = nullptr;
+        DWORD pid = 0;
+        std::thread reader;
+        ULONGLONG startedTick = 0;
+        bool stoppedByUser = false;
+        std::mutex mutex; // pending, dropped, tail: filled by the reader thread
+        std::deque<std::string> pending;
+        size_t dropped = 0;
+        std::deque<std::string> tail;
+    };
+
+    struct App
+    {
+        HINSTANCE instance = nullptr;
+        HWND window = nullptr;
+        std::vector<toa::game_icon::Image> discIcons; // Mieu from the player's disc (src/game_icon.h); empty = the exe's own icon
+        std::vector<HICON> discIconHandles;           // the icons made from them, destroyed when they are replaced
+        fs::path exeDir;
+        bool playOnly = false;
+        bool uiStarted = false;
+        int browserRestarts = 0;
+        Com<ICoreWebView2Environment> environment;
+        Com<ICoreWebView2Controller> controller;
+        Com<ICoreWebView2> webview;
+        Game game;
+        std::atomic<bool> busy{false}; // a file job (backup, restore, ...) runs on a worker thread
+        bool quitConfirmed = false;
+        bool closeAsked = false; // the page shows its "close anyway?" dialog
+        std::string theme = "system";
+        bool dark = false;
+        Value lastRun; // how the last game run ended
+        std::wstring capturePath;
+        // The game's files taken from the disc image into disc\ (extractDiscFiles on a worker thread).
+        struct Extraction
+        {
+            bool running = false;
+            int done = 0; // files finished
+            int total = 0;
+            std::string name;  // the file being written
+            std::string error; // of the last run; empty when it worked or none ran
+            fs::path iso;      // the image of the last run
+        };
+        std::mutex extractMutex;
+        Extraction extraction;
+    };
+    App g;
+
+    // ---- Paths and facts ------------------------------------------------------------------------------------------
+
+    fs::path iniPath() { return g.exeDir / L"toa.ini"; }
+    fs::path gameExe() { return g.exeDir / L"toa.exe"; }
+    fs::path logsDir() { return g.exeDir / L"logs"; }
+    fs::path uiDir() { return g.exeDir / L"launcher-ui"; }
+    fs::path artDir() { return g.exeDir / L"launcher-art"; }
+
+    std::string environmentValue(const char *name)
+    {
+        const wchar_t *value = _wgetenv(widen(name).c_str());
+        return value ? narrow(value) : std::string();
+    }
+
+    // Where toa.exe keeps PCSX2's shader cache (gs_pcsx2_backend.cpp: PS2X_DATA_DIR, else its own folder): shadercache\.
+    // A shadercache_pcsx2\ from before 0.1.0 is renamed once, as toa.exe does; when the rename fails it stays in use.
+    fs::path shaderCache()
+    {
+        const std::string dataDir = environmentValue("PS2X_DATA_DIR");
+        const fs::path base = dataDir.empty() ? g.exeDir : pathFromUtf8(dataDir);
+        const fs::path cache = base / L"shadercache", old = base / L"shadercache_pcsx2";
+        if (!fileInfo(cache).exists && fileInfo(old).directory && !moveFile(old, cache, false))
+            return old;
+        return cache;
+    }
+
+    std::string lowerPath(const fs::path &path)
+    {
+        std::wstring text = path.native();
+        CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
+        return narrow(text);
+    }
+
+    // A toa.exe from this folder that the launcher did not start (a second copy would share the memory card).
+    DWORD otherGameProcess()
+    {
+        const std::string wanted = lowerPath(gameExe());
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE)
+            return 0;
+        DWORD found = 0;
+        PROCESSENTRY32W entry{};
+        entry.dwSize = sizeof(entry);
+        for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
+        {
+            if (_wcsicmp(entry.szExeFile, L"toa.exe") != 0 || entry.th32ProcessID == g.game.pid)
+                continue;
+            HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+            if (!process)
+                continue;
+            wchar_t image[MAX_PATH * 4];
+            DWORD size = static_cast<DWORD>(std::size(image));
+            if (QueryFullProcessImageNameW(process, 0, image, &size) && lowerPath(fs::path(std::wstring(image, size))) == wanted)
+                found = entry.th32ProcessID;
+            CloseHandle(process);
+        }
+        CloseHandle(snapshot);
+        return found;
+    }
+
+    bool gameRunning() { return g.game.process != nullptr; }
+
+    // Why the saves cannot be touched right now, or empty.
+    std::string savesLocked()
+    {
+        if (gameRunning())
+            return "Close the game first: it may be writing the memory card.";
+        if (const DWORD pid = otherGameProcess())
+            return "toa.exe is running (process " + std::to_string(pid) + "): close it first.";
+        return {};
+    }
+
+    // ---- Messages to the page -------------------------------------------------------------------------------------
+
+    void postToPage(const std::string &message)
+    {
+        if (g.webview)
+            g.webview->PostWebMessageAsJson(widen(message).c_str());
+    }
+
+    void reply(double id, Value result)
+    {
+        Value message = Value::object();
+        message.set("id", id).set("ok", true).set("result", std::move(result));
+        postToPage(json::dump(message));
+    }
+
+    void fail(double id, const std::string &error)
+    {
+        Value message = Value::object();
+        message.set("id", id).set("ok", false).set("error", error);
+        postToPage(json::dump(message));
+    }
+
+    void emit(const char *event, Value data)
+    {
+        Value message = Value::object();
+        message.set("event", event).set("data", std::move(data));
+        postToPage(json::dump(message));
+    }
+
+    // A file job on a worker thread, so the window keeps answering; the reply comes back through WM_APP_POST. Jobs
+    // that write (backup, restore, ...) run one at a time; reading ones (lists, sizes) run beside them.
+    void runJob(double id, std::function<Value(std::string &error)> job, bool writes = true)
+    {
+        if (writes && g.busy.exchange(true))
+        {
+            fail(id, "Another file operation is still running.");
+            return;
+        }
+        std::thread([id, writes, job = std::move(job)]
+        {
+            std::string error;
+            Value result;
+            try
+            {
+                result = job(error);
+            }
+            catch (const std::exception &e)
+            {
+                error = e.what();
+            }
+            Value message = Value::object();
+            message.set("id", id).set("ok", error.empty());
+            if (error.empty())
+                message.set("result", std::move(result));
+            else
+                message.set("error", error);
+            if (writes)
+                g.busy = false;
+            auto *text = new std::string(json::dump(message));
+            if (!PostMessageW(g.window, WM_APP_POST, 0, reinterpret_cast<LPARAM>(text)))
+                delete text;
+        }).detach();
+    }
+
+    // ---- Theme ----------------------------------------------------------------------------------------------------
+
+    bool systemDark()
+    {
+        DWORD light = 1;
+        DWORD size = sizeof(light);
+        RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+        return light == 0;
+    }
+
+    void applyTheme()
+    {
+        g.dark = g.theme == "dark" || (g.theme == "system" && systemDark());
+        if (!g.window)
+            return;
+        const BOOL dark = g.dark;
+        DwmSetWindowAttribute(g.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        // Windows 11: the title bar in the page's surface colour (ignored by Windows 10).
+        const COLORREF caption = g.dark ? kSurfaceDark : kSurfaceLight;
+        const COLORREF text = g.dark ? kOnSurfaceDark : kOnSurfaceLight;
+        DwmSetWindowAttribute(g.window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+        DwmSetWindowAttribute(g.window, DWMWA_TEXT_COLOR, &text, sizeof(text));
+        if (const auto controller2 = g.controller.as<ICoreWebView2Controller2>())
+        {
+            const COLORREF surface = g.dark ? kSurfaceDark : kSurfaceLight;
+            controller2->put_DefaultBackgroundColor({255, GetRValue(surface), GetGValue(surface), GetBValue(surface)});
+        }
+        InvalidateRect(g.window, nullptr, TRUE);
+    }
+
+    // ---- Settings and disc ----------------------------------------------------------------------------------------
+
+    std::string settingValue(const config::Loaded &ini, const char *section, const char *key, const char *fallback)
+    {
+        const auto found = ini.values.find(section);
+        if (found != ini.values.end())
+            if (const auto value = found->second.find(key); value != found->second.end())
+                return value->second;
+        return fallback;
+    }
+
+    struct IsoChoice
+    {
+        fs::path path;
+        std::string source; // "environment", "toa.ini" or "default"
+    };
+
+    // The image toa.exe will read, in its order: TOA_ISO, [Game] Iso, then next to the repository.
+    IsoChoice effectiveIso(const config::Loaded &ini)
+    {
+        if (const std::string env = environmentValue("TOA_ISO"); !env.empty())
+            return {pathFromUtf8(env), "environment"};
+        if (const std::string iso = settingValue(ini, "Game", "Iso", ""); !iso.empty())
+            return {pathFromUtf8(iso), "toa.ini"};
+        const fs::path disc = findDiscFolder(g.exeDir);
+        if (!disc.empty())
+            return {disc.parent_path().parent_path() / pathFromUtf8(kDefaultIso), "default"};
+        return {};
+    }
+
+    Value discStatus(const config::Loaded &ini)
+    {
+        const IsoChoice iso = effectiveIso(ini);
+        const fs::path discFolder = findDiscFolder(g.exeDir);
+        Value status = Value::object();
+        status.set("iso", utf8(iso.path)).set("source", iso.source);
+        status.set("gameExe", fileInfo(gameExe()).exists);
+        status.set("discFolder", utf8(discFolder));
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            const App::Extraction &run = g.extraction;
+            status.set("extract", Value::object()
+                                      .set("running", run.running)
+                                      .set("done", run.done)
+                                      .set("total", run.total)
+                                      .set("name", run.name)
+                                      .set("error", run.error));
+        }
+        if (iso.path.empty())
+        {
+            status.set("exists", false).set("ok", false).set("error", "No disc image chosen.");
+            return status;
+        }
+        const DiscInfo disc = inspectDisc(iso.path);
+        status.set("exists", disc.exists).set("size", disc.size).set("serial", disc.serial).set("volume", disc.volume);
+        std::string error = disc.error;
+        if (error.empty() && disc.serial != kSerial)
+            error = "This is " + disc.serial + ". The port runs the USA release, SLUS-21386.";
+        status.set("ok", error.empty()).set("error", error);
+        return status;
+    }
+
+    // A message for the page from a worker thread (through WM_APP_POST, like runJob's replies).
+    void emitFromWorker(const char *event, Value data)
+    {
+        Value message = Value::object();
+        message.set("event", event).set("data", std::move(data));
+        auto *text = new std::string(json::dump(message));
+        if (!PostMessageW(g.window, WM_APP_POST, 0, reinterpret_cast<LPARAM>(text)))
+            delete text;
+    }
+
+    void extractProgress(void *, int index, int count, const char *name)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            g.extraction.done = index;
+            g.extraction.total = count;
+            g.extraction.name = name;
+        }
+        emitFromWorker("discExtract", Value::object().set("running", true).set("done", index).set("total", count).set("name", name));
+    }
+
+    // The game's files come from the player's own image: when the chosen image is the USA disc and no disc\ folder is
+    // found, they are written to disc\ next to the launcher on a worker thread (the page shows file n of 11, then
+    // Game files). A failed run is not repeated for the same image unless `retry` (a new image, or Try again).
+    bool startExtraction(const Value &status, bool retry)
+    {
+        if (!status["ok"].boolean() || !status["discFolder"].string().empty())
+            return false;
+        const fs::path iso = pathFromUtf8(status["iso"].string());
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            App::Extraction &run = g.extraction;
+            if (run.running || (!retry && !run.error.empty() && run.iso == iso))
+                return false;
+            run = {};
+            run.running = true;
+            run.total = static_cast<int>(std::size(kRetailFiles));
+            run.iso = iso;
+        }
+        std::thread([iso]
+        {
+            ExtractResult result;
+            try
+            {
+                result = extractDiscFiles(iso, g.exeDir / L"disc", kRetailFiles, std::size(kRetailFiles), extractProgress);
+            }
+            catch (const std::exception &e)
+            {
+                result.ok = false;
+                result.error = std::string("The game's files could not be extracted: ") + e.what();
+            }
+            {
+                std::lock_guard<std::mutex> lock(g.extractMutex);
+                g.extraction.running = false;
+                g.extraction.done = result.ok ? g.extraction.total : g.extraction.done;
+                g.extraction.name.clear();
+                g.extraction.error = result.ok ? std::string() : result.error;
+            }
+            emitFromWorker("discExtract", Value::object().set("running", false).set("ok", result.ok).set("error", result.error));
+        }).detach();
+        return true;
+    }
+
+    // discStatus, after starting the extraction when it is due (so the reply already says it runs).
+    Value discStatusChecked(const config::Loaded &ini, bool retry = false)
+    {
+        Value status = discStatus(ini);
+        if (startExtraction(status, retry))
+            status = discStatus(ini);
+        return status;
+    }
+
+    Value statesJson()
+    {
+        Value list = Value::array();
+        for (const saves::StateFile &state : saves::listStates(g.exeDir))
+        {
+            Value item = Value::object();
+            item.set("name", state.name).set("bytes", state.bytes).set("modified", state.modifiedMs);
+            list.push(std::move(item));
+        }
+        return list;
+    }
+
+    Value padJson(const config::Loaded &ini, bool defaults)
+    {
+        Value pad = Value::object();
+        const auto section = ini.values.find("Pad1");
+        for (const auto &[key, fallback] : config::padDefaults())
+        {
+            if (std::find(config::padButtons().begin(), config::padButtons().end(), key) == config::padButtons().end())
+                continue;
+            std::string value = fallback;
+            if (!defaults && section != ini.values.end())
+            {
+                const auto found = section->second.find(key);
+                // With [Pad1] in the file, a missing key is unbound for toa.exe.
+                value = found != section->second.end() ? found->second : std::string();
+            }
+            pad.set(key, value);
+        }
+        return pad;
+    }
+
+    Value artJson()
+    {
+        Value list = Value::array();
+        std::error_code ec;
+        for (fs::directory_iterator it(artDir(), ec), end; !ec && it != end && list.items().size() < 64u; it.increment(ec))
+        {
+            const std::string name = utf8(it->path().filename());
+            std::string extension = lowerPath(it->path().extension());
+            if (validFileName(name) && (extension == ".png" || extension == ".jpg" || extension == ".jpeg" || extension == ".webp"))
+                list.push(name);
+        }
+        return list;
+    }
+
+    // The monitor the launcher window is on, and what "Auto (monitor)" would pick there (src/display_auto.h, the same formulas as
+    // toa.exe, which looks at the primary monitor: the two agree on one monitor; on several the page says so).
+    Value displayJson()
+    {
+        const toa::display_auto::Resolved resolved = toa::display_auto::resolve(toa::display_auto::detectMonitor(g.window));
+        Value display = Value::object();
+        display.set("ok", resolved.monitor.ok);
+        if (resolved.monitor.ok)
+        {
+            display.set("width", resolved.monitor.width).set("height", resolved.monitor.height);
+            display.set("hz", resolved.monitor.hz);
+            display.set("scale", resolved.scale).set("frameRate", resolved.frameRate);
+        }
+        return display;
+    }
+
+    Value initJson()
+    {
+        const config::Loaded ini = config::load(iniPath());
+        Value settings = Value::object();
+        Value defaults = Value::object();
+        for (const config::Setting &setting : config::settings())
+        {
+            const std::string key = std::string(setting.section) + "." + setting.key;
+            settings.set(key, settingValue(ini, setting.section, setting.key, setting.fallback));
+            defaults.set(key, setting.fallback);
+        }
+        // Display mode: [Display] Mode wins; without it the old Fullscreen=1 reads as borderless (toa.exe does the same).
+        if (!ini.values.count("Display") || !ini.values.at("Display").count("Mode"))
+            if (settingValue(ini, "Display", "Fullscreen", "0") == "1")
+                settings.set("Display.Mode", std::string("borderless"));
+        Value rejected = Value::array();
+        for (const std::string &entry : ini.rejected)
+            rejected.push(entry);
+        Value overrides = Value::array();
+        for (const char *name : kOverrides)
+            if (!environmentValue(name).empty())
+                overrides.push(name);
+        CoString version;
+        GetAvailableCoreWebView2BrowserVersionString(nullptr, version.put());
+
+        Value init = Value::object();
+        init.set("version", kVersion).set("webview", narrow(version.get()));
+        init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
+        init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
+        init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
+        init.set("rejected", std::move(rejected)).set("iniError", ini.error);
+        init.set("overrides", std::move(overrides));
+        init.set("display", displayJson());
+        init.set("disc", discStatusChecked(ini)).set("states", statesJson());
+        init.set("running", gameRunning()).set("art", artJson());
+        init.set("lastRun", g.lastRun);
+        if (!g.capturePath.empty())
+        {
+            Value test = Value::object();
+            test.set("page", environmentValue("TOA_LAUNCHER_PAGE")).set("theme", environmentValue("TOA_LAUNCHER_THEME"));
+            init.set("test", std::move(test));
+        }
+        return init;
+    }
+
+    void applyDiscIcon(const fs::path &iso);
+
+    // A dropped or chosen image becomes [Game] Iso when it is the right disc.
+    Value useIso(const fs::path &path)
+    {
+        Value result = Value::object();
+        const DiscInfo disc = inspectDisc(path);
+        std::string error = disc.error;
+        if (error.empty() && disc.serial != kSerial)
+            error = "This is " + disc.serial + ", not the USA release (SLUS-21386) the port runs.";
+        if (error.empty() && !config::validSetting("Game", "Iso", utf8(path)))
+            error = "The path cannot be stored in toa.ini (it must be absolute, at most 1024 bytes, without \").";
+        if (error.empty() && !config::save(iniPath(), {{"Game", "Iso", utf8(path)}}, error))
+            error = "toa.ini could not be written: " + error;
+        if (error.empty())
+            applyDiscIcon(path);
+        result.set("accepted", error.empty()).set("error", error).set("path", utf8(path));
+        result.set("disc", discStatusChecked(config::load(iniPath()), error.empty()));
+        return result;
+    }
+
+    // ---- The game process -----------------------------------------------------------------------------------------
+
+    void pushLine(std::string line)
+    {
+        if (!line.empty() && line.back() == '\r')
+            line.pop_back();
+        if (line.size() > kMaxLineBytes)
+            line.resize(kMaxLineBytes);
+        line = bytesToUtf8(line);
+        std::lock_guard<std::mutex> lock(g.game.mutex);
+        g.game.tail.push_back(line);
+        if (g.game.tail.size() > kMaxTailLines)
+            g.game.tail.pop_front();
+        g.game.pending.push_back(std::move(line));
+        if (g.game.pending.size() > kMaxPendingLines)
+        {
+            g.game.pending.pop_front(); // the page is behind: drop the oldest, never block toa.exe's output
+            ++g.game.dropped;
+        }
+    }
+
+    void writeAll(HANDLE file, const std::string &text)
+    {
+        DWORD written = 0;
+        if (file)
+            WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    }
+
+    // Reads toa.exe's output until it closes, into logs\last_run.log and the page's queue, then reports the end.
+    void readerMain(HANDLE pipe, HANDLE log, HANDLE process)
+    {
+        uint64_t logged = 0;
+        std::string partial;
+        std::vector<char> buffer(16384);
+        for (;;)
+        {
+            DWORD got = 0;
+            if (!ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr) || got == 0)
+                break; // ERROR_BROKEN_PIPE: toa.exe has exited
+            if (logged < kMaxLogBytes)
+            {
+                writeAll(log, std::string(buffer.data(), got));
+                logged += got;
+                if (logged >= kMaxLogBytes)
+                    writeAll(log, "\r\n[toa_launcher] the log stops here (64 MB)\r\n");
+            }
+            partial.append(buffer.data(), got);
+            size_t start = 0;
+            for (size_t end; (end = partial.find('\n', start)) != std::string::npos; start = end + 1u)
+                pushLine(partial.substr(start, end - start));
+            partial.erase(0, start);
+            if (partial.size() > kMaxLineBytes * 4u)
+            {
+                pushLine(partial);
+                partial.clear();
+            }
+        }
+        if (!partial.empty())
+            pushLine(partial);
+        WaitForSingleObject(process, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(process, &code);
+        char footer[96];
+        std::snprintf(footer, sizeof(footer), "\r\n[toa_launcher] toa.exe ended with code %lu (0x%08lX)\r\n", code, code);
+        writeAll(log, footer);
+        CloseHandle(pipe);
+        if (log)
+            CloseHandle(log);
+        PostMessageW(g.window, WM_APP_EXITED, code, 0);
+    }
+
+    void flushLog()
+    {
+        Value lines = Value::array();
+        size_t dropped = 0;
+        {
+            std::lock_guard<std::mutex> lock(g.game.mutex);
+            for (size_t i = 0; i < 400u && !g.game.pending.empty(); ++i)
+            {
+                lines.push(std::move(g.game.pending.front()));
+                g.game.pending.pop_front();
+            }
+            dropped = std::exchange(g.game.dropped, 0u);
+        }
+        if (lines.items().empty() && dropped == 0)
+            return;
+        Value data = Value::object();
+        data.set("lines", std::move(lines)).set("dropped", dropped);
+        emit("log", std::move(data));
+    }
+
+    bool startGame(bool resume, const std::string &state, std::string &error)
+    {
+        if (gameRunning())
+        {
+            error = "The game is already running.";
+            return false;
+        }
+        if (g.busy)
+        {
+            error = "Wait until the file operation has finished.";
+            return false;
+        }
+        if (!fileInfo(gameExe()).exists)
+        {
+            error = "toa.exe is missing: it belongs next to toa_launcher.exe (" + utf8(g.exeDir) + ").";
+            return false;
+        }
+        if (const DWORD pid = otherGameProcess())
+        {
+            error = "toa.exe is already running (process " + std::to_string(pid) + ").";
+            return false;
+        }
+        std::wstring loadAt;
+        if (resume)
+        {
+            const auto file = childPath(g.exeDir / L"states", state);
+            if (!config::validStateName(state) || !file || !fileInfo(*file).exists)
+            {
+                error = "The save state " + state + " is not in states\\.";
+                return false;
+            }
+            loadAt = L"30:states\\" + widen(state); // toa.exe runs in this folder; field 30 is just after boot
+        }
+        std::error_code ec;
+        fs::create_directories(logsDir(), ec);
+        const fs::path logPath = logsDir() / L"last_run.log";
+        MoveFileExW(logPath.c_str(), (logsDir() / L"previous_run.log").c_str(), MOVEFILE_REPLACE_EXISTING);
+        HANDLE log = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log == INVALID_HANDLE_VALUE)
+            log = nullptr; // the game still runs; the page gets the output
+
+        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+        HANDLE readEnd = nullptr;
+        HANDLE writeEnd = nullptr;
+        if (!CreatePipe(&readEnd, &writeEnd, &inheritable, 1u << 16))
+        {
+            error = "No pipe for the game's output: " + systemMessage(GetLastError());
+            if (log)
+                CloseHandle(log);
+            return false;
+        }
+        SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+        HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING,
+                                 0, nullptr);
+        // Only these two handles go to toa.exe.
+        HANDLE inherit[2] = {writeEnd, nul};
+        SIZE_T attributeSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
+        std::vector<unsigned char> attributeBuffer(attributeSize);
+        auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeBuffer.data());
+        const bool attributesOk = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) &&
+                                  UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                                            nul == INVALID_HANDLE_VALUE ? sizeof(HANDLE) : sizeof(inherit),
+                                                            nullptr, nullptr);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul == INVALID_HANDLE_VALUE ? nullptr : nul;
+        startup.StartupInfo.hStdOutput = writeEnd;
+        startup.StartupInfo.hStdError = writeEnd;
+        startup.lpAttributeList = attributesOk ? attributes : nullptr;
+
+        // PS2X_STATE_LOAD_AT only for this child: set around CreateProcess, then put back.
+        const wchar_t *previous = _wgetenv(L"PS2X_STATE_LOAD_AT");
+        const std::wstring previousValue = previous ? previous : L"";
+        if (resume)
+            SetEnvironmentVariableW(L"PS2X_STATE_LOAD_AT", loadAt.c_str());
+        const std::wstring exe = gameExe().native();
+        std::wstring commandLine = L"\"" + exe + L"\"";
+        PROCESS_INFORMATION info{};
+        const BOOL started = CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+                                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
+                                                (attributesOk ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                                            nullptr, g.exeDir.c_str(), &startup.StartupInfo, &info);
+        const DWORD startError = GetLastError();
+        if (resume)
+            SetEnvironmentVariableW(L"PS2X_STATE_LOAD_AT", previous ? previousValue.c_str() : nullptr);
+        if (attributesOk)
+            DeleteProcThreadAttributeList(attributes);
+        CloseHandle(writeEnd);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        if (!started)
+        {
+            error = "toa.exe did not start: " + systemMessage(startError);
+            CloseHandle(readEnd);
+            if (log)
+                CloseHandle(log);
+            return false;
+        }
+        CloseHandle(info.hThread);
+
+        char header[160];
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        std::snprintf(header, sizeof(header), "[toa_launcher %s] %04u-%02u-%02u %02u:%02u:%02u toa.exe started%s\r\n",
+                      kVersion, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
+                      resume ? (", resuming " + state).c_str() : "");
+        writeAll(log, header);
+        g.game.process = info.hProcess;
+        g.game.pid = info.dwProcessId;
+        g.game.startedTick = GetTickCount64();
+        g.game.stoppedByUser = false;
+        {
+            std::lock_guard<std::mutex> lock(g.game.mutex);
+            g.game.pending.clear();
+            g.game.tail.clear();
+            g.game.dropped = 0;
+        }
+        g.game.reader = std::thread(readerMain, readEnd, log, info.hProcess);
+        SetTimer(g.window, kLogTimer, 200, nullptr);
+        return true;
+    }
+
+    std::string describeExit(DWORD code)
+    {
+        if (g.game.stoppedByUser)
+            return "Stopped from the launcher.";
+        switch (code)
+        {
+        case 0: return {};
+        case 1: return "toa.exe stopped with an error. The log has the details.";
+        case 2: return "toa.exe could not find the game's files or the disc image. The log has the details.";
+        case 0xC0000005u: return "toa.exe crashed (access violation, 0xC0000005).";
+        case 0xC00000FDu: return "toa.exe crashed (stack overflow, 0xC00000FD).";
+        case 0xC0000409u: return "toa.exe stopped itself (fail-fast, 0xC0000409).";
+        case 0xC0000135u:
+            return "A DLL toa.exe needs is missing (0xC0000135): install the Microsoft Visual C++ Redistributable (x64) "
+                   "and keep pcsx2gs.dll and SDL3.dll next to toa.exe.";
+        case 0xC000007Bu: return "A DLL next to toa.exe is not a 64-bit Windows DLL (0xC000007B).";
+        case 0xC0000142u: return "A DLL of toa.exe failed to start (0xC0000142).";
+        default:
+        {
+            char text[64];
+            std::snprintf(text, sizeof(text), "toa.exe ended with code 0x%08lX.", code);
+            return text;
+        }
+        }
+    }
+
+    void startUi();
+
+    void onGameExited(DWORD code)
+    {
+        KillTimer(g.window, kLogTimer);
+        if (g.game.reader.joinable())
+            g.game.reader.join();
+        flushLog();
+        while (true) // the queue can hold more than one batch
+        {
+            bool empty;
+            {
+                std::lock_guard<std::mutex> lock(g.game.mutex);
+                empty = g.game.pending.empty();
+            }
+            if (empty)
+                break;
+            flushLog();
+        }
+        CloseHandle(g.game.process);
+        g.game.process = nullptr;
+        g.game.pid = 0;
+        Value run = Value::object();
+        run.set("code", static_cast<double>(code)).set("seconds", (GetTickCount64() - g.game.startedTick) / 1000u);
+        run.set("message", describeExit(code)).set("failed", code != 0 && !g.game.stoppedByUser);
+        std::string detail;
+        Value tail = Value::array();
+        {
+            std::lock_guard<std::mutex> lock(g.game.mutex);
+            for (const std::string &line : g.game.tail)
+            {
+                tail.push(line);
+                if (line.rfind("error:", 0) == 0 || line.rfind("fatal:", 0) == 0)
+                    detail = line;
+            }
+        }
+        run.set("detail", detail).set("tail", std::move(tail));
+        g.lastRun = run;
+        if (!g.uiStarted)
+        {
+            // --play: quiet when the game ended normally, the window with the report when it did not.
+            if (code == 0 || g.game.stoppedByUser)
+            {
+                DestroyWindow(g.window);
+                return;
+            }
+            ShowWindow(g.window, SW_SHOWNORMAL);
+            startUi();
+            return;
+        }
+        emit("gameExited", run);
+        if (IsIconic(g.window))
+            ShowWindow(g.window, SW_RESTORE);
+        SetForegroundWindow(g.window);
+    }
+
+    // ---- Windows dialogs and shell --------------------------------------------------------------------------------
+
+    std::optional<fs::path> pickPath(bool folder, const wchar_t *title, const std::vector<COMDLG_FILTERSPEC> &filters,
+                                     const fs::path &start)
+    {
+        Com<IFileOpenDialog> dialog;
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IFileOpenDialog),
+                                    reinterpret_cast<void **>(dialog.put()))))
+            return std::nullopt;
+        FILEOPENDIALOGOPTIONS options = 0;
+        dialog->GetOptions(&options);
+        options |= FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | (folder ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST);
+        dialog->SetOptions(options);
+        dialog->SetTitle(title);
+        if (!filters.empty())
+            dialog->SetFileTypes(static_cast<UINT>(filters.size()), filters.data());
+        if (!start.empty() && fileInfo(start).directory)
+        {
+            Com<IShellItem> item;
+            if (SUCCEEDED(SHCreateItemFromParsingName(start.c_str(), nullptr, __uuidof(IShellItem),
+                                                      reinterpret_cast<void **>(item.put()))))
+                dialog->SetFolder(item.get());
+        }
+        if (FAILED(dialog->Show(g.window)))
+            return std::nullopt; // cancelled
+        Com<IShellItem> result;
+        PWSTR path = nullptr;
+        if (FAILED(dialog->GetResult(result.put())) || FAILED(result->GetDisplayName(SIGDN_FILESYSPATH, &path)))
+            return std::nullopt;
+        fs::path chosen(path);
+        CoTaskMemFree(path);
+        return chosen;
+    }
+
+    bool openInShell(const fs::path &path, std::string &error)
+    {
+        const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(g.window, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
+        if (result <= 32)
+        {
+            error = utf8(path) + " could not be opened (" + std::to_string(result) + ").";
+            return false;
+        }
+        return true;
+    }
+
+    std::optional<fs::path> createShortcut(bool play, std::string &error)
+    {
+        const fs::path desktop = knownFolder(FOLDERID_Desktop);
+        if (desktop.empty())
+        {
+            error = "Windows has no desktop folder for this account.";
+            return std::nullopt;
+        }
+        wchar_t self[MAX_PATH * 4];
+        const DWORD length = GetModuleFileNameW(nullptr, self, static_cast<DWORD>(std::size(self)));
+        Com<IShellLinkW> link;
+        if (length == 0 || FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IShellLinkW),
+                                                   reinterpret_cast<void **>(link.put()))))
+        {
+            error = "The shortcut could not be created (IShellLink).";
+            return std::nullopt;
+        }
+        link->SetPath(self);
+        link->SetArguments(play ? L"--play" : L"");
+        link->SetWorkingDirectory(g.exeDir.c_str());
+        link->SetIconLocation(self, 0);
+        link->SetDescription(play ? L"Tales of the Abyss: start the game with the launcher's settings"
+                                  : L"Tales of the Abyss: settings, controls and saves");
+        const fs::path target = desktop / (play ? L"Tales of the Abyss.lnk" : L"Tales of the Abyss Launcher.lnk");
+        const auto file = link.as<IPersistFile>();
+        if (!file || FAILED(file->Save(target.c_str(), TRUE)))
+        {
+            error = utf8(target) + " could not be written.";
+            return std::nullopt;
+        }
+        return target;
+    }
+
+    // ---- Commands from the page -----------------------------------------------------------------------------------
+
+    using Command = void (*)(double id, const Value &args);
+
+    void cmdInit(double id, const Value &) { reply(id, initJson()); }
+
+    void cmdSaveSettings(double id, const Value &args)
+    {
+        std::vector<config::Update> updates;
+        std::string theme;
+        for (const auto &[name, value] : args["values"].members())
+        {
+            const size_t dot = name.find('.');
+            const std::string section = name.substr(0, dot);
+            const std::string key = dot == std::string::npos ? std::string() : name.substr(dot + 1u);
+            const bool known = std::any_of(config::settings().begin(), config::settings().end(), [&](const config::Setting &s)
+                                           { return section == s.section && key == s.key; });
+            // [Game] Iso changes only through chooseIso, which checks the disc.
+            if (!known || (section == "Game" && key == "Iso") || !value.isString() || !config::validSetting(section, key, value.string()))
+            {
+                fail(id, "Not a setting the launcher may write: " + name.substr(0, 64));
+                return;
+            }
+            updates.push_back({section, key, value.string()});
+            if (section == "Launcher" && key == "Theme")
+                theme = value.string();
+        }
+        const size_t requested = updates.size();
+        // One time: the old launcher wrote FastLoad=0 as its default, and Fast loading is on by default now (no row in
+        // the page). On the first save an explicit FastLoad=0 without the marker becomes 1 and the marker is written;
+        // a 0 written by hand after that stays.
+        for (config::Update &update : config::fastLoadMigration(config::load(iniPath())))
+            updates.push_back(std::move(update));
+        std::string error;
+        if (!config::save(iniPath(), updates, error))
+        {
+            fail(id, "toa.ini could not be saved: " + error);
+            return;
+        }
+        if (!theme.empty())
+        {
+            g.theme = theme;
+            applyTheme();
+        }
+        reply(id, Value::object().set("saved", requested));
+    }
+
+    void cmdSavePad(double id, const Value &args)
+    {
+        const Value &pad = args["pad"];
+        std::vector<config::Update> updates;
+        for (const std::string &key : config::padButtons())
+        {
+            const Value &value = pad[key];
+            if (!value.isString() || !config::validBinding(value.string()))
+            {
+                fail(id, "Invalid binding for " + key + ".");
+                return;
+            }
+            updates.push_back({"Pad1", key, value.string()});
+        }
+        // The pad's other keys keep their values (or get the runtime's defaults): with [Pad1] in the file toa.exe
+        // reads nothing else.
+        const config::Loaded ini = config::load(iniPath());
+        for (const auto &[key, fallback] : config::padDefaults())
+        {
+            if (std::find(config::padButtons().begin(), config::padButtons().end(), key) != config::padButtons().end())
+                continue;
+            updates.push_back({"Pad1", key, settingValue(ini, "Pad1", key.c_str(), fallback.c_str())});
+        }
+        std::string error;
+        if (!config::save(iniPath(), updates, error))
+        {
+            fail(id, "toa.ini could not be saved: " + error);
+            return;
+        }
+        reply(id, Value::object());
+    }
+
+    void cmdChooseIso(double id, const Value &)
+    {
+        const IsoChoice current = effectiveIso(config::load(iniPath()));
+        const auto path = pickPath(false, L"Choose your Tales of the Abyss (USA) disc image",
+                                   {{L"Disc images (*.iso)", L"*.iso"}, {L"All files", L"*.*"}},
+                                   current.path.parent_path());
+        if (!path)
+        {
+            reply(id, Value::object().set("cancelled", true));
+            return;
+        }
+        reply(id, useIso(*path));
+    }
+
+    void cmdDisc(double id, const Value &args)
+    {
+        reply(id, discStatusChecked(config::load(iniPath()), args["retry"].boolean()));
+    }
+
+    void cmdPlay(double id, const Value &args)
+    {
+        std::string error;
+        const config::Loaded ini = config::load(iniPath());
+        const Value disc = discStatus(ini);
+        if (!disc["ok"].boolean())
+        {
+            fail(id, "The disc image is not ready: " + disc["error"].string());
+            return;
+        }
+        if (disc["discFolder"].string().empty())
+        {
+            const Value &extract = disc["extract"];
+            if (extract["running"].boolean())
+                fail(id, "The game's files are still being copied from the disc image.");
+            else if (!extract["error"].string().empty())
+                fail(id, "The game's files are missing: " + extract["error"].string());
+            else
+                fail(id, "The game's files are missing: choose your disc image on the Play page.");
+            return;
+        }
+        if (!startGame(args["resume"].boolean(), args["state"].string(), error))
+        {
+            fail(id, error);
+            return;
+        }
+        reply(id, Value::object().set("pid", g.game.pid));
+        emit("gameStarted", Value::object().set("pid", g.game.pid));
+        ShowWindow(g.window, SW_MINIMIZE);
+    }
+
+    void cmdStop(double id, const Value &)
+    {
+        if (!gameRunning())
+        {
+            reply(id, Value::object());
+            return;
+        }
+        g.game.stoppedByUser = true;
+        if (!TerminateProcess(g.game.process, 1))
+        {
+            g.game.stoppedByUser = false;
+            fail(id, "toa.exe could not be stopped: " + systemMessage(GetLastError()));
+            return;
+        }
+        reply(id, Value::object());
+    }
+
+    Value cardJson(const fs::path &path, int slot)
+    {
+        Value card = Value::object();
+        const FileInfo info = fileInfo(path);
+        card.set("slot", slot).set("file", utf8(path.filename())).set("exists", info.exists);
+        if (!info.exists)
+            return card;
+        card.set("bytes", info.size).set("modified", info.modifiedMs);
+        const CardInfo content = readCard(path);
+        card.set("formatted", content.formatted).set("blank", content.blank).set("error", content.error);
+        card.set("free", content.freeBytes).set("capacity", content.capacityBytes);
+        Value list = Value::array();
+        for (const CardSave &save : content.saves)
+        {
+            Value item = Value::object();
+            item.set("folder", save.folder).set("title", save.title).set("subtitle", save.subtitle);
+            item.set("modified", save.modified).set("bytes", save.bytes);
+            list.push(std::move(item));
+        }
+        card.set("saves", std::move(list));
+        return card;
+    }
+
+    // The save format toa.exe will use: PS2X_SAVE_FORMAT wins over [Game] SaveFormat (src/main.cpp).
+    std::string effectiveSaveFormat(const config::Loaded &ini)
+    {
+        const std::string environment = environmentValue("PS2X_SAVE_FORMAT");
+        if (!environment.empty())
+            return environment == "toasave" ? "toasave" : "card"; // toa.exe: only the value toasave turns it on
+        return settingValue(ini, "Game", "SaveFormat", "toasave") == "card" ? "card" : "toasave";
+    }
+
+    // savedata\SLUS-21386\ (save format "toasave"): one entry per save-NNN.toasave; the readable summary comes from
+    // its save-NNN.json when there is one (place, play time, gald, party).
+    Value saveDataJson()
+    {
+        Value result = Value::object();
+        const fs::path folder = g.exeDir / L"savedata" / L"SLUS-21386";
+        result.set("exists", fileInfo(folder).directory).set("folder", std::string("savedata\\SLUS-21386"));
+        Value saves = Value::array();
+        uint64_t files = 0;
+        uint64_t bytes = 0;
+        std::error_code ec;
+        std::vector<fs::path> slots;
+        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+        {
+            std::error_code entryError;
+            if (!it->is_regular_file(entryError))
+                continue;
+            ++files;
+            bytes += fileInfo(it->path()).size;
+            const std::string name = utf8(it->path().filename());
+            // save-001.toasave
+            if (name.size() == 16u && name.compare(0, 5, "save-") == 0 && name.compare(8, 8, ".toasave") == 0)
+                slots.push_back(it->path());
+        }
+        std::sort(slots.begin(), slots.end());
+        // System data kept aside (sf3): the card's copy of the system data when savedata had its own, or the one a swap replaced.
+        Value parked = Value::array();
+        {
+            std::vector<std::string> names;
+            std::error_code parkedError;
+            for (fs::directory_iterator it(folder, parkedError), end; !parkedError && it != end; it.increment(parkedError))
+                if (std::string name = utf8(it->path().filename()); saves::isParkedSystemName(name))
+                    names.push_back(std::move(name));
+            std::sort(names.begin(), names.end());
+            for (const std::string &name : names)
+            {
+                const FileInfo info = fileInfo(folder / pathFromUtf8(name));
+                Value item = Value::object();
+                item.set("file", name).set("bytes", info.size).set("modified", info.modifiedMs);
+                item.set("kind", std::string(name.compare(0, 12, "system-card-") == 0 ? "card" : "previous"));
+                std::string error;
+                const fs::path note = folder / pathFromUtf8(name.substr(0, name.size() - 7) + ".json");
+                if (const auto text = readFile(note, 16u * 1024u, error))
+                    if (const auto parsed = json::parse(*text); parsed && parsed->isObject())
+                    {
+                        item.set("card", (*parsed)["card"].string());
+                        item.set("cardModified", (*parsed)["card_entry_modified"].string());
+                    }
+                parked.push(std::move(item));
+            }
+            const FileInfo system = fileInfo(folder / L"system.toasave");
+            result.set("system", Value::object().set("exists", system.exists).set("bytes", system.size).set("modified", system.modifiedMs));
+        }
+        result.set("parked", std::move(parked));
+        for (const fs::path &path : slots)
+        {
+            const std::string name = utf8(path.filename());
+            const FileInfo info = fileInfo(path);
+            Value item = Value::object();
+            item.set("slot", static_cast<int>(std::strtol(name.substr(5, 3).c_str(), nullptr, 10)));
+            item.set("file", name).set("bytes", info.size).set("modified", info.modifiedMs);
+            fs::path picture = path;
+            picture.replace_extension(L".png");
+            item.set("thumb", fileInfo(picture).size > 0u); // save-NNN.png: the picture taken where the save was made
+            fs::path json = path;
+            json.replace_extension(L".json");
+            std::string error;
+            if (const auto text = readFile(json, 64u * 1024u, error))
+                if (const auto parsed = json::parse(*text); parsed && parsed->isObject())
+                {
+                    item.set("place", (*parsed)["place"].string());
+                    item.set("playTime", (*parsed)["play_time_seconds"].number(-1.0));
+                    item.set("gald", (*parsed)["gald"].number(-1.0));
+                    Value party = Value::array();
+                    for (const Value &member : (*parsed)["party"].items())
+                        party.push(Value::object().set("name", member["name"].string()).set("level", member["level"].number(0.0)));
+                    item.set("party", std::move(party));
+                }
+            saves.push(std::move(item));
+        }
+        result.set("saves", std::move(saves)).set("files", files).set("bytes", bytes);
+        return result;
+    }
+
+    void cmdSaves(double id, const Value &)
+    {
+        // The game's state belongs to this thread: the worker gets the answer, not the handles.
+        const std::string locked = savesLocked();
+        runJob(id, [locked](std::string &) -> Value
+        {
+            Value result = Value::object();
+            Value cards = Value::array();
+            cards.push(cardJson(g.exeDir / L"memcards" / L"Mcd001.ps2", 1));
+            cards.push(cardJson(g.exeDir / L"memcards" / L"Mcd002.ps2", 2));
+            Value folders = Value::array();
+            for (const wchar_t *name : {L"mc0", L"mc1"})
+            {
+                const fs::path folder = g.exeDir / L"memcards" / name;
+                if (!fileInfo(folder).directory)
+                    continue;
+                uint64_t files = 0;
+                const uint64_t bytes = folderSize(folder, &files);
+                folders.push(Value::object().set("name", narrow(name)).set("files", files).set("bytes", bytes));
+            }
+            Value backups = Value::array();
+            for (const saves::SetInfo &set : saves::listBackups(g.exeDir))
+                backups.push(Value::object().set("name", set.name).set("files", set.files).set("bytes", set.bytes).set("created", set.createdMs));
+            result.set("cards", std::move(cards)).set("folders", std::move(folders));
+            result.set("states", statesJson()).set("backups", std::move(backups));
+            result.set("format", effectiveSaveFormat(config::load(iniPath()))).set("savedata", saveDataJson());
+            result.set("locked", locked);
+            return result;
+        }, false);
+    }
+
+    Value setJson(const saves::SetInfo &set, const fs::path &path)
+    {
+        return Value::object().set("name", set.name).set("files", set.files).set("bytes", set.bytes).set("path", utf8(path));
+    }
+
+    void cmdBackup(double id, const Value &)
+    {
+        if (const std::string locked = savesLocked(); !locked.empty())
+        {
+            fail(id, locked);
+            return;
+        }
+        runJob(id, [](std::string &error) -> Value
+        {
+            const auto set = saves::backup(g.exeDir, "", error);
+            return set ? setJson(*set, g.exeDir / L"backups" / pathFromUtf8(set->name)) : Value();
+        });
+    }
+
+    // Formats a blank card (all 0xFF: nothing to lose) so the game sees an empty card (memcard.cpp formatBlankCard).
+    void cmdFormatCard(double id, const Value &args)
+    {
+        if (const std::string locked = savesLocked(); !locked.empty())
+        {
+            fail(id, locked);
+            return;
+        }
+        const int slot = args["slot"].number(1) == 2 ? 2 : 1;
+        runJob(id, [slot](std::string &error) -> Value
+        {
+            if (!formatBlankCard(g.exeDir / L"memcards" / (slot == 2 ? L"Mcd002.ps2" : L"Mcd001.ps2"), error))
+                return Value();
+            return Value::object().set("slot", slot);
+        });
+    }
+
+    Value restoreJson(const saves::RestoreResult &result, const char *kind)
+    {
+        return Value::object().set("kind", kind).set("files", result.files).set("safetyBackup", result.safetyBackup);
+    }
+
+    void cmdRestore(double id, const Value &args)
+    {
+        if (const std::string locked = savesLocked(); !locked.empty())
+        {
+            fail(id, locked);
+            return;
+        }
+        const std::string name = args["name"].string();
+        const auto set = saves::validBackupName(name) ? childPath(g.exeDir / L"backups", name) : std::nullopt;
+        if (!set || !fileInfo(*set / saves::kManifest).exists)
+        {
+            fail(id, "There is no backup " + name.substr(0, 48) + ".");
+            return;
+        }
+        runJob(id, [set = *set](std::string &error) -> Value
+        {
+            const auto result = saves::restoreSet(g.exeDir, set, error);
+            return result ? restoreJson(*result, "set") : Value();
+        });
+    }
+
+    // Switches the system data in use for one kept aside (sf3): the card's copy of the system data, or the one a swap replaced.
+    // The file it replaces is kept (system-before-swap-<stamp>.parked), so the switch is undone by switching again.
+    void cmdSwapSystem(double id, const Value &args)
+    {
+        if (const std::string locked = savesLocked(); !locked.empty())
+        {
+            fail(id, locked);
+            return;
+        }
+        const std::string file = args["file"].string();
+        if (!saves::isParkedSystemName(file))
+        {
+            fail(id, "That is not a kept-aside system file.");
+            return;
+        }
+        runJob(id, [file](std::string &error) -> Value
+        {
+            std::string kept;
+            if (!saves::swapSystem(g.exeDir, file, kept, error))
+                return Value();
+            return Value::object().set("used", file).set("kept", kept);
+        });
+    }
+
+    // The picture of a save: savedata\SLUS-21386\save-NNN.png (320x224, written by toa.exe), as base64 for an <img> data URL.
+    // Only that folder and name pattern are read; anything that is not a PNG of a sane size is refused.
+    void cmdThumb(double id, const Value &args)
+    {
+        const double slot = args["slot"].number(-1.0);
+        if (!(slot >= 0.0 && slot <= 999.0) || slot != std::floor(slot))
+        {
+            fail(id, "Not a save slot");
+            return;
+        }
+        char name[32];
+        std::snprintf(name, sizeof(name), "save-%03d.png", static_cast<int>(slot));
+        std::string error;
+        const auto bytes = readFile(g.exeDir / L"savedata" / L"SLUS-21386" / widen(name), 512u * 1024u, error);
+        static const unsigned char kSignature[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        if (!bytes || bytes->size() < 64u || std::memcmp(bytes->data(), kSignature, sizeof(kSignature)) != 0)
+        {
+            reply(id, Value::object());
+            return;
+        }
+        static const char kDigits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string encoded;
+        encoded.reserve((bytes->size() + 2u) / 3u * 4u);
+        for (size_t i = 0; i < bytes->size(); i += 3u)
+        {
+            const uint32_t b0 = static_cast<unsigned char>((*bytes)[i]);
+            const uint32_t b1 = i + 1u < bytes->size() ? static_cast<unsigned char>((*bytes)[i + 1u]) : 0u;
+            const uint32_t b2 = i + 2u < bytes->size() ? static_cast<unsigned char>((*bytes)[i + 2u]) : 0u;
+            const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+            encoded += kDigits[(v >> 18) & 63u];
+            encoded += kDigits[(v >> 12) & 63u];
+            encoded += i + 1u < bytes->size() ? kDigits[(v >> 6) & 63u] : '=';
+            encoded += i + 2u < bytes->size() ? kDigits[v & 63u] : '=';
+        }
+        reply(id, Value::object().set("png", std::move(encoded)));
+    }
+
+    void cmdOpen(double id, const Value &args)
+    {
+        const std::string what = args["what"].string();
+        fs::path path;
+        bool file = false;
+        if (what == "game")
+            path = g.exeDir;
+        else if (what == "logs")
+            path = logsDir();
+        else if (what == "memcards" || what == "savedata" || what == "states" || what == "backups")
+            path = g.exeDir / widen(what);
+        else if (what == "shaders")
+            path = shaderCache();
+        else if (what == "licenses")
+        {
+            const fs::path disc = findDiscFolder(g.exeDir);
+            path = fileInfo(g.exeDir / L"licenses").directory || disc.empty() ? g.exeDir / L"licenses"
+                                                                               : disc.parent_path() / L"licenses";
+        }
+        else if (what == "log")
+        {
+            path = logsDir() / L"last_run.log";
+            file = true;
+        }
+        else if (what == "ini")
+        {
+            path = iniPath();
+            file = true;
+        }
+        else
+        {
+            fail(id, "Unknown folder.");
+            return;
+        }
+        std::string error;
+        if (file && !fileInfo(path).exists)
+        {
+            fail(id, utf8(path.filename()) + " does not exist yet.");
+            return;
+        }
+        if (!file)
+        {
+            std::error_code ec;
+            fs::create_directories(path, ec);
+        }
+        if (!openInShell(path, error))
+        {
+            fail(id, error);
+            return;
+        }
+        reply(id, Value::object());
+    }
+
+    void cmdShortcut(double id, const Value &args)
+    {
+        std::string error;
+        const auto path = createShortcut(args["kind"].string() == "play", error);
+        if (!path)
+        {
+            fail(id, error);
+            return;
+        }
+        reply(id, Value::object().set("path", utf8(*path)));
+    }
+
+    void cmdCacheInfo(double id, const Value &)
+    {
+        runJob(id, [](std::string &) -> Value
+        {
+            uint64_t files = 0;
+            const uint64_t bytes = folderSize(shaderCache(), &files);
+            return Value::object().set("bytes", bytes).set("files", files).set("path", utf8(shaderCache()));
+        }, false);
+    }
+
+    void cmdClearCache(double id, const Value &)
+    {
+        if (gameRunning() || otherGameProcess())
+        {
+            fail(id, "Close the game first: it keeps the shader cache open.");
+            return;
+        }
+        runJob(id, [](std::string &error) -> Value
+        {
+            uint64_t freed = 0;
+            uint64_t failed = 0;
+            std::error_code ec;
+            for (fs::directory_iterator it(shaderCache(), ec), end; !ec && it != end; it.increment(ec))
+            {
+                std::error_code entryError;
+                const uint64_t size = it->is_directory(entryError) ? folderSize(it->path()) : it->file_size(entryError);
+                if (fs::remove_all(it->path(), entryError) != static_cast<std::uintmax_t>(-1) && !entryError)
+                    freed += size;
+                else
+                    ++failed;
+            }
+            if (failed)
+                error = std::to_string(failed) + " files in the shader cache could not be deleted.";
+            return Value::object().set("freed", freed);
+        });
+    }
+
+    void cmdKeepOpen(double id, const Value &)
+    {
+        g.closeAsked = false;
+        reply(id, Value::object());
+    }
+
+    void cmdQuit(double id, const Value &)
+    {
+        reply(id, Value::object());
+        g.quitConfirmed = true;
+        PostMessageW(g.window, WM_CLOSE, 0, 0);
+    }
+
+    void cmdReady(double id, const Value &)
+    {
+        reply(id, Value::object());
+        if (!g.capturePath.empty())
+            SetTimer(g.window, kCaptureTimer, 700, nullptr); // let the page settle (fonts, transitions)
+    }
+
+    const std::pair<const char *, Command> kCommands[] = {
+        {"init", cmdInit},       {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad}, {"chooseIso", cmdChooseIso},
+        {"disc", cmdDisc},       {"play", cmdPlay},                 {"stop", cmdStop},       {"saves", cmdSaves},
+        {"backup", cmdBackup},   {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
+        {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo},
+        {"clearCache", cmdClearCache}, {"keepOpen", cmdKeepOpen},         {"quit", cmdQuit},       {"ready", cmdReady},
+    };
+
+    void onMessage(const std::string &text)
+    {
+        if (text.size() > kMaxMessageBytes)
+            return;
+        const auto message = json::parse(text);
+        if (!message || !message->isObject())
+            return;
+        const double id = (*message)["id"].number(-1);
+        const std::string &name = (*message)["cmd"].string();
+        for (const auto &[commandName, command] : kCommands)
+            if (name == commandName)
+            {
+                try
+                {
+                    command(id, (*message)["args"]);
+                }
+                catch (const std::exception &e)
+                {
+                    fail(id, std::string("Internal error: ") + e.what());
+                }
+                return;
+            }
+        fail(id, "Unknown command.");
+    }
+
+    // ---- WebView2 -------------------------------------------------------------------------------------------------
+
+    void resizeWebView()
+    {
+        if (!g.controller)
+            return;
+        RECT bounds{};
+        GetClientRect(g.window, &bounds);
+        g.controller->put_Bounds(bounds);
+    }
+
+    void onDrop(const std::wstring &url)
+    {
+        wchar_t path[MAX_PATH * 4];
+        DWORD length = static_cast<DWORD>(std::size(path));
+        if (FAILED(PathCreateFromUrlW(url.c_str(), path, &length, 0)))
+            return;
+        const fs::path file(path);
+        if (lowerPath(file.extension()) == ".iso")
+        {
+            emit("isoDropped", useIso(file));
+            return;
+        }
+        emit("isoDropped", Value::object()
+                               .set("accepted", false)
+                               .set("path", utf8(file))
+                               .set("error", "Drop a .iso disc image here."));
+    }
+
+    void capturePage()
+    {
+        KillTimer(g.window, kCaptureTimer);
+        Com<IStream> stream;
+        if (!g.webview || FAILED(SHCreateStreamOnFileEx(g.capturePath.c_str(), STGM_CREATE | STGM_WRITE | STGM_SHARE_DENY_WRITE,
+                                                        FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, stream.put())))
+        {
+            DestroyWindow(g.window);
+            return;
+        }
+        g.webview->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream.get(),
+                                  callback<ICoreWebView2CapturePreviewCompletedHandler>([stream](HRESULT) -> HRESULT
+                                  {
+                                      stream->Commit(STGC_DEFAULT);
+                                      DestroyWindow(g.window);
+                                      return S_OK;
+                                  }).get());
+    }
+
+    void configureWebView()
+    {
+        Com<ICoreWebView2Settings> settings;
+        g.webview->get_Settings(settings.put());
+        const bool devTools = environmentValue("TOA_LAUNCHER_DEVTOOLS") == "1";
+        settings->put_AreDevToolsEnabled(devTools);
+        settings->put_AreDefaultContextMenusEnabled(devTools);
+        settings->put_IsStatusBarEnabled(FALSE);
+        settings->put_IsZoomControlEnabled(FALSE);
+        settings->put_AreHostObjectsAllowed(FALSE);
+        settings->put_IsBuiltInErrorPageEnabled(FALSE);
+        if (const auto settings3 = settings.as<ICoreWebView2Settings3>())
+            settings3->put_AreBrowserAcceleratorKeysEnabled(devTools); // F5, Ctrl+F, ... belong to the page
+        if (const auto settings4 = settings.as<ICoreWebView2Settings4>())
+        {
+            settings4->put_IsPasswordAutosaveEnabled(FALSE);
+            settings4->put_IsGeneralAutofillEnabled(FALSE);
+        }
+        if (const auto settings5 = settings.as<ICoreWebView2Settings5>())
+            settings5->put_IsPinchZoomEnabled(FALSE);
+        if (const auto settings6 = settings.as<ICoreWebView2Settings6>())
+            settings6->put_IsSwipeNavigationEnabled(FALSE);
+
+        const auto webview3 = g.webview.as<ICoreWebView2_3>();
+        if (!webview3)
+        {
+            MessageBoxW(g.window, L"The WebView2 Runtime is too old for the launcher. Update Microsoft Edge WebView2.",
+                        kTitle, MB_ICONERROR);
+            DestroyWindow(g.window);
+            return;
+        }
+        webview3->SetVirtualHostNameToFolderMapping(kAppHost, uiDir().c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY);
+        if (fileInfo(artDir()).directory)
+            webview3->SetVirtualHostNameToFolderMapping(kArtHost, artDir().c_str(),
+                                                        COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS);
+
+        EventRegistrationToken token{};
+        g.webview->add_WebMessageReceived(
+            callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                [](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT
+                {
+                    CoString source;
+                    args->get_Source(source.put());
+                    if (std::wstring_view(source.get()).rfind(kAppOrigin, 0) != 0)
+                        return S_OK; // only the launcher's own page may ask
+                    CoString text;
+                    if (SUCCEEDED(args->TryGetWebMessageAsString(text.put())))
+                        onMessage(narrow(text.get()));
+                    return S_OK;
+                }).get(),
+            &token);
+        // The page stays on its own host; a file dropped on the window arrives as a navigation to it.
+        g.webview->add_NavigationStarting(
+            callback<ICoreWebView2NavigationStartingEventHandler>(
+                [](ICoreWebView2 *, ICoreWebView2NavigationStartingEventArgs *args) -> HRESULT
+                {
+                    CoString uri;
+                    args->get_Uri(uri.put());
+                    const std::wstring url = uri.get();
+                    if (url.rfind(kAppOrigin, 0) == 0)
+                        return S_OK;
+                    args->put_Cancel(TRUE);
+                    if (url.rfind(L"file:///", 0) == 0)
+                        onDrop(url);
+                    return S_OK;
+                }).get(),
+            &token);
+        g.webview->add_NewWindowRequested(
+            callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                [](ICoreWebView2 *, ICoreWebView2NewWindowRequestedEventArgs *args) -> HRESULT
+                {
+                    args->put_Handled(TRUE);
+                    return S_OK;
+                }).get(),
+            &token);
+        if (const auto webview4 = g.webview.as<ICoreWebView2_4>())
+            webview4->add_DownloadStarting(
+                callback<ICoreWebView2DownloadStartingEventHandler>(
+                    [](ICoreWebView2 *, ICoreWebView2DownloadStartingEventArgs *args) -> HRESULT
+                    {
+                        args->put_Cancel(TRUE);
+                        return S_OK;
+                    }).get(),
+                &token);
+        g.webview->add_ProcessFailed(
+            callback<ICoreWebView2ProcessFailedEventHandler>(
+                [](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT
+                {
+                    COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                    args->get_ProcessFailedKind(&kind);
+                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                    {
+                        // The whole browser is gone: a new one, a few times at most.
+                        g.controller.reset();
+                        g.webview.reset();
+                        g.environment.reset();
+                        if (++g.browserRestarts <= 3)
+                        {
+                            g.uiStarted = false;
+                            startUi();
+                        }
+                    }
+                    else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+                             kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
+                        g.webview->Reload();
+                    return S_OK;
+                }).get(),
+            &token);
+        g.webview->Navigate((std::wstring(kAppOrigin) + L"index.html").c_str());
+    }
+
+    // WebView2 environment options holding the browser's extra arguments (the other options at WebView2's defaults).
+    class EnvironmentOptions final : public ICoreWebView2EnvironmentOptions
+    {
+    public:
+        explicit EnvironmentOptions(std::wstring arguments) : m_arguments(std::move(arguments)) {}
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override
+        {
+            if (!out)
+                return E_POINTER;
+            if (iid == __uuidof(IUnknown) || iid == __uuidof(ICoreWebView2EnvironmentOptions))
+            {
+                *out = static_cast<ICoreWebView2EnvironmentOptions *>(this);
+                AddRef();
+                return S_OK;
+            }
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+        ULONG STDMETHODCALLTYPE Release() override
+        {
+            const ULONG refs = --m_refs;
+            if (refs == 0)
+                delete this;
+            return refs;
+        }
+        HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR *value) override { return copy(m_arguments, value); }
+        HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR value) override { return set(m_arguments, value); }
+        HRESULT STDMETHODCALLTYPE get_Language(LPWSTR *value) override { return copy(m_language, value); }
+        HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR value) override { return set(m_language, value); }
+        HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR *value) override { return copy(m_version, value); }
+        HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR value) override { return set(m_version, value); }
+        HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL *allow) override
+        {
+            if (!allow)
+                return E_POINTER;
+            *allow = m_singleSignOn;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL allow) override
+        {
+            m_singleSignOn = allow;
+            return S_OK;
+        }
+
+    private:
+        static HRESULT copy(const std::wstring &text, LPWSTR *out)
+        {
+            if (!out)
+                return E_POINTER;
+            *out = static_cast<LPWSTR>(CoTaskMemAlloc((text.size() + 1) * sizeof(wchar_t)));
+            if (!*out)
+                return E_OUTOFMEMORY;
+            std::copy(text.c_str(), text.c_str() + text.size() + 1, *out);
+            return S_OK;
+        }
+        static HRESULT set(std::wstring &text, LPCWSTR value)
+        {
+            text = value ? value : L"";
+            return S_OK;
+        }
+
+        std::atomic<ULONG> m_refs{1};
+        std::wstring m_arguments;
+        std::wstring m_language;
+        std::wstring m_version = L"130.0.2849.39"; // the SDK's CORE_WEBVIEW_TARGET_PRODUCT_VERSION (cmake/deps.cmake)
+        BOOL m_singleSignOn = FALSE;
+    };
+
+    // Test hook (launcher-shots e2e.mjs): TOA_LAUNCHER_DEVTOOLS_PORT=<port> opens WebView2's DevTools protocol on that
+    // port of localhost (WebView2's own binding), through the environment options: the launcher's builds did not pass
+    // WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS on to the browser. A value of that variable is kept, in front. Unset: no
+    // options, as before.
+    Com<ICoreWebView2EnvironmentOptions> devToolsOptions()
+    {
+        const std::string text = environmentValue("TOA_LAUNCHER_DEVTOOLS_PORT");
+        if (text.empty())
+            return nullptr;
+        char *end = nullptr;
+        const long port = std::strtol(text.c_str(), &end, 10);
+        if (end == text.c_str() || *end != '\0' || port < 1024 || port > 65535)
+        {
+            pushLine("[toa_launcher] TOA_LAUNCHER_DEVTOOLS_PORT=" + text + " ignored: not a port from 1024 to 65535");
+            return nullptr;
+        }
+        const wchar_t *extra = _wgetenv(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+        std::wstring arguments = extra && *extra ? std::wstring(extra) + L' ' : std::wstring();
+        arguments += L"--remote-debugging-port=" + std::to_wstring(port);
+        return Com<ICoreWebView2EnvironmentOptions>::adopt(new EnvironmentOptions(std::move(arguments)));
+    }
+
+    void startUi()
+    {
+        if (g.uiStarted)
+            return;
+        g.uiStarted = true;
+        if (!fileInfo(uiDir() / L"index.html").exists)
+        {
+            MessageBoxW(g.window, (L"The launcher's page is missing: " + (uiDir() / L"index.html").native()).c_str(),
+                        kTitle, MB_ICONERROR);
+            DestroyWindow(g.window);
+            return;
+        }
+        const fs::path userData = knownFolder(FOLDERID_LocalAppData) / L"toa_launcher";
+        const Com<ICoreWebView2EnvironmentOptions> options = devToolsOptions();
+        const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
+            nullptr, userData.c_str(), options.get(),
+            callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                [](HRESULT error, ICoreWebView2Environment *environment) -> HRESULT
+                {
+                    if (FAILED(error) || !environment)
+                    {
+                        const bool missing = error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+                        const std::wstring text =
+                            (missing ? std::wstring(L"The Microsoft Edge WebView2 Runtime is not installed. Install it "
+                                                    L"from Microsoft (search for \"WebView2 Runtime\"), then start the launcher again.")
+                                     : L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error))) + L".") +
+                            L"\n\nStart the game with the current toa.ini instead?";
+                        if (MessageBoxW(g.window, text.c_str(), kTitle, MB_ICONERROR | MB_YESNO) == IDYES)
+                        {
+                            std::string startError;
+                            g.uiStarted = false;
+                            if (startGame(false, {}, startError))
+                            {
+                                ShowWindow(g.window, SW_HIDE);
+                                return S_OK;
+                            }
+                            MessageBoxW(g.window, widen(startError).c_str(), kTitle, MB_ICONERROR);
+                        }
+                        DestroyWindow(g.window);
+                        return S_OK;
+                    }
+                    environment->AddRef();
+                    g.environment = Com<ICoreWebView2Environment>::adopt(environment);
+                    return environment->CreateCoreWebView2Controller(
+                        g.window,
+                        callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                            [](HRESULT error, ICoreWebView2Controller *controller) -> HRESULT
+                            {
+                                if (FAILED(error) || !controller)
+                                {
+                                    MessageBoxW(g.window, (L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error)))).c_str(),
+                                                kTitle, MB_ICONERROR);
+                                    DestroyWindow(g.window);
+                                    return S_OK;
+                                }
+                                controller->AddRef();
+                                g.controller = Com<ICoreWebView2Controller>::adopt(controller);
+                                g.controller->get_CoreWebView2(g.webview.put());
+                                applyTheme();
+                                resizeWebView();
+                                configureWebView();
+                                return S_OK;
+                            }).get());
+                }).get());
+        if (FAILED(result))
+        {
+            MessageBoxW(g.window, (L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(result)))).c_str(),
+                        kTitle, MB_ICONERROR);
+            DestroyWindow(g.window);
+        }
+    }
+
+    // ---- The window -----------------------------------------------------------------------------------------------
+
+    // The icon resource (id 1) at a size, or null when the exe has none (the default icon then stays).
+    HICON loadIcon(HINSTANCE instance, int width, int height)
+    {
+        return static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, width, height, LR_DEFAULTCOLOR | LR_SHARED));
+    }
+
+    // An icon of at least `pixels` from the disc's picture (the closest size above, else the largest), or null.
+    HICON discIcon(int pixels)
+    {
+        const toa::game_icon::Image *pick = nullptr;
+        for (const toa::game_icon::Image &image : g.discIcons)
+        {
+            if (image.size >= pixels)
+            {
+                pick = &image;
+                break;
+            }
+        }
+        if (!pick && !g.discIcons.empty())
+            pick = &g.discIcons.back();
+        if (!pick)
+            return nullptr;
+        BITMAPV5HEADER header{};
+        header.bV5Size = sizeof(header);
+        header.bV5Width = pick->size;
+        header.bV5Height = -pick->size; // top-down
+        header.bV5Planes = 1;
+        header.bV5BitCount = 32;
+        header.bV5Compression = BI_BITFIELDS;
+        header.bV5RedMask = 0x00ff0000;
+        header.bV5GreenMask = 0x0000ff00;
+        header.bV5BlueMask = 0x000000ff;
+        header.bV5AlphaMask = 0xff000000;
+        void *bits = nullptr;
+        HBITMAP color = CreateDIBSection(nullptr, reinterpret_cast<BITMAPINFO *>(&header), DIB_RGB_COLORS, &bits, nullptr, 0);
+        // all zero: the colour bitmap's alpha decides (rows of a 1 bit bitmap are WORD aligned)
+        const std::vector<uint8_t> zero(size_t((pick->size + 15) / 16) * 2u * size_t(pick->size), 0u);
+        HBITMAP mask = CreateBitmap(pick->size, pick->size, 1, 1, zero.data());
+        HICON icon = nullptr;
+        if (color && mask && bits)
+        {
+            auto *out = static_cast<uint8_t *>(bits);
+            for (size_t i = 0; i < size_t(pick->size) * size_t(pick->size); ++i)
+            {
+                out[i * 4 + 0] = pick->rgba[i * 4 + 2];
+                out[i * 4 + 1] = pick->rgba[i * 4 + 1];
+                out[i * 4 + 2] = pick->rgba[i * 4 + 0];
+                out[i * 4 + 3] = pick->rgba[i * 4 + 3];
+            }
+            ICONINFO info{};
+            info.fIcon = TRUE;
+            info.hbmMask = mask;
+            info.hbmColor = color;
+            icon = CreateIconIndirect(&info);
+        }
+        if (color)
+            DeleteObject(color);
+        if (mask)
+            DeleteObject(mask);
+        if (icon)
+            g.discIconHandles.push_back(icon);
+        return icon;
+    }
+
+    // Big (title bar, Alt+Tab) and small (taskbar, title) icons at the window's monitor DPI: Mieu from the disc when it
+    // was read (applyDiscIcon), else the exe's own icon.
+    void setWindowIcons(HWND window)
+    {
+        const UINT dpi = GetDpiForWindow(window);
+        const HINSTANCE instance = GetModuleHandleW(nullptr);
+        const int bigWidth = GetSystemMetricsForDpi(SM_CXICON, dpi), smallWidth = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        std::vector<HICON> old;
+        old.swap(g.discIconHandles);
+        HICON big = discIcon(bigWidth);
+        HICON smallIcon = discIcon(smallWidth);
+        if (!big)
+            big = loadIcon(instance, bigWidth, GetSystemMetricsForDpi(SM_CYICON, dpi));
+        if (!smallIcon)
+            smallIcon = loadIcon(instance, smallWidth, GetSystemMetricsForDpi(SM_CYSMICON, dpi));
+        if (big)
+            SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+        if (smallIcon)
+            SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(smallIcon));
+        for (HICON icon : old) // no longer in use by the window
+            DestroyIcon(icon);
+    }
+
+    // Mieu from the disc image `iso` (about 75 ms), empty when it cannot be read. Safe on another thread.
+    std::vector<toa::game_icon::Image> readDiscIcons(const fs::path &iso)
+    {
+        std::vector<toa::game_icon::Image> icons;
+        std::string error;
+        if (!iso.empty())
+            toa::game_icon::load(iso, icons, error); // leaves icons empty when it fails
+        return icons;
+    }
+
+    // Reads and sets it (a chosen image). Failing leaves the earlier icon.
+    void applyDiscIcon(const fs::path &iso)
+    {
+        std::vector<toa::game_icon::Image> icons = readDiscIcons(iso);
+        if (icons.empty())
+            return;
+        g.discIcons = std::move(icons);
+        if (g.window)
+            setWindowIcons(g.window);
+    }
+
+    LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        switch (message)
+        {
+        case WM_SIZE:
+            // Minimized (while the game runs): the page stops drawing, which leaves the GPU to the game.
+            if (g.controller)
+                g.controller->put_IsVisible(wParam != SIZE_MINIMIZED);
+            resizeWebView();
+            return 0;
+        case WM_MOVE:
+            if (g.controller)
+                g.controller->NotifyParentWindowPositionChanged();
+            break;
+        case WM_DPICHANGED:
+        {
+            const RECT *suggested = reinterpret_cast<const RECT *>(lParam);
+            SetWindowPos(window, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                         suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            setWindowIcons(window);
+            return 0;
+        }
+        case WM_GETMINMAXINFO:
+        {
+            const UINT dpi = GetDpiForWindow(window);
+            auto *limits = reinterpret_cast<MINMAXINFO *>(lParam);
+            limits->ptMinTrackSize = {MulDiv(860, static_cast<int>(dpi), 96), MulDiv(580, static_cast<int>(dpi), 96)};
+            return 0;
+        }
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE && g.controller)
+                g.controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            break;
+        case WM_SETTINGCHANGE:
+            if (lParam && wcscmp(reinterpret_cast<const wchar_t *>(lParam), L"ImmersiveColorSet") == 0)
+                applyTheme();
+            break;
+        case WM_ERASEBKGND:
+        {
+            RECT area{};
+            GetClientRect(window, &area);
+            HBRUSH brush = CreateSolidBrush(g.dark ? kSurfaceDark : kSurfaceLight);
+            FillRect(reinterpret_cast<HDC>(wParam), &area, brush);
+            DeleteObject(brush);
+            return 1;
+        }
+        case WM_COPYDATA:
+        {
+            const auto *data = reinterpret_cast<const COPYDATASTRUCT *>(lParam);
+            if (data->dwData != kCopyShow && data->dwData != kCopyPlay)
+                break;
+            if (data->dwData == kCopyPlay && !gameRunning())
+            {
+                std::string error;
+                if (startGame(false, {}, error))
+                    emit("gameStarted", Value::object().set("pid", g.game.pid));
+                else if (g.uiStarted)
+                    emit("notice", Value::object().set("text", error));
+            }
+            if (!g.uiStarted)
+                startUi();
+            ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(window);
+            return TRUE;
+        }
+        case WM_TIMER:
+            if (wParam == kLogTimer)
+                flushLog();
+            else if (wParam == kCaptureTimer)
+                capturePage();
+            return 0;
+        case WM_APP_POST:
+        {
+            std::unique_ptr<std::string> text(reinterpret_cast<std::string *>(lParam));
+            postToPage(*text);
+            return 0;
+        }
+        case WM_APP_EXITED:
+            onGameExited(static_cast<DWORD>(wParam));
+            return 0;
+        case WM_CLOSE:
+            // The page asks first (the game keeps running, a file job would stop half-way); closing again while it
+            // asks closes, so a page that does not answer cannot keep the window open.
+            if (g.uiStarted && g.webview && !g.quitConfirmed && !g.closeAsked && (gameRunning() || g.busy))
+            {
+                g.closeAsked = true;
+                emit("closeRequested", Value::object().set("running", gameRunning()).set("busy", g.busy.load()));
+                if (IsIconic(window))
+                    ShowWindow(window, SW_RESTORE);
+                return 0;
+            }
+            DestroyWindow(window);
+            return 0;
+        case WM_DESTROY:
+            if (g.controller)
+                g.controller->Close();
+            g.controller.reset();
+            g.webview.reset();
+            g.environment.reset();
+            if (g.game.reader.joinable())
+                g.game.reader.detach(); // the game goes on without the launcher
+            PostQuitMessage(0);
+            return 0;
+        }
+        return DefWindowProcW(window, message, wParam, lParam);
+    }
+
+    // The window's first size: 1180 x 760 at 100 %, centred on the primary monitor's work area, and never larger.
+    RECT initialRect()
+    {
+        RECT work{};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+        const UINT dpi = GetDpiForSystem();
+        int width = MulDiv(1180, static_cast<int>(dpi), 96);
+        int height = MulDiv(760, static_cast<int>(dpi), 96);
+        const std::string size = environmentValue("TOA_LAUNCHER_SIZE");
+        if (int w = 0, h = 0; std::sscanf(size.c_str(), "%dx%d", &w, &h) == 2 && w >= 640 && h >= 480 && w <= 4096 && h <= 4096)
+        {
+            width = MulDiv(w, static_cast<int>(dpi), 96);
+            height = MulDiv(h, static_cast<int>(dpi), 96);
+        }
+        width = std::min<int>(width, (work.right - work.left) * 95 / 100);
+        height = std::min<int>(height, (work.bottom - work.top) * 95 / 100);
+        const int left = work.left + ((work.right - work.left) - width) / 2;
+        const int top = work.top + ((work.bottom - work.top) - height) / 2;
+        return {left, top, left + width, top + height};
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
+{
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    int argc = 0;
+    LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; argv && i < argc; ++i)
+        if (wcscmp(argv[i], L"--play") == 0)
+            g.playOnly = true;
+    LocalFree(argv);
+
+    // One launcher at a time (two would write toa.ini and the saves together): a second start hands over.
+    HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\ToaLauncher.SLUS-21386");
+    if (single && GetLastError() == ERROR_ALREADY_EXISTS)
+    {
+        if (HWND other = FindWindowW(kWindowClass, nullptr))
+        {
+            COPYDATASTRUCT data{g.playOnly ? kCopyPlay : kCopyShow, 0, nullptr};
+            DWORD_PTR result = 0;
+            SendMessageTimeoutW(other, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &result);
+            AllowSetForegroundWindow(ASFW_ANY);
+        }
+        return 0;
+    }
+
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+        return 1;
+    g.instance = instance;
+    g.exeDir = exeDirectory();
+    if (const wchar_t *capture = _wgetenv(L"TOA_LAUNCHER_CAPTURE"); capture && *capture)
+        g.capturePath = capture;
+    const config::Loaded ini = config::load(iniPath());
+    g.theme = settingValue(ini, "Launcher", "Theme", "system");
+    if (const std::string theme = environmentValue("TOA_LAUNCHER_THEME"); !g.capturePath.empty() && !theme.empty())
+        g.theme = theme;
+
+    // read beside the window's creation, set once it exists
+    std::future<std::vector<toa::game_icon::Image>> discIconJob = std::async(readDiscIcons, effectiveIso(ini).path);
+
+    WNDCLASSEXW windowClass{};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = windowProc;
+    windowClass.hInstance = instance;
+    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    // resources/toa.ico (resource id 1, cmake/toa_icon.cmake): the sizes the system asks for, here and again per monitor
+    // DPI in setWindowIcons() (which prefers Mieu from the disc when it was read). Without the resource both stay empty.
+    windowClass.hIcon = loadIcon(instance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    windowClass.hIconSm = loadIcon(instance, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    windowClass.lpszClassName = kWindowClass;
+    RegisterClassExW(&windowClass);
+    const RECT rect = initialRect();
+    g.window = CreateWindowExW(0, kWindowClass, kTitle, WS_OVERLAPPEDWINDOW, rect.left, rect.top, rect.right - rect.left,
+                               rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
+    if (!g.window)
+        return 1;
+    g.discIcons = discIconJob.get(); // Mieu from the player's disc, else the exe's own icon
+    setWindowIcons(g.window);
+    applyTheme();
+
+    if (g.playOnly)
+    {
+        std::string error;
+        if (!startGame(false, {}, error))
+        {
+            g.lastRun = Value::object().set("failed", true).set("message", error).set("code", -1).set("seconds", 0);
+            ShowWindow(g.window, show);
+            startUi();
+        }
+    }
+    else
+    {
+        ShowWindow(g.window, g.capturePath.empty() ? show : SW_SHOWNOACTIVATE);
+        startUi();
+    }
+
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    CoUninitialize();
+    if (single)
+        CloseHandle(single);
+    return 0;
+}
