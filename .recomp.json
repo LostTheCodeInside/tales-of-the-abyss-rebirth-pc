@@ -1,0 +1,20 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Tales of the Abyss",
+  "wikidata": "Q82050",
+  "system": "PS2",
+  "type": "recomp",
+  "status": "released",
+  "targets": ["Windows"],
+  "toolchain": "PS2Recomp",
+  "approach": "The game's program is statically recompiled to C++ and runs natively, with no emulator core and no BIOS.",
+  "original": {
+    "region": "USA",
+    "revision": "1.00",
+    "serial": "SLUS-21386"
+  },
+  "maintainers": [
+    {"name": "LostTheCodeInside", "link": "https://github.com/LostTheCodeInside"}
+  ],
+  "notes": "Windows build released. Bring your own disc; the launcher checks it and sets the game up."
+}
