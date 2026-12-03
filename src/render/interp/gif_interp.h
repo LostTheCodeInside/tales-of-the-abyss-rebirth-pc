@@ -312,7 +312,9 @@ private:
     mutable std::vector<uint8_t> m_done;          // Moved: writes patched
     std::vector<int32_t> m_pair;                  // ShowFrame: the previous frame's primitive of each one
     std::vector<std::vector<uint8_t>> m_passes;   // ShowFrame: the in-between passes
-    Segment m_spare;                              // emptied buffers of shown frames, for the next segment
+    std::vector<Segment> m_spare;                 // emptied buffers of shown and flushed segments, for the next ones
+                                                  // (at most kSpareSegments: bounded)
+    static constexpr size_t kSpareSegments = 4u;
     size_t m_lastBytes = 0, m_lastWrites = 0, m_lastVerts = 0, m_lastPrims = 0;
     std::vector<FrameStats> m_frameStats;
     Totals m_totals;

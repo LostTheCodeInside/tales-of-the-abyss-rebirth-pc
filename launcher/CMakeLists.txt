@@ -1,8 +1,12 @@
 # toa_launcher.exe: the game's settings, controls and saves in a window (WebView2), and the button that starts toa.exe
 # (launcher.cpp). The page is ui/, copied next to the program as launcher-ui/.
-# On macOS the same page and commands are Tales of the Abyss.app (macos/).
+# On macOS the same page and commands are Tales of the Abyss.app (macos/), on Linux toa_launcher (linux/).
 if(APPLE)
     add_subdirectory(macos)
+    return()
+endif()
+if(UNIX)
+    add_subdirectory(linux)
     return()
 endif()
 FetchContent_MakeAvailable(webview2) # the SDK has no CMakeLists.txt: this only unpacks it (cmake/deps.cmake)
@@ -11,7 +15,8 @@ FetchContent_MakeAvailable(webview2) # the SDK has no CMakeLists.txt: this only 
 configure_file(toa_launcher.rc.in "${CMAKE_CURRENT_BINARY_DIR}/toa_launcher.rc" @ONLY)
 configure_file(toa_launcher.manifest.in "${CMAKE_CURRENT_BINARY_DIR}/toa_launcher.manifest" @ONLY)
 add_executable(toa_launcher WIN32
-    launcher.cpp config.cpp disc.cpp memcard.cpp saves.cpp util.cpp "${CMAKE_CURRENT_BINARY_DIR}/toa_launcher.rc"
+    launcher.cpp config.cpp disc.cpp memcard.cpp saves.cpp update_common.cpp update_win.cpp util.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/toa_launcher.rc"
     # the CVM lookup of the window icon (src/game_icon.h)
     "${CMAKE_SOURCE_DIR}/src/fmv/disc.cpp")
 toa_add_icon(toa_launcher 1)
@@ -20,6 +25,11 @@ target_include_directories(toa_launcher PRIVATE
 target_compile_definitions(toa_launcher PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS
     "TOA_VERSION=\"${CMAKE_PROJECT_VERSION}\"")
 target_compile_options(toa_launcher PRIVATE /W4 /utf-8 /EHsc)
+# Test mode of the updater (a local test server, a test key, fault hooks): never on in a release build.
+option(TOA_UPDATE_TESTING "launcher updater test mode (never for releases)" OFF)
+if(TOA_UPDATE_TESTING)
+    target_compile_definitions(toa_launcher PRIVATE TOA_UPDATE_TESTING)
+endif()
 # The static CRT: the launcher starts without the Visual C++ Redistributable, so it can tell when toa.exe does not.
 set_target_properties(toa_launcher PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreaded)
 # The manifest comes from toa_launcher.rc.in (Per-Monitor V2 DPI, long paths, common controls 6). /DEBUG writes
@@ -27,7 +37,7 @@ set_target_properties(toa_launcher PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreaded
 target_link_options(toa_launcher PRIVATE /MANIFEST:NO /DEBUG /OPT:REF)
 target_link_libraries(toa_launcher PRIVATE
     "${webview2_SOURCE_DIR}/build/native/x64/WebView2LoaderStatic.lib"
-    advapi32 bcrypt dwmapi ole32 oleaut32 shell32 shlwapi user32 gdi32 uuid version)
+    advapi32 bcrypt crypt32 dwmapi ole32 oleaut32 shell32 shlwapi user32 gdi32 uuid version winhttp)
 
 add_custom_command(TARGET toa_launcher POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/ui" "$<TARGET_FILE_DIR:toa_launcher>/launcher-ui"

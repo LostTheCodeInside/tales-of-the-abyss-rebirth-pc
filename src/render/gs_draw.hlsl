@@ -13,6 +13,7 @@
 // not change.
 // -D GS_ANISO (Vulkan, PS2X_NATIVE_ANISOTROPY=2, 4, 8 or 16; with or without GS_ROUNDING): the bilinear filter of a 3D
 // draw's 1x texture takes more taps along the long axis of the pixel's footprint. Without it the bytes do not change.
+// With DrawFlag::AnisoCopy (PS2X_NATIVE_AF_COPY) the same taps read an upscaled copy's mip levels instead.
 
 struct DrawConstants
 {
@@ -64,6 +65,10 @@ static const uint kBlendFix = 1u << 16;
 static const uint kFst = 1u << 17;
 static const uint kSwRounding = 1u << 20;
 static const uint kAnisoAlpha = 1u << 29;
+static const uint kHdText = 1u << 21;   // DrawFlag::HdText (PS2X_NATIVE_HD_TEXT; the GS_ANISO shaders only)
+static const uint kMagCubic = 1u << 22; // DrawFlag::MagCubic (PS2X_NATIVE_TEX_FILTER=cubic; the GS_ANISO shaders only)
+static const uint kAnisoCopy = 1u << 23;    // DrawFlag::AnisoCopy (PS2X_NATIVE_AF_COPY; the GS_ANISO shaders only)
+static const uint kAnisoNearest = 1u << 30; // DrawFlag::AnisoNearest: the nearest level's taps only
 static const uint kXAbe = 1u << 0;
 static const uint kXPabe = 1u << 1;
 static const uint kXColClamp = 1u << 2;
@@ -301,6 +306,177 @@ float4 sampleAniso(float3 stq, float2 uv, int2 size, uint wms, uint wmt, uint li
         centre.rgb = floor(sum / total + 0.5);
     return centre;
 }
+
+// PS2X_NATIVE_AF_COPY: the anisotropic filter of an upscaled copy (s texels per GS texel) through its mip levels, which
+// the worker made by a 2x2 box from level 0 while a level holds at least one texel per GS texel: level l holds s / 2^l
+// (4, 2, 1 / 3, 1.5 / 2, 1), floor(size * s / 2^l) texels across.
+
+float4 texelLevel(int u, int v, int l)
+{
+    return round(tex.Load(int3(u, v, l)) * 255.0);
+}
+
+// wrapScaled() in level l, sl = s / 2^l texels per GS texel (level 0: the same coordinates).
+int wrapLevel(int c, int size, uint mode, uint region, float sl)
+{
+    const int n = max(int(float(size) * sl), 1);
+    if (mode == 0u)
+        return ((c % n) + n) % n;
+    if (mode == 1u)
+        return clamp(c, 0, n - 1);
+    return clamp(c, int(float(region & 0xFFFFu) * sl), int(ceil(float((region >> 16) + 1u) * sl)) - 1);
+}
+
+// One tap: sampleScaled()'s bilinear filter and rounding in level l (level 0: sampleScaled's result).
+float4 bilinearLevel(float2 uv, int2 size, uint wms, uint wmt, float sl, int l)
+{
+    const float2 q = uv * sl - 0.5;
+    const float2 i0 = floor(q);
+    const float2 f = q - i0;
+    const int u0 = wrapLevel(int(i0.x), size.x, wms, pc.clampU, sl);
+    const int u1 = wrapLevel(int(i0.x) + 1, size.x, wms, pc.clampU, sl);
+    const int v0 = wrapLevel(int(i0.y), size.y, wmt, pc.clampV, sl);
+    const int v1 = wrapLevel(int(i0.y) + 1, size.y, wmt, pc.clampV, sl);
+    const float4 c00 = texelLevel(u0, v0, l), c10 = texelLevel(u1, v0, l), c01 = texelLevel(u0, v1, l), c11 = texelLevel(u1, v1, l);
+#ifdef GS_ROUNDING
+    const float2 g = floor(f * 16.0) / 16.0;
+    const float4 top = floor(c00 + (c10 - c00) * g.x);
+    const float4 bottom = floor(c01 + (c11 - c01) * g.x);
+    return floor(top + (bottom - top) * g.y);
+#else
+    const float4 top = c00 + (c10 - c00) * f.x;
+    const float4 bottom = c01 + (c11 - c01) * f.x;
+    return floor(top + (bottom - top) * f.y + 0.5);
+#endif
+}
+
+// sampleAniso()'s taps in level l. h, e: the footprint ellipse in level-0 texels (half axes squared h + e, h - e), dir its
+// unit long axis; the short axis counts as one texel of the level at least. Alpha: the level's centre tap.
+float4 anisoLevel(float2 uv, int2 size, uint wms, uint wmt, float s, int l, float h, float e, float2 dir, uint limit)
+{
+    const float sl = s / exp2(float(l));
+    float4 centre = bilinearLevel(uv, size, wms, wmt, sl, l);
+    const float minor2 = max(h - e, exp2(2.0 * float(l)));
+    const float ratio = sqrt((h + e) / minor2);
+    if (!(ratio > kAnisoMinRatio && ratio < 1.0e6))
+        return centre;
+    const float2 axis = dir * (sqrt(minor2) / s); // a tap's step in GS texels
+    const float reach = 0.5 * (min(ratio, float(limit)) - 1.0);
+    const int count = int(ceil(reach));
+    const float edge = reach - float(count - 1);
+    const bool byAlpha = (pc.flags & kAnisoAlpha) != 0u;
+    float total = byAlpha ? centre.a : 1.0;
+    float3 sum = centre.rgb * total;
+    for (int i = 1; i <= count; ++i)
+    {
+        const float4 ahead = bilinearLevel(uv + axis * float(i), size, wms, wmt, sl, l), behind = bilinearLevel(uv - axis * float(i), size, wms, wmt, sl, l);
+        const float weight = i == count ? edge : 1.0;
+        const float wa = byAlpha ? weight * ahead.a : weight, wb = byAlpha ? weight * behind.a : weight;
+        sum += ahead.rgb * wa + behind.rgb * wb;
+        total += wa + wb;
+    }
+    if (total > 0.0)
+        centre.rgb = floor(sum / total + 0.5);
+    return centre;
+}
+
+// The level is log2 of the footprint's short axis in level-0 texels (clamped to the levels there are): the taps stay
+// about a texel of their level apart, so a far floor reads the smaller levels instead of skipping texels of level 0.
+// Default: the two levels around it blended; AnisoNearest: the nearest one. A magnified pixel is sampleScaled's tap.
+float4 sampleAnisoScaled(float3 stq, float2 uv, int2 size, uint wms, uint wmt, int si, uint limit)
+{
+    const float3 dx = ddx(stq), dy = ddy(stq);
+    const float q = abs(stq.z) > 1.0e-8 ? stq.z : 1.0;
+    if (!(abs(dx.z) + abs(dy.z) > 1.0e-5 * abs(q)))
+        return sampleScaled(uv, size, wms, wmt, si);
+    const float s = float(si);
+    const float2 st = stq.xy / q;
+    const float2 texels = float2(size) * s;
+    const float2 jx = (dx.xy - st * dx.z) / q * texels, jy = (dy.xy - st * dy.z) / q * texels; // level-0 texels a pixel
+    const float a = jx.x * jx.x + jy.x * jy.x, b = jx.x * jx.y + jy.x * jy.y, c = jx.y * jx.y + jy.y * jy.y;
+    const float h = 0.5 * (a + c), d = 0.5 * (a - c), e = sqrt(d * d + b * b);
+    const float2 dir = normalize(d >= 0.0 ? float2(d + e, b) : float2(b, e - d)); // used only when the axes differ (e > 0)
+    uint w0, h0, levels;
+    tex.GetDimensions(0, w0, h0, levels);
+    const float last = float(max(levels, 1u) - 1u);
+    const float lambda = clamp(0.5 * log2(max(h - e, 1.0)), 0.0, last);
+    if ((pc.flags & kAnisoNearest) != 0u)
+        return anisoLevel(uv, size, wms, wmt, s, int(lambda + 0.5), h, e, dir, limit);
+    const int l = int(lambda);
+    const float t = lambda - float(l);
+    const float4 lo = anisoLevel(uv, size, wms, wmt, s, l, h, e, dir, limit);
+    if (!(t > 0.0) || float(l) >= last)
+        return lo;
+    const float4 hi = anisoLevel(uv, size, wms, wmt, s, l + 1, h, e, dir, limit);
+    return floor(lerp(lo, hi, t) + 0.5);
+}
+#endif
+
+#ifdef GS_ANISO
+// HD text: a 2D alpha-edged draw magnified at a scale above 1. The alpha is re-thresholded at half the 4 taps' largest
+// alpha over one output pixel (the bilinear alpha as a distance), so the glyph's contour is sharp at every scale; the
+// colour on the edge is the taps' alpha-weighted mean (a transparent texel's colour does not show). Flat footprints, soft
+// ramps (the 4 taps within half their largest alpha) and faint ones (below a quarter of 128) keep the draw's own sample. dx, dy: uv per output pixel.
+float4 sampleHdText(float2 uv, int2 size, uint wms, uint wmt, float2 dx, float2 dy)
+{
+    const float2 q = uv - 0.5;
+    const float2 i0 = floor(q);
+    const float2 f = q - i0;
+    const int u0 = wrapCoord(int(i0.x), size.x, wms, pc.clampU);
+    const int u1 = wrapCoord(int(i0.x) + 1, size.x, wms, pc.clampU);
+    const int v0 = wrapCoord(int(i0.y), size.y, wmt, pc.clampV);
+    const int v1 = wrapCoord(int(i0.y) + 1, size.y, wmt, pc.clampV);
+    const float4 c00 = texel(u0, v0), c10 = texel(u1, v0), c01 = texel(u0, v1), c11 = texel(u1, v1);
+    const float hi = max(max(c00.a, c10.a), max(c01.a, c11.a));
+    const float lo = min(min(c00.a, c10.a), min(c01.a, c11.a));
+    if (hi - lo < 0.5 * hi || hi < 32.0) // no edge, a soft ramp (smoke, glow: left as it is) or faint
+        return (pc.flags & kLinear) != 0u ? bilinear1x(uv, size, wms, wmt)
+                                          : texel(wrapCoord(int(uv.x), size.x, wms, pc.clampU), wrapCoord(int(uv.y), size.y, wmt, pc.clampV));
+    const float w00 = (1.0 - f.x) * (1.0 - f.y), w10 = f.x * (1.0 - f.y), w01 = (1.0 - f.x) * f.y, w11 = f.x * f.y;
+    const float a = c00.a * w00 + c10.a * w10 + c01.a * w01 + c11.a * w11;
+    // the bilinear alpha's gradient in texels, times the pixel's footprint: its change over one output pixel (fwidth)
+    const float2 g = float2((c10.a - c00.a) * (1.0 - f.y) + (c11.a - c01.a) * f.y, (c01.a - c00.a) * (1.0 - f.x) + (c11.a - c10.a) * f.x);
+    const float w = max(0.5 * (abs(dot(g, dx)) + abs(dot(g, dy))), 1.0);
+    const float t = 0.5 * hi;
+    float4 r;
+    r.a = hi * smoothstep(t - w, t + w, a);
+    r.rgb = a > 0.0 ? (c00.rgb * (c00.a * w00) + c10.rgb * (c10.a * w10) + c01.rgb * (c01.a * w01) + c11.rgb * (c11.a * w11)) / a : c00.rgb;
+    return floor(r + 0.5);
+}
+
+float4 catmullRom(float t)
+{
+    return float4(t * (-0.5 + t * (1.0 - 0.5 * t)), 1.0 + t * t * (-2.5 + 1.5 * t), t * (0.5 + t * (2.0 - 1.5 * t)), t * t * (-0.5 + 0.5 * t));
+}
+
+// Magnified texture: Catmull-Rom over 4x4 texels, clamped to the 4 centre texels' range (no ringing, alpha in range).
+float4 sampleCubic(float2 uv, int2 size, uint wms, uint wmt)
+{
+    const float2 q = uv - 0.5;
+    const float2 i0 = floor(q);
+    const float2 f = q - i0;
+    const float4 wx = catmullRom(f.x), wy = catmullRom(f.y);
+    int us[4], vs[4];
+    [unroll] for (int k = 0; k < 4; ++k)
+    {
+        us[k] = wrapCoord(int(i0.x) + k - 1, size.x, wms, pc.clampU);
+        vs[k] = wrapCoord(int(i0.y) + k - 1, size.y, wmt, pc.clampV);
+    }
+    float4 sum = 0.0, lo = 1.0e9, hi = -1.0e9;
+    [unroll] for (int j = 0; j < 4; ++j)
+        [unroll] for (int i = 0; i < 4; ++i)
+        {
+            const float4 c = texel(us[i], vs[j]);
+            sum += c * (wx[i] * wy[j]);
+            if (i == 1 || i == 2)
+                if (j == 1 || j == 2)
+                {
+                    lo = min(lo, c);
+                    hi = max(hi, c);
+                }
+        }
+    return floor(clamp(sum, lo, hi) + 0.5);
+}
 #endif
 
 // RGBA 0-255 of the texture at the pixel's S/T/Q (or U/V), as the port's GS samples it.
@@ -318,7 +494,29 @@ float4 sampleTexture(float3 stq)
         uv = stq.xy * (1.0 / q) * float2(size);
     }
     if (pc.texScale > 1u)
+    {
+#ifdef GS_ANISO
+        // PS2X_NATIVE_AF_COPY: a bilinear 3D draw's anisotropic taps in the copy's levels (per draw: uniform control flow)
+        const uint copyLimit = (pc.flags >> 24) & 31u;
+        if ((pc.flags & (kAnisoCopy | kLinear)) == (kAnisoCopy | kLinear) && copyLimit > 1u)
+            return sampleAnisoScaled(stq, uv, size, wms, wmt, int(pc.texScale), copyLimit);
+#endif
         return sampleScaled(uv, size, wms, wmt, int(pc.texScale));
+    }
+#ifdef GS_ANISO
+    if (pc.flags & (kHdText | kMagCubic)) // per draw: the derivatives below are taken in uniform control flow
+    {
+        const float2 dx = ddx(uv), dy = ddy(uv);
+        const float d = max(length(dx), length(dy)); // texels per output pixel
+        if ((pc.flags & kHdText) != 0u && d < 0.75)
+            return sampleHdText(uv, size, wms, wmt, dx, dy);
+        if ((pc.flags & kMagCubic) != 0u && d < 1.0)
+        {
+            const float4 cubic = sampleCubic(uv, size, wms, wmt);
+            return d <= 0.75 ? cubic : floor(lerp(cubic, bilinear1x(uv, size, wms, wmt), (d - 0.75) * 4.0) + 0.5);
+        }
+    }
+#endif
     if ((pc.flags & kLinear) == 0u)
         return texel(wrapCoord(int(uv.x), size.x, wms, pc.clampU), wrapCoord(int(uv.y), size.y, wmt, pc.clampV));
 #ifdef GS_ANISO

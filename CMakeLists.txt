@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.28)
+# macOS: the oldest system every Mach-O we build starts on (toa, the launcher, SDL3 and the other fetched libraries
+# take it from here). 14.4: the IOP wait path calls os_sync_wait_on_address_with_timeout and os_sync_wake_by_address_*
+# (iop_subsystem.cpp). Also the app's LSMinimumSystemVersion. Set before project(), which reads it.
+if(CMAKE_HOST_APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4 CACHE STRING "Minimum macOS version")
+endif()
 # VERSION: the one version of the port (toa_launcher.exe's resources and manifest, the launcher pages, the macOS bundle).
-project(TalesOfTheAbyssPC VERSION 0.1.0 LANGUAGES C CXX)
+project(TalesOfTheAbyssPC VERSION 0.2.0 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJC) # SDL3 Cocoa video (.m) calls enable_language(OBJC) in a function scope; must be global
     enable_language(OBJCXX) # the launcher's host (launcher/macos/host.mm)
@@ -65,9 +71,13 @@ set_target_properties(ps2_recomp vu1_recomp PROPERTIES EXCLUDE_FROM_ALL OFF)
 include(cmake/toa_icon.cmake)
 
 # toa_launcher.exe: settings, controls and saves, and the Play button (launcher/). Needs none of the game's code.
-# Windows (WebView2) and macOS (WKWebView, Tales of the Abyss.app); on Linux toa runs on its own.
+# Windows (WebView2), macOS (WKWebView, Tales of the Abyss.app) and, with TOA_LINUX_LAUNCHER=ON, Linux (WebKitGTK:
+# needs the GTK 3 and webkit2gtk-4.1 development files; off by default, so toa alone builds without them).
 # Before the tools-only return: the launcher builds without the game (macOS: TOA_TOOLS_ONLY defaults to ON).
-if(WIN32 OR APPLE)
+if(UNIX AND NOT APPLE)
+    option(TOA_LINUX_LAUNCHER "Build toa_launcher for Linux (GTK 3 + webkit2gtk-4.1)" OFF)
+endif()
+if(WIN32 OR APPLE OR TOA_LINUX_LAUNCHER)
     add_subdirectory(launcher)
 endif()
 

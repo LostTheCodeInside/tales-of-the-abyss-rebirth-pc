@@ -62,5 +62,7 @@ namespace toa::render
         uint64_t m_lastHash = 0;
         uint32_t m_lastWidth = 0, m_lastHeight = 0;
         std::chrono::steady_clock::time_point m_start{}, m_lastPresent{};
+        std::chrono::steady_clock::time_point m_lastShown{}; // the texture network's paced runner (texUpscalePresented)
+        void notePresented(std::chrono::steady_clock::time_point ended);
     };
 }

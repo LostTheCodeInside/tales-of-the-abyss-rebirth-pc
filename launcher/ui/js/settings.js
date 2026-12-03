@@ -1,35 +1,47 @@
 // The Settings page: toa.ini [Display], [Game] and [Audio]. Every change is written at once (app.js setSetting); toa.exe
 // reads the file when it starts.
 import { state, setSetting, rerender } from './app.js';
-import { h, icon, clear, host } from './ui.js';
+import { call, on } from './bridge.js';
+import { h, icon, clear, host, snackbar } from './ui.js';
+import { createModel, applyLine, applyStatus, describe } from './prebake.js';
 
 const SCALE_HINTS = { 1: 'PS2 resolution', 2: '≈ 720p', 3: '≈ 1080p', 4: '≈ 1440p', 5: '≈ 1800p', 6: '≈ 4K', 7: '≈ 2520p', 8: '≈ 5K' };
 const ASPECTS = [['4:3', '4:3'], ['16:9', '16:9'], ['stretch', 'Fill window']];
-const VSYNC = [['0', 'Off'], ['1', 'On'], ['2', 'Mailbox']];
+const VSYNC = [['0', 'Off'], ['1', 'On'], ['2', 'Fast']];
 const VSYNC_HINTS = {
-  0: 'No waiting for the display: the lowest latency, but the picture can tear.',
-  1: 'Waits for the display (FIFO): no tearing, a little more latency.',
-  2: 'Shows the newest frame without waiting: no tearing and low latency. The default.',
+  0: 'Off. Quickest response, but the picture can tear.',
+  1: 'On. No tearing, with a slightly slower response.',
+  2: 'Fast. No tearing, with less delay than On. Recommended.',
 };
 // Two modes: a hand-written Mode=exclusive in toa.ini runs as borderless in the game (no exclusive path yet), so the page shows it as borderless.
 const MODES = [['windowed', 'Windowed'], ['borderless', 'Borderless full screen']];
 const MODE_HINTS = {
-  windowed: 'A normal window. F11 switches to full screen in the game.',
-  borderless: 'Starts in a borderless window the size of the screen. F11 switches back to a window.',
+  windowed: 'A normal window. Press F11 in the game for full screen.',
+  borderless: 'Fills the whole screen without a window frame. Press F11 in the game to go back to a window.',
 };
 const BUTTON_ICONS = [['auto', 'Auto'], ['playstation', 'PlayStation'], ['xbox', 'Xbox'], ['keyboard', 'Keyboard']];
 const BUTTON_ICON_HINTS = {
-  auto: 'Prompts follow what you pressed last: key caps for the keyboard, Xbox letters for an Xbox pad, the original icons for any other pad.',
-  playstation: 'The game\'s own button prompts.',
-  xbox: 'Prompts show A, B, X, Y, LB, RB, LT, RT, View and Menu.',
-  keyboard: 'Prompts show the keys bound on the Controls page.',
+  auto: 'Button prompts follow what you pressed last: keyboard keys, Xbox letters for an Xbox pad, the original PlayStation icons for any other pad.',
+  playstation: 'The game\'s original PlayStation button prompts.',
+  xbox: 'Prompts show the Xbox buttons: A, B, X, Y, LB, RB, LT, RT, View and Menu.',
+  keyboard: 'Prompts show the keys you set on the Controls page.',
+};
+const TEX_FILTERS = [['off', 'Smooth'], ['cubic', 'Sharp']];
+const TEX_UPSCALE = [['off', 'Off'], ['xbrz2', 'xBRZ'], ['hybrid2', 'Hybrid'], ['esrgan', 'AI']];
+const TEX_UPSCALE_HINTS = {
+  off: 'Textures stay as they were on the PS2.',
+  xbrz2: 'Redraws textures at twice their size with clean, smooth edges.',
+  hybrid2: 'xBRZ, but grainy textures like grass and stone stay soft, so they don\'t look painted.',
+  esrgan: 'AI redraws almost every texture in much finer detail. That takes time, so the launcher prepares them ahead and keeps them on disk.',
 };
 const ANISOTROPY = [['0', 'Off'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']];
 // Environment variables that win over a setting (launcher.cpp kOverrides).
 const OVERRIDES = {
   'Display.Scale': 'PS2X_GS_SCALE', 'Display.FrameRate': 'PS2X_FRAME_RATE', 'Display.Vsync': 'PS2X_PCSX2_VSYNC', 'Display.Aspect': 'PS2X_ASPECT',
   'Display.FXAA': 'PS2X_PCSX2_FXAA', 'Display.Anisotropy': 'PS2X_PCSX2_ANISOTROPY', 'Display.FpsCounter': 'PS2X_SHOW_FPS',
-  'Display.NativeFXAA': 'PS2X_NATIVE_FXAA', 'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativePresentSharp': 'PS2X_NATIVE_PRESENT_SHARP',
+  'Display.NativeFXAA': 'PS2X_NATIVE_FXAA', 'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
+  'Display.NativeTexFilter': 'PS2X_NATIVE_TEX_FILTER', 'Display.NativeTexUpscale': 'PS2X_NATIVE_TEX_UPSCALE', 'Display.NativeTexCacheMB': 'PS2X_NATIVE_TEX_CACHE_MB',
+  'Display.NativePresentSharp': 'PS2X_NATIVE_PRESENT_SHARP',
   'Display.Renderer': 'PS2X_GS_RENDERER', 'Audio.Mute': 'PS2X_AUDIO_MUTE',
   'Game.SkipIntro': 'PS2X_SKIP_INTRO', 'Input.ButtonIcons': 'PS2X_BUTTON_ICONS', 'Audio.Interp': 'PS2X_SPU2_INTERP', 'Audio.AdxResample': 'PS2X_ADX_RESAMPLE',
 };
@@ -54,11 +66,58 @@ let lastManualScale = null;
 // Two buttons, "Auto (monitor)" and the manual mode, in the page's button group.
 function autoGroup(key, isAuto, onManual, labels, disabled = false) {
   const button = (checked, label, onclick) => h('button', {
-    class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled, onclick,
+    class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(checked), disabled,
+    onclick: (event) => { noteAnchor(event.currentTarget); onclick(); },
   }, icon('check', 'icon--sm'), label);
   return h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': `label-${key}` },
     button(isAuto, labels[0], () => { setSetting(key, 'auto'); rerender('settings'); }),
     button(!isAuto, labels[1], () => { onManual(); rerender('settings'); }));
+}
+
+// Motion with a purpose (off under prefers-reduced-motion). The page is rebuilt on every change, so the motion
+// is played after the rebuild: the new choice's fill grows in from the side of the old one, and the AI panel opens
+// under Texture upscaling or closes back into it.
+const EASE = 'cubic-bezier(0.2, 0, 0, 1)'; // M3 emphasized decelerate
+const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+let slideFrom = null;
+let hadPanel = null; // null until the page was drawn once: no motion on the first draw or when coming back
+function noteSlide(key, button) {
+  noteAnchor(button);
+  const old = button.parentElement.querySelector('[aria-checked="true"]');
+  const r = old && old !== button ? old.getBoundingClientRect() : null;
+  slideFrom = r ? { key, x: r.left + r.width / 2 } : null;
+}
+function playMotion(section, oldPanel) {
+  const panel = section.querySelector('.ai-panel');
+  const before = hadPanel;
+  hadPanel = Boolean(panel);
+  const slide = slideFrom;
+  slideFrom = null;
+  if (reduceMotion() || !section.isConnected) return;
+  if (slide) {
+    const el = section.querySelector(`[aria-labelledby="label-${CSS.escape(slide.key)}"] [aria-checked="true"]`);
+    if (el) {
+      const r = el.getBoundingClientRect();
+      const origin = `${slide.x < r.left + r.width / 2 ? 'left' : 'right'} center`;
+      el.animate([{ transformOrigin: origin, transform: 'scaleX(0.35)', opacity: 0.5 }, { transformOrigin: origin, transform: 'none', opacity: 1 }],
+        { pseudoElement: '::after', duration: 250, easing: EASE });
+    }
+  }
+  const fold = (el, open) => {
+    const height = `${el.offsetHeight}px`, margin = getComputedStyle(el).marginBottom;
+    el.style.overflow = 'hidden';
+    const closed = { height: '0px', marginBottom: '0px', opacity: 0 }, shown = { height, marginBottom: margin, opacity: 1 };
+    return el.animate(open ? [closed, shown] : [shown, closed], { duration: open ? 300 : 200, easing: EASE });
+  };
+  if (panel && before === false) fold(panel, true).onfinish = () => { panel.style.overflow = ''; };
+  else if (!panel && before && oldPanel) {
+    const row = section.querySelector('[aria-labelledby="label-Display.NativeTexUpscale"]')?.closest('.row');
+    if (!row) return;
+    oldPanel.inert = true;
+    oldPanel.setAttribute('aria-hidden', 'true');
+    row.after(oldPanel);
+    fold(oldPanel, false).onfinish = () => oldPanel.remove();
+  }
 }
 
 // One radio button per [value, label]; like autoGroup, for a key with more than two choices.
@@ -66,19 +125,49 @@ function choiceGroup(key, current, choices, disabled = false) {
   return h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': `label-${key}` },
     ...choices.map(([value, label]) => h('button', {
       class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(current === value), disabled,
-      onclick: () => { setSetting(key, value); rerender('settings'); },
+      onclick: (event) => { noteSlide(key, event.currentTarget); setSetting(key, value); rerender('settings'); },
     }, icon('check', 'icon--sm'), label)));
 }
 
+// The Play page's chips (launcher-play-chips-1202): one per setting as [toa.ini key, text], in the words of this page.
+// Each opens this page at its row (focusSetting).
 export function settingsSummary() {
   const s = state.settings;
+  const renderer = s['Display.Renderer'] ?? 'native-vk';
   const aspect = ASPECTS.find(([value]) => value === s['Display.Aspect'])?.[1] ?? '4:3';
-  const vsync = VSYNC.find(([value]) => value === s['Display.Vsync'])?.[1] ?? 'Mailbox';
-  if (s['Display.Renderer'] === 'builtin') return ['Built-in renderer', aspect];
+  const rawMode = s['Display.Mode'];
+  const mode = MODES.find(([value]) => value === (rawMode === 'exclusive' ? 'borderless' : rawMode))?.[1] ?? 'Windowed';
+  if (renderer === 'builtin') return [['Display.RendererNote', 'Built-in renderer'], ['Display.Aspect', aspect], ['Display.Mode', mode]];
+  const chips = [];
+  if (host.pcsx2) chips.push(['Display.Renderer', renderer === 'pcsx2' ? 'PCSX2 GS' : 'Native Vulkan']); // macOS: no renderer choice
+  else if (renderer === 'pcsx2') chips.push(['Display.RendererNote', 'PCSX2 GS']);
   const scale = s['Display.Scale'] === 'auto' ? `Auto ${monitorScale()}` : (s['Display.Scale'] ?? 1);
+  chips.push(['Display.Scale', `${scale}× resolution`]);
+  const rate = s['Display.FrameRate'] ?? '60';
+  chips.push(['Display.FrameRate', rate === 'auto' ? `Auto ${monitorInfo()?.frameRate ?? 60} fps` : `${rate === '120' ? 120 : 60} fps`]);
+  chips.push(['Display.Aspect', aspect], ['Display.Mode', mode]);
+  const tex = renderer === 'native-vk' ? (TEX_UPSCALE.find(([value]) => value === s['Display.NativeTexUpscale'])?.[0] ?? 'off') : 'off';
+  chips.push(['Display.NativeTexUpscale', tex === 'off' ? 'Original textures' : `${TEX_UPSCALE.find(([value]) => value === tex)[1]} textures`]);
   // PCSX2 GS only by toa.ini: its vertical sync setting belongs to it
-  if (s['Display.Renderer'] === 'pcsx2') return ['PCSX2 GS', `${scale}× resolution`, aspect, `VSync ${vsync.toLowerCase()}`];
-  return [`${scale}× resolution`, aspect];
+  if (renderer === 'pcsx2') {
+    const vsync = VSYNC.find(([value]) => value === s['Display.Vsync'])?.[1] ?? 'Fast';
+    chips.push(['Display.Vsync', `VSync ${vsync.toLowerCase()}`]);
+  }
+  return chips;
+}
+
+// Scroll this page to a setting's row and put the focus on its control (the chosen option, else the first one).
+export function focusSetting(key, tries = 30) {
+  const label = state.page === 'settings' && document.getElementById(`label-${key}`);
+  if (!label) {
+    if (tries > 0) requestAnimationFrame(() => focusSetting(key, tries - 1));
+    return;
+  }
+  const rowEl = label.closest('.row');
+  const target = rowEl.querySelector('[aria-checked="true"]:not(:disabled), input:not(:disabled), button:not(:disabled)') ?? rowEl;
+  if (target === rowEl) rowEl.tabIndex = -1;
+  rowEl.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
+  target.focus({ preventScroll: true });
 }
 
 function overrideNote(...keys) {
@@ -87,11 +176,21 @@ function overrideNote(...keys) {
   return h('div', { class: 'override' }, `${variable} is set in your environment and wins over this setting.`);
 }
 
-function row(key, title, supporting, control, { disabled = false, extraClass = '' } = {}) {
+// variants: every text the description can show (launcher-anchor-1202). They are stacked in one grid cell and only the
+// current one is visible, so the row keeps the height of the tallest and nothing moves when an option changes it.
+function supportingText(supporting, variants) {
+  if (!supporting) return null;
+  if (!variants) return h('div', { class: 'row__supporting' }, supporting);
+  const texts = [...new Set([supporting, ...variants])];
+  return h('div', { class: 'row__supporting row__supporting--stack' },
+    texts.map((text) => (text === supporting ? h('span', {}, text) : h('span', { class: 'is-reserve', 'aria-hidden': 'true' }, text))));
+}
+
+function row(key, title, supporting, control, { disabled = false, extraClass = '', variants = null } = {}) {
   return h('div', { class: `row ${extraClass} ${disabled ? 'is-disabled' : ''}` },
     h('div', {},
       h('div', { class: 'row__title', id: `label-${key}` }, title),
-      supporting ? h('div', { class: 'row__supporting' }, supporting) : null,
+      supportingText(supporting, variants),
       overrideNote(key)),
     h('div', { class: 'row__control' }, control));
 }
@@ -109,7 +208,8 @@ function group(key, options, disabled = false, shown = state.settings[key]) {
   return h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': `label-${key}` },
     options.map(([value, label]) => h('button', {
       class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(current === value), disabled,
-      onclick: () => {
+      onclick: (event) => {
+        noteSlide(key, event.currentTarget);
         setSetting(key, value);
         rerender('settings');
       },
@@ -137,14 +237,13 @@ function scaleRow(disabled) {
     slider.addEventListener('input', () => { paint(Number(slider.value)); paintPreview(Number(slider.value)); });
     slider.addEventListener('change', () => { lastManualScale = Number(slider.value); setSetting('Display.Scale', slider.value); });
   }
-  const supporting = isAuto
-    ? (monitor ? `Matches this window's monitor (${monitor}): the smallest step that is at least as tall as the screen.`
-               : 'No monitor information on this system: the game uses 1×.')
-    : 'How sharp the 3D picture is drawn. Each step costs GPU time.';
+  const autoText = monitor ? `Auto picks the lowest step that fills this monitor (${monitor}).` : 'Couldn\'t read your monitor: the game uses 1×.';
+  const manualText = 'How detailed the 3D picture is. 1× is what the PS2 drew; each step up looks sharper and asks more of your graphics card.';
+  const supporting = isAuto ? autoText : manualText;
   return h('div', { class: `row row--slider ${disabled ? 'is-disabled' : ''}` },
     h('div', {},
       h('div', { class: 'row__title', id: 'label-Display.Scale' }, 'Internal resolution'),
-      h('div', { class: 'row__supporting' }, supporting),
+      supportingText(supporting, [autoText, manualText]),
       overrideNote('Display.Scale')),
     h('div', { class: 'scale-value' }, output, hint),
     h('div', { class: 'auto-pick' }, autoGroup('Display.Scale', isAuto,
@@ -155,18 +254,24 @@ function scaleRow(disabled) {
 
 // Frame rate: 60 (the game's own), 120 (in-between frames whatever the monitor reports) or Auto (monitor): 120 / 144 / 240
 // when the monitor is that fast (finding 021).
-function frameRateRow(disabled) {
-  const current = state.settings['Display.FrameRate'] ?? '60';
+function frameRateText(current) {
   const isAuto = current === 'auto';
   const m = monitorInfo();
-  let supporting = 'The game runs at 60. Auto adds in-between frames to match a faster monitor.';
+  let supporting = 'The game itself runs at 60 frames a second. Auto adds in-between frames so motion looks smoother on a faster monitor.';
   if (current === '120')
-    supporting = 'The game shows 120 frames a second: one in-between frame after each of its own, on any monitor.';
+    supporting = 'Shows 120 frames a second by adding one in-between frame after each real one. Works on any monitor.';
   else if (isAuto)
-    supporting = m ? `This window's monitor runs at ${monitorText().split(' at ')[1]}: the game uses ${m.frameRate === 60 ? '60 (no in-between frames)' : `${m.frameRate} frames a second`}.`
-                   : 'No monitor information on this system: the game uses 60.';
-  return row('Display.FrameRate', 'Frame rate', `${supporting} Experimental: in-between frames may show one-frame edge glitches.`,
-    choiceGroup('Display.FrameRate', current, [['auto', 'Auto (monitor)'], ['60', '60'], ['120', '120']], disabled), { disabled });
+    supporting = !m ? 'Couldn\'t read your monitor: the game uses 60.'
+      : m.frameRate === 60 ? 'This monitor runs at 60: the game shows 60, with no in-between frames.'
+      : `This monitor runs at ${monitorText().split(' at ')[1]}: the game shows ${m.frameRate} frames a second.`;
+  const between = current === '120' || (isAuto && m && m.frameRate !== 60);
+  return between ? `${supporting} Experimental: thin edges may flicker for a single frame.` : supporting;
+}
+function frameRateRow(disabled) {
+  const current = state.settings['Display.FrameRate'] ?? '60';
+  return row('Display.FrameRate', 'Frame rate', frameRateText(current),
+    choiceGroup('Display.FrameRate', current, [['auto', 'Auto (monitor)'], ['60', '60'], ['120', '120']], disabled),
+    { disabled, variants: ['auto', '60', '120'].map(frameRateText) });
 }
 
 // The native Vulkan renderer is the default (renderer-default-1128). On Windows the page offers it and PCSX2 GS (the Renderer
@@ -178,18 +283,18 @@ const isNative = () => (state.settings['Display.Renderer'] ?? 'native-vk') === '
 // has its own (both off by default).
 const fxaaKey = () => (isNative() ? 'Display.NativeFXAA' : 'Display.FXAA');
 const anisotropyKey = () => (isNative() ? 'Display.NativeAnisotropy' : 'Display.Anisotropy');
-const FILTERS_ONLY = 'Not with the built-in renderer.';
-const NATIVE_ONLY = 'Only with Native Vulkan.';
+const FILTERS_ONLY = 'Not available with the built-in renderer.';
+const NATIVE_ONLY = 'Needs the Native Vulkan renderer (Advanced).';
 
 const RENDERER_HINTS = {
-  'native-vk': 'The port\'s own renderer. Without a usable Vulkan device the game starts with PCSX2 GS.',
-  pcsx2: 'PCSX2\'s hardware renderer (pcsx2gs.dll, Direct3D 11), with its own vertical sync setting.',
+  'native-vk': 'The port\'s own renderer. Recommended. If your graphics card can\'t run it, the game switches to PCSX2 GS by itself.',
+  pcsx2: 'The renderer from the PCSX2 emulator (Direct3D 11). Most options on this page need Native Vulkan.',
 };
 function rendererRow() {
   if (!host.pcsx2) return null; // macOS: one renderer, no choice
   const current = state.settings['Display.Renderer'] ?? 'native-vk';
   return row('Display.Renderer', 'Renderer', RENDERER_HINTS[current] ?? 'Pick one to replace the renderer named in toa.ini.',
-    choiceGroup('Display.Renderer', current, [['native-vk', 'Native Vulkan'], ['pcsx2', 'PCSX2 GS']]));
+    choiceGroup('Display.Renderer', current, [['native-vk', 'Native Vulkan'], ['pcsx2', 'PCSX2 GS']]), { variants: Object.values(RENDERER_HINTS) });
 }
 
 // A renderer the page does not offer comes from toa.ini only: one note (the page changes that line only through the row above).
@@ -248,7 +353,17 @@ function previewPanel() {
   return root;
 }
 
-const SECTIONS = [['picture', 'Picture'], ['display', 'Display'], ['game', 'Game'], ['sound', 'Sound']];
+const SECTIONS = [['screen', 'Screen'], ['upscaling', 'Upscaling'], ['smoothing', 'Smoothing'], ['game', 'Game'], ['sound', 'Sound'], ['advanced', 'Advanced']];
+// One Settings card: a header (title + one supporting line) and its rows; none when it has no rows (Advanced on macOS).
+function card(id, title, line, ...rows) {
+  const items = rows.flat().filter(Boolean);
+  if (!items.some((item) => !item.classList.contains('list__subheader'))) return document.createDocumentFragment();
+  const part = document.createDocumentFragment();
+  part.append(h('header', { class: 'card-header', id: `settings-${id}` },
+      h('h2', { class: 'subheader' }, title), line ? h('p', { class: 'card-header__line' }, line) : null),
+    h('div', { class: 'card list' }, items));
+  return part;
+}
 function jumpTo(id) {
   document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -257,59 +372,288 @@ let savedTimer = 0;
 document.addEventListener('settings-saved', () => {
   const status = document.getElementById('settings-saved');
   if (!status) return;
-  status.hidden = false;
+  // a fixed slot: only opacity / visibility change (no layout shift); the hidden live text carries the announcement
+  const live = document.getElementById('settings-saved-live');
+  status.classList.add('is-shown');
+  if (live) live.textContent = 'Saved';
   clearTimeout(savedTimer);
-  savedTimer = setTimeout(() => { status.hidden = true; }, 2500);
+  savedTimer = setTimeout(() => { status.classList.remove('is-shown'); if (live) live.textContent = ''; }, 2500);
 });
+
+// Prepare AI textures: the launcher bakes the AI copies of the disc's textures ahead of play (toa.exe
+// --prebake-textures, launcher.cpp) while its window is open, never beside the game. The row follows the bake's lines in
+// place (no page rebuild, so focus and scrolling stay); Pause is kept in toa.ini [Launcher] PrebakePaused.
+const bake = createModel();
+let bakeRow = null;
+
+function paintBake() {
+  if (!bakeRow) return;
+  const view = describe(bake);
+  const { root, text, detail, bar, button } = bakeRow;
+  root.dataset.state = view.key;
+  if (text.textContent !== view.text) text.textContent = view.text;
+  if (detail.textContent !== view.detail) detail.textContent = view.detail;
+  bar.hidden = view.bar === undefined;
+  if (typeof view.bar === 'number') {
+    bar.className = 'progress progress--value';
+    bar.style.setProperty('--progress-value', `${view.bar}%`);
+    bar.setAttribute('aria-valuenow', String(view.bar));
+  } else {
+    bar.className = 'progress';
+    bar.removeAttribute('aria-valuenow');
+  }
+  bakeRow.action = view.action?.action ?? null;
+  button.hidden = !view.action;
+  if (view.action) {
+    button.className = `button button--small ${view.action.style === 'tonal' ? 'button--tonal' : 'button--text'}`;
+    if (button.textContent !== view.action.label) button.textContent = view.action.label;
+  }
+}
+
+async function bakeAction() {
+  const row = bakeRow;
+  if (!row?.action) return;
+  row.button.disabled = true;
+  try {
+    const result = await call('prebake', { action: row.action });
+    if (result?.saved === false && result.error) snackbar(result.error);
+  } catch (error) {
+    snackbar(error.message);
+  } finally {
+    row.button.disabled = false;
+  }
+}
+
+function prebakeRow() {
+  if (!state.init.prebake) return null; // a launcher without the bake (macOS)
+  if (!bake.loaded) applyStatus(bake, state.init.prebake);
+  const text = h('div', { class: 'row__supporting' });
+  const detail = h('div', { class: 'prebake__detail' });
+  const bar = h('div', { class: 'progress', role: 'progressbar', 'aria-labelledby': 'label-Prebake', 'aria-valuemin': '0', 'aria-valuemax': '100' });
+  const button = h('button', { class: 'button button--small button--text', type: 'button', onclick: bakeAction });
+  const root = h('div', { class: 'row prebake', id: 'prebake-row' },
+    h('div', {}, h('div', { class: 'row__title', id: 'label-Prebake' }, 'Prepare AI textures'), text, detail),
+    h('div', { class: 'row__control' }, button),
+    bar);
+  bakeRow = { root, text, detail, bar, button, action: null };
+  paintBake();
+  return root;
+}
+
+on('prebake', (status) => {
+  applyStatus(bake, status);
+  paintBake();
+});
+on('prebakeLine', ({ run, line }) => {
+  if (applyLine(bake, line, run)) paintBake();
+});
+
+// AI texture cache size (texcache-size-1203): toa.ini Display.NativeTexCacheMB, 1024..65536 MB in whole GB (toa.exe passes it
+// on as PS2X_NATIVE_TEX_CACHE_MB). 1 / 2 / 4 / 8 GB or Custom (a number of GB, saved on Enter or when the field loses focus).
+// The line under it: what the cache takes now and the free space on its drive (cacheInfo, read when the page is drawn).
+const CACHE_SIZES = [['1024', '1 GB'], ['2048', '2 GB'], ['4096', '4 GB'], ['8192', '8 GB']];
+let cacheCustom = false;
+let texInfo = null;
+const gb = (bytes) => { const v = bytes / 2 ** 30; return `${v >= 10 || Number.isInteger(v) ? Math.round(v) : v.toFixed(1)} GB`; };
+function cacheSizeRow() {
+  const raw = state.settings['Display.NativeTexCacheMB'];
+  const mb = /^[1-9][0-9]{0,4}$/.test(raw ?? '') && +raw >= 1024 && +raw <= 65536 ? +raw : 2048;
+  const preset = CACHE_SIZES.some(([value]) => +value === mb);
+  const custom = cacheCustom || !preset;
+  const pick = (value) => (event) => {
+    noteSlide('Display.NativeTexCacheMB', event.currentTarget);
+    cacheCustom = value === 'custom';
+    if (value !== 'custom') setSetting('Display.NativeTexCacheMB', value);
+    rerender('settings');
+    if (value === 'custom') document.getElementById('cache-custom')?.focus();
+  };
+  const choices = h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': 'label-Display.NativeTexCacheMB' },
+    ...[...CACHE_SIZES, ['custom', 'Custom']].map(([value, label]) => h('button', {
+      class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(value === 'custom' ? custom : !custom && +value === mb), onclick: pick(value),
+    }, icon('check', 'icon--sm'), label)));
+  const field = h('input', {
+    class: 'field', id: 'cache-custom', type: 'number', min: '1', max: '64', step: '1', inputmode: 'numeric', value: String(Math.round(mb / 1024)),
+    'aria-label': 'Cache size in GB', disabled: !custom,
+  });
+  field.addEventListener('change', () => {
+    const n = Number(field.value);
+    if (!Number.isInteger(n) || n < 1 || n > 64) {
+      snackbar('Enter a whole number of GB from 1 to 64.');
+      field.value = String(Math.round(mb / 1024));
+      return;
+    }
+    setSetting('Display.NativeTexCacheMB', String(n * 1024));
+    cacheCustom = !CACHE_SIZES.some(([value]) => +value === n * 1024);
+    rerender('settings');
+  });
+  field.addEventListener('keydown', (event) => { if (event.key === 'Enter') field.blur(); });
+  const usage = h('div', { class: 'cache-size__usage muted small', id: 'cache-usage' }, texInfo ? usageText(mb) : 'Reading the cache folder…');
+  const warn = h('div', { class: 'cache-size__warn small', id: 'cache-warn', role: 'status' }, warnText(mb));
+  if (!texInfo) call('cacheInfo', {}, 0).then((info) => {
+    texInfo = info;
+    const u = document.getElementById('cache-usage'), w = document.getElementById('cache-warn');
+    if (u) u.textContent = usageText(mb);
+    if (w) w.textContent = warnText(mb);
+  }).catch(() => {});
+  return h('div', { class: 'row row--stacked cache-size' },
+    h('div', {},
+      h('div', { class: 'row__title', id: 'label-Display.NativeTexCacheMB' }, 'AI texture cache'),
+      h('div', { class: 'row__supporting' },
+        'How much disk space the prepared textures may take. Lower it and the oldest textures are removed the next time the game runs. Textures prepared before playing stay.'),
+      overrideNote('Display.NativeTexCacheMB')),
+    h('div', { class: 'cache-size__pick' }, choices,
+      h('label', { class: `cache-size__custom ${custom ? '' : 'is-off'}` }, field, h('span', {}, 'GB'))),
+    usage, warn);
+}
+function usageText(mb) {
+  if (!texInfo || texInfo.texBytes === undefined) return 'Reading the cache folder…';
+  return `Uses ${gb(texInfo.texBytes)} now${texInfo.texFreeKnown ? ` · ${gb(texInfo.texFree)} free on this drive` : ''}`;
+}
+// Room for the cap = what the cache holds now + the free space; above that the drive fills first.
+function warnText(mb) {
+  if (!texInfo?.texFreeKnown) return '';
+  return mb * 2 ** 20 > texInfo.texBytes + texInfo.texFree ? `This drive has less free space than ${gb(mb * 2 ** 20)}: the cache stops growing when the drive is full.` : '';
+}
 
 function buttonIconsRow() {
   const raw = state.settings['Input.ButtonIcons'];
   const current = BUTTON_ICONS.some(([value]) => value === raw) ? raw : 'playstation';
-  return row('Input.ButtonIcons', 'Button icons', current === 'playstation' ? BUTTON_ICON_HINTS[current] : `${BUTTON_ICON_HINTS[current]} Sticks and the D-pad keep their icons.`,
-    group('Input.ButtonIcons', BUTTON_ICONS, false, current));
+  const text = (value) => (value === 'playstation' ? BUTTON_ICON_HINTS[value] : `${BUTTON_ICON_HINTS[value]} Sticks and the D-pad keep their icons.`);
+  return row('Input.ButtonIcons', 'Button icons', text(current),
+    group('Input.ButtonIcons', BUTTON_ICONS, false, current), { variants: BUTTON_ICONS.map(([value]) => text(value)) });
+}
+
+// The page is rebuilt on every change. Keep it still (launcher-anchor-1202): the clicked option stays where it was (the
+// pane's own scroll anchoring is off, app.css), and the page keeps its old height while that height is on screen, so a
+// shorter page cannot pull the scroll back when the pane is scrolled to the bottom.
+let anchor = null;
+function noteAnchor(radio) { // from each option's click, before the change (mouse, keyboard or script)
+  anchor = { group: radio.parentElement.getAttribute('aria-labelledby'), text: radio.textContent, top: radio.getBoundingClientRect().top };
+}
+function holdHeight(section) {
+  if (section.offsetHeight) section.style.minHeight = `${section.offsetHeight}px`;
+}
+function releaseHeight() {
+  const section = document.getElementById('page-settings'), pane = document.getElementById('pane');
+  if (!section?.style.minHeight || !pane) return;
+  const last = section.lastElementChild;
+  const natural = last ? last.getBoundingClientRect().bottom - section.getBoundingClientRect().top + parseFloat(getComputedStyle(section).paddingBottom) : 0;
+  // the part below the real content is off screen: dropping it changes nothing the player sees
+  if (section.getBoundingClientRect().top + natural >= pane.getBoundingClientRect().bottom) section.style.minHeight = '';
+}
+document.getElementById('pane')?.addEventListener('scroll', releaseHeight, { passive: true });
+function keepAnchor(section) {
+  const target = anchor;
+  anchor = null;
+  if (!target) { releaseHeight(); return; }
+  const pane = document.getElementById('pane');
+  const find = () => [...section.querySelectorAll(`[aria-labelledby="${CSS.escape(target.group)}"] [role="radio"]`)].find((b) => b.textContent === target.text);
+  const until = performance.now() + 400; // the AI panel folds in 300 ms
+  const step = () => {
+    const el = find();
+    if (!el || !section.isConnected) return;
+    const delta = el.getBoundingClientRect().top - target.top;
+    if (Math.abs(delta) >= 0.5) pane.scrollTop += delta;
+    if (performance.now() < until) requestAnimationFrame(step);
+    else releaseHeight();
+  };
+  step();
 }
 
 export function renderSettings(section) {
+  const oldPanel = section.querySelector('.ai-panel');
+  holdHeight(section);
   const builtin = state.settings['Display.Renderer'] === 'builtin';
   const filtersOn = isPcsx2() || isNative();
   const vsync = state.settings['Display.Vsync'] ?? '2';
   const rawMode = state.settings['Display.Mode'];
   const mode = rawMode === 'exclusive' ? 'borderless' : MODES.some(([value]) => value === rawMode) ? rawMode : 'windowed';
+  const ai = isNative() && state.settings['Display.NativeTexUpscale'] === 'esrgan';
+  bakeRow = null;
+  const advanced = card('advanced', 'Advanced', "You normally don't need to change these.", rendererRow(), rendererNote());
   clear(section).append(
     h('header', { class: 'banner' },
       h('div', { class: 'banner__text' },
-        h('div', { class: 'banner__overline' }, h('span', { class: 'serial' }, 'toa.ini'), 'Saved as you change them · used at the next start',
-          h('span', { class: 'chip chip--ok', id: 'settings-saved', hidden: true, role: 'status' }, icon('check'), 'Saved')),
+        h('div', { class: 'banner__overline banner__overline--status' }, h('span', { class: 'serial' }, 'toa.ini'),
+          h('span', { class: 'banner__overline-text' }, 'Changes are saved as you make them and apply the next time you start the game.'),
+          h('span', { class: 'chip chip--ok chip--slot', id: 'settings-saved', 'aria-hidden': 'true' }, icon('check'), 'Saved'),
+          h('span', { class: 'visually-hidden', id: 'settings-saved-live', role: 'status' })),
         h('h1', { id: 'settings-title' }, 'Settings'),
-        h('nav', { class: 'jump', 'aria-label': 'Sections' }, SECTIONS.map(([id, label]) =>
+        h('nav', { class: 'jump', 'aria-label': 'Sections' }, SECTIONS.filter(([id]) => id !== 'advanced' || advanced.childNodes.length).map(([id, label]) =>
           h('button', { class: 'jump__item', type: 'button', onclick: () => jumpTo(id) }, label)))),
       previewPanel()),
-    h('h2', { class: 'subheader', id: 'settings-picture' }, 'Picture'),
-    h('div', { class: 'card list' },
-      scaleRow(builtin),
-      frameRateRow(builtin),
+    // wide windows (app.css, >= 1200 px): the same sections as a sticky tab column beside the cards; hidden below
+    h('nav', { class: 'side-tabs', 'aria-label': 'Sections' }, SECTIONS.filter(([id]) => id !== 'advanced' || advanced.childNodes.length).map(([id, label]) =>
+      h('button', { class: 'side-tabs__item', type: 'button', 'data-section': id, onclick: () => jumpTo(id) }, label))),
+    card('screen', 'Screen', 'How the game fits your display.',
+      row('Display.Mode', 'Display mode', MODE_HINTS[mode], group('Display.Mode', MODES, false, mode), { variants: Object.values(MODE_HINTS) }),
       row('Display.Aspect', 'Aspect ratio', 'The game draws 4:3. 16:9 and Fill window stretch it.',
         group('Display.Aspect', ASPECTS, builtin), { disabled: builtin }),
-      row(fxaaKey(), 'Anti-aliasing (FXAA)', filtersOn ? 'Smooths jagged edges after the picture is drawn.' : FILTERS_ONLY,
-        toggle(fxaaKey(), !filtersOn), { disabled: !filtersOn }),
-      row(anisotropyKey(), 'Anisotropic filtering', filtersOn ? 'Keeps floors and walls sharp at a slant.' : FILTERS_ONLY,
-        group(anisotropyKey(), ANISOTROPY, !filtersOn), { disabled: !filtersOn }),
-      row('Display.NativePresentSharp', 'Sharp scaling', isNative()
-        ? 'Scales the picture down to the window with a sharper filter.' : NATIVE_ONLY,
-        toggle('Display.NativePresentSharp', !isNative()), { disabled: !isNative() })),
-    h('h2', { class: 'subheader', id: 'settings-display' }, 'Display'),
-    h('div', { class: 'card list' },
-      rendererRow(),
-      isPcsx2() ? row('Display.Vsync', 'Vertical sync', VSYNC_HINTS[vsync], group('Display.Vsync', VSYNC)) : null, // PCSX2 GS's own setting
-      row('Display.Mode', 'Display mode', MODE_HINTS[mode], group('Display.Mode', MODES, false, mode)),
+      frameRateRow(builtin),
       row('Display.FpsCounter', 'Frame rate counter', 'F3 shows or hides it in the game.', toggle('Display.FpsCounter')),
-      rendererNote()),
-    h('h2', { class: 'subheader', id: 'settings-game' }, 'Game'),
-    h('div', { class: 'card list' },
-      row('Game.SkipIntro', 'Skip intro', 'Skips the publisher logos at start-up, and the opening movie when a save exists.',
+      isPcsx2() ? row('Display.Vsync', 'Vertical sync', VSYNC_HINTS[vsync], group('Display.Vsync', VSYNC), { variants: Object.values(VSYNC_HINTS) }) : null), // PCSX2 GS's own setting
+    card('upscaling', 'Upscaling', 'Makes the game look sharper than it did on a PS2.',
+      h('div', { class: 'list__subheader' }, 'Picture'),
+      scaleRow(builtin),
+      row('Display.NativePresentSharp', 'Sharp scaling', isNative()
+        ? 'Keeps the picture crisp when it is fitted to your window.' : NATIVE_ONLY,
+        toggle('Display.NativePresentSharp', !isNative()), { disabled: !isNative() }),
+      h('div', { class: 'list__subheader' }, 'Textures and text'),
+      row('Display.NativeTexUpscale', 'Texture upscaling', !isNative() ? NATIVE_ONLY : TEX_UPSCALE_HINTS[state.settings['Display.NativeTexUpscale']] ?? TEX_UPSCALE_HINTS.off,
+        group('Display.NativeTexUpscale', TEX_UPSCALE.filter(([v]) => host.esrgan || v !== 'esrgan'), !isNative()),
+        { disabled: !isNative(), variants: Object.values(TEX_UPSCALE_HINTS) }), // all texts: an ini value the page does not offer (esrgan on macOS) shows its text too
+      // the AI rows sit in one tonal panel under the choice they belong to (macOS: only Prepare while playing, as before)
+      ai ? h('div', { class: 'ai-panel', role: 'group', 'aria-label': 'AI textures' },
+        prebakeRow(),
+        host.esrgan ? cacheSizeRow() : null,
+        host.backgroundBake ? row('Display.PrebakeBackground', 'Prepare after closing',
+          'Carries on after you close the launcher. It waits while you play or when your laptop runs on battery. The tray icon shows how far it is.',
+          toggle('Display.PrebakeBackground')) : null,
+        row('Display.PrebakeWhilePlaying', 'Prepare while playing',
+          'While you play, the game prepares the textures it needs right now, using only spare graphics card time.',
+          toggle('Display.PrebakeWhilePlaying'))) : null,
+      row('Display.NativeTexFilter', 'Close-up textures', isNative()
+        ? 'How textures look when the camera gets close. Sharp keeps more detail; Smooth is the softer PS2 look.' : NATIVE_ONLY,
+        group('Display.NativeTexFilter', TEX_FILTERS, !isNative()), { disabled: !isNative() }),
+      row('Display.NativeHdText', 'Sharp text', isNative()
+        ? 'Keeps letters and menu art clean instead of blurry when the resolution is raised.' : NATIVE_ONLY,
+        toggle('Display.NativeHdText', !isNative()), { disabled: !isNative() })),
+    card('smoothing', 'Smoothing', 'Takes the rough edges off the picture.',
+      row(fxaaKey(), 'Anti-aliasing (FXAA)', filtersOn ? 'Softens jagged, stair-step edges.' : FILTERS_ONLY,
+        toggle(fxaaKey(), !filtersOn), { disabled: !filtersOn }),
+      row(anisotropyKey(), 'Anisotropic filtering', filtersOn ? 'Keeps floors, roads and walls sharp into the distance.' : FILTERS_ONLY,
+        group(anisotropyKey(), ANISOTROPY, !filtersOn), { disabled: !filtersOn })),
+    card('game', 'Game', '',
+      row('Game.SkipIntro', 'Skip intro', 'Skips the company logos at start-up. Once you have a save, the opening movie is skipped too.',
         toggle('Game.SkipIntro')),
       buttonIconsRow()),
-    h('h2', { class: 'subheader', id: 'settings-sound' }, 'Sound'),
-    h('div', { class: 'card list' },
-      row('Audio.Mute', 'Mute', 'The game runs without sound. Sound is always HD: resampled with a sinc filter.', toggle('Audio.Mute'))));
+    card('sound', 'Sound', '',
+      row('Audio.Mute', 'Mute', 'Turns all game sound off.', toggle('Audio.Mute'))),
+    advanced);
+  playMotion(section, oldPanel);
+  keepAnchor(section);
+  markSection();
 }
+
+// The side tab of the section at the top of the pane is the current one (aria-current); the last header that has
+// scrolled up to near the pane's top wins, and the last one wins when the pane is scrolled to its end.
+function markSection() {
+  const pane = document.getElementById('pane');
+  const tabs = [...document.querySelectorAll('.side-tabs__item')];
+  if (!pane || !tabs.length || !tabs[0].offsetParent) return;
+  const top = pane.getBoundingClientRect().top + 96;
+  const atEnd = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2;
+  let current = tabs[0];
+  for (const tab of tabs) {
+    const head = document.getElementById(`settings-${tab.dataset.section}`);
+    if (head && (atEnd || head.getBoundingClientRect().top <= top)) current = tab;
+  }
+  for (const tab of tabs) {
+    if (tab === current) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
+  }
+}
+let markFrame = 0;
+const markSoon = () => { cancelAnimationFrame(markFrame); markFrame = requestAnimationFrame(markSection); };
+document.getElementById('pane')?.addEventListener('scroll', markSoon, { passive: true });
+window.addEventListener('resize', markSoon);

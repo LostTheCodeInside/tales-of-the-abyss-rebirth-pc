@@ -33,6 +33,8 @@ void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capt
 #include <iostream>
 #include <stdexcept>
 #include <fstream>
+#include <filesystem>
+#include <system_error>
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -3679,17 +3681,39 @@ void PS2Runtime::run()
             fpsOverlay.visible = !fpsOverlay.visible;
         if (hostKeyPressed(HostKey::F8))
         {
-            // Debug capture: VU1 trace of the next 2 fields (vu1trace_<tick>.bin) plus the EE RAM (ram_<tick>.bin).
-            const unsigned long long tick = static_cast<unsigned long long>(m_memory.gs().vsyncTick.load());
-            char name[64];
-            std::snprintf(name, sizeof(name), "ram_%llu.bin", tick);
-            if (std::FILE *file = std::fopen(name, "wb"))
+            // Debug capture: VU1 trace of the next 2 fields (vu1trace_<tick>.bin) plus the EE RAM (ram_<tick>.bin, 32 MB).
+            // At most kF8MaxCaptures of each in the folder, so a repeated F8 cannot fill the disk.
+            constexpr std::size_t kF8MaxCaptures = 4;
+            std::size_t ramFiles = 0, traceFiles = 0;
+            std::error_code error;
+            std::filesystem::directory_iterator it(".", error), end;
+            for (; !error && it != end; it.increment(error))
             {
-                std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, file);
-                std::fclose(file);
+                const std::string file = it->path().filename().string();
+                if (file.size() > 4 && file.compare(file.size() - 4, 4, ".bin") == 0)
+                {
+                    ramFiles += file.rfind("ram_", 0) == 0 ? 1u : 0u;
+                    traceFiles += file.rfind("vu1trace_", 0) == 0 ? 1u : 0u;
+                }
             }
-            ps2xRequestVu1Trace(2u);
-            std::fprintf(stderr, "[F8] wrote %s, VU1 trace requested\n", name);
+            if (error)
+                std::fprintf(stderr, "[F8] skipped: cannot list the folder (%s)\n", error.message().c_str());
+            else if (ramFiles >= kF8MaxCaptures || traceFiles >= kF8MaxCaptures)
+                std::fprintf(stderr, "[F8] skipped: %zu captures already here (max %zu); delete ram_*.bin and vu1trace_*.bin to capture again\n",
+                             std::max(ramFiles, traceFiles), kF8MaxCaptures);
+            else
+            {
+                const unsigned long long tick = static_cast<unsigned long long>(m_memory.gs().vsyncTick.load());
+                char name[64];
+                std::snprintf(name, sizeof(name), "ram_%llu.bin", tick);
+                if (std::FILE *file = std::fopen(name, "wb"))
+                {
+                    std::fwrite(m_memory.getRDRAM(), 1, PS2_RAM_SIZE, file);
+                    std::fclose(file);
+                }
+                ps2xRequestVu1Trace(2u);
+                std::fprintf(stderr, "[F8] wrote %s, VU1 trace requested (%zu of %zu)\n", name, ramFiles + 1, kF8MaxCaptures);
+            }
         }
 
         if (hostWindowShouldClose())

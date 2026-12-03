@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/images/banner.svg" width="100%" alt="Tales of the Abyss: Rebirth PC, a native Windows port of the PlayStation 2 game">
+  <img src="docs/images/banner.svg" width="100%" alt="Tales of the Abyss: Rebirth PC, the PlayStation 2 game recompiled for Windows, Linux and macOS">
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img src="docs/images/download-windows.svg" height="40" alt="Download for Windows"></a>
+  <a href="../../releases/latest"><img src="docs/images/download.svg" height="40" alt="Download"></a>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <a href="CHANGELOG.md">Changes</a>
 </p>
 
-*Tales of the Abyss* (PlayStation 2, 2006) as a native 64-bit Windows program. The game's program is recompiled to
+*Tales of the Abyss* (PlayStation 2, 2006) as a native 64-bit program for Windows, Linux and macOS. The game's program is recompiled to
 C++ ahead of time and runs on native code in place of the console's hardware: no emulator, no BIOS.
 
 > [!IMPORTANT]
@@ -38,12 +38,16 @@ C++ ahead of time and runs on native code in place of the console's hardware: no
 
 ## Getting started
 
-| | Windows |
+1. Download the file for your system from [Releases](../../releases/latest) and unpack it into a folder you can
+   write to (on Windows, not Program Files).
+2. Run the launcher and choose your disc image.
+3. Press **Play**.
+
+| System | File, launcher and what it needs |
 |---|---|
-| Download | `TalesOfTheAbyss-<version>-win.zip` from [Releases](../../releases/latest); unpack it into a folder you can write to (not Program Files) |
-| Run | `toa_launcher.exe`, choose your disc image, press **Play** |
-| Needs | Windows 10/11 64-bit, a Vulkan graphics card, the Microsoft Edge WebView2 Runtime (part of Windows 11) |
-| "Windows protected your PC" | Choose **More info → Run anyway** (the programs are not code-signed) |
+| Windows | `TalesOfTheAbyss-<version>-win.zip`, `toa_launcher.exe`. Windows 10/11 64-bit, a Vulkan graphics card, the Microsoft Edge WebView2 Runtime (part of Windows 11). "Windows protected your PC": choose **More info → Run anyway** (the programs are not code-signed) |
+| Linux (experimental) | `TalesOfTheAbyss-<version>-linux-x86_64.tar.gz`, `toa_launcher`. x86-64 with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later), X11 or Wayland (through XWayland), Vulkan drivers and WebKitGTK ([packages](docs/PLAYING.md#linux-experimental)). Not yet tested on Linux hardware |
+| macOS | `TalesOfTheAbyss-<version>-mac-arm64.zip`, `Tales of the Abyss.app`. Apple Silicon (M1 or later), macOS 14.4 or later. Not notarized: unpack the zip (Safari may already have done this), move the folder where you want it, run once in Terminal `xattr -dr com.apple.quarantine <folder>`, then open `Tales of the Abyss.app` |
 
 > [!NOTE]
 > This is an early version: busy places such as towns can slow down on slower CPUs. Please report anything that

@@ -24,6 +24,9 @@ button { font: inherit; }
 /* ---- Navigation rail -------------------------------------------------------------------------------------- */
 
 .rail {
+  /* the icon's night: the rail takes the night roles in both themes (tokens.css) */
+  background: var(--toa-rail);
+  color: var(--md-sys-color-on-surface);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -57,7 +60,7 @@ button { font: inherit; }
   inset: 0;
   z-index: -1;
   border-radius: inherit;
-  background: var(--md-sys-color-secondary-container);
+  background: var(--md-sys-color-primary-container);
   transform: scaleX(0.4);
   opacity: 0;
   transition: transform var(--md-sys-motion-duration-medium2) var(--md-sys-motion-spring-fast-spatial),
@@ -65,7 +68,7 @@ button { font: inherit; }
 }
 .rail__item:hover .rail__indicator { background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent); }
 .rail__item[aria-current="page"] { color: var(--md-sys-color-on-surface); }
-.rail__item[aria-current="page"] .rail__indicator { color: var(--md-sys-color-on-secondary-container); }
+.rail__item[aria-current="page"] .rail__indicator { color: var(--md-sys-color-on-primary-container); }
 .rail__item[aria-current="page"] .rail__indicator::before { transform: none; opacity: 1; }
 .rail__label { font: var(--md-sys-typescale-label-medium); }
 .rail__item[aria-current="page"] .rail__label { font-weight: 700; }
@@ -89,6 +92,55 @@ button { font: inherit; }
 }
 @keyframes pulse {
   50% { opacity: 0.35; transform: scale(0.8); }
+}
+
+/* Update marker at the foot of the rail (js/update.js): stays while a newer release exists, also a skipped one. */
+.rail-update {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  box-sizing: border-box;
+  width: 80px;
+  margin-top: auto;
+  padding: 12px 4px 8px;
+  border-radius: var(--md-sys-shape-corner-large);
+  background: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+  text-align: center;
+  overflow-wrap: break-word;
+}
+/* newer + installed: the gold itself is the marker (the rail is always night); installing keeps the container */
+.rail-update--strong { background: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary); }
+.rail-update--strong .rail-update__action.button { background: var(--md-sys-color-on-tertiary); color: var(--md-sys-color-tertiary); }
+.rail-update:not([hidden]) + .rail__status { margin-top: 4px; }
+.rail-update > .icon { width: 20px; height: 20px; margin-bottom: 2px; }
+.rail-update__title { font: var(--md-sys-typescale-title-small); font-weight: 700; }
+.rail-update__line { font: var(--md-sys-typescale-label-small); letter-spacing: 0; }
+.rail-update__line--muted { opacity: 0.8; }
+.rail-update .progress {
+  width: 100%;
+  margin: 6px 0 2px;
+  background: color-mix(in srgb, currentColor 18%, transparent);
+}
+.rail-update .progress::after { background: var(--md-sys-color-tertiary); }
+.rail-update__action.button {
+  width: 100%;
+  height: 32px;
+  margin-top: 6px;
+  padding: 0 4px;
+  font: var(--md-sys-typescale-label-medium);
+  font-weight: 600;
+  background: var(--md-sys-color-tertiary);
+  color: var(--md-sys-color-on-tertiary);
+}
+.rail-update__action--text.button { margin-top: 0; background: transparent; color: inherit; }
+/* Failed: the files were not touched; a neutral surface with the title in the error colour. */
+.rail-update--error { background: var(--md-sys-color-surface-container-high); color: var(--md-sys-color-on-surface-variant); }
+.rail-update--error .rail-update__title { color: var(--md-sys-color-error); }
+.rail-update--error .rail-update__action.button:not(.rail-update__action--text) {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
 }
 
 /* ---- Pane and pages --------------------------------------------------------------------------------------- */
@@ -128,7 +180,7 @@ button { font: inherit; }
   flex-wrap: wrap;
   margin-bottom: 24px;
 }
-.page-head h1 { font: var(--md-sys-typescale-display-small); letter-spacing: -0.01em; }
+.page-head h1 { font: var(--md-sys-typescale-display-medium); letter-spacing: -0.01em; }
 .page-head p {
   margin-top: 6px;
   max-width: 60ch;
@@ -149,12 +201,15 @@ button { font: inherit; }
 /* ---- Play ------------------------------------------------------------------------------------------------- */
 
 /* The hero: the title, the one action and the settings it will run with; the disc on the right is the state at a
-   glance (dashed = no usable image, turning = toa.exe runs). It is cut by the panel's edge like a disc in a tray. */
+   glance (dashed = no usable image, turning = toa.exe runs). It is always shown whole: its size follows the hero's
+   width (26 %, 160..380 px). */
 .hero {
   position: relative;
   overflow: hidden;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 250px;
+  container-type: inline-size;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 16px;
   min-height: 312px;
   margin-bottom: 16px;
   padding: 32px 36px;
@@ -176,7 +231,7 @@ button { font: inherit; }
 .hero h1 {
   max-width: 7.2em;
   margin: 18px 0 26px;
-  font: 700 56px/58px var(--md-ref-typeface-brand);
+  font: var(--md-sys-typescale-display-large);
   letter-spacing: -0.03em;
   text-wrap: balance;
 }
@@ -192,12 +247,12 @@ button { font: inherit; }
   color: var(--md-sys-color-on-surface-variant);
 }
 .hero__hint--blocked { color: var(--md-sys-color-error); }
+/* gold = needs a look (red stays for real errors) */
+.hero__hint--look { color: var(--md-sys-color-tertiary); }
 .hero .summary { margin-top: 18px; }
-.hero .disc { position: absolute; top: 50%; right: -104px; margin-top: calc(var(--disc) / -2); }
+.hero .disc { --disc: clamp(160px, 26cqw, 380px); align-self: center; }
 @media (max-width: 900px) {
-  .hero { grid-template-columns: minmax(0, 1fr) 120px; }
   .hero h1 { font-size: 44px; line-height: 48px; }
-  .hero .disc { right: -190px; }
 }
 
 .serial {
@@ -263,7 +318,7 @@ button { font: inherit; }
   inset: 27%;
   border-radius: 50%;
   background:
-    radial-gradient(circle, transparent 0 15%, var(--md-sys-color-primary) 15% 16.5%, var(--md-sys-color-primary-container) 16.5%);
+    radial-gradient(circle, transparent 0 15%, var(--md-sys-color-primary) 15% 16.5%, var(--toa-disc-label, var(--md-sys-color-primary-container)) 16.5%);
   transition: transform var(--md-sys-motion-duration-medium4) var(--md-sys-motion-easing-standard);
 }
 .disc__label::after {
@@ -322,6 +377,7 @@ button { font: inherit; }
   content: "toa.exe writes here while it runs. The whole log is kept in logs\\last_run.log.";
   font-family: var(--md-ref-typeface-plain);
 }
+.log[data-empty]:empty::before { content: attr(data-empty); }
 .log__line--error { color: var(--md-sys-color-error); }
 .log__line--note { color: var(--md-sys-color-primary); }
 .log-card.is-collapsed .log { display: none; }
@@ -353,7 +409,7 @@ button { font: inherit; }
   letter-spacing: 0.04em;
   color: var(--md-sys-color-on-surface-variant);
 }
-.banner h1 { margin: 10px 0 0; font: 700 44px/48px var(--md-ref-typeface-brand); letter-spacing: -0.03em; }
+.banner h1 { margin: 10px 0 0; font: var(--md-sys-typescale-display-medium); letter-spacing: -0.03em; }
 .banner__lead { margin-top: 8px; max-width: 52ch; color: var(--md-sys-color-on-surface-variant); }
 .banner__actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
 @media (max-width: 860px) { .banner { grid-template-columns: minmax(0, 1fr); } }
@@ -424,6 +480,17 @@ button { font: inherit; }
 }
 .scale-value strong { font: var(--md-sys-typescale-title-large); }
 .row--slider { grid-template-columns: minmax(0, 1fr) auto; }
+/* Prepare AI textures: what the bake does now, the space it uses, and its bar across the row's width. The figures
+   keep their width while they count up. */
+.prebake .row__supporting,
+.prebake__detail { font-variant-numeric: tabular-nums; }
+.prebake__detail {
+  margin-top: 2px;
+  font: var(--md-sys-typescale-body-small);
+  color: var(--md-sys-color-on-surface-variant);
+}
+.prebake .progress { grid-column: 1 / -1; margin-bottom: 4px; }
+.prebake .row__control .button { min-width: 88px; }
 .row--slider .slider { grid-column: 1 / -1; --slider-gap: var(--md-sys-color-surface-container); }
 .scale-ticks {
   grid-column: 1 / -1;
@@ -504,6 +571,12 @@ button { font: inherit; }
 .padmap__cross > :nth-child(4) { grid-area: 2 / 1; }
 .padmap__cross > :nth-child(5) { grid-area: 2 / 2; }
 .padmap__middle { display: flex; gap: 8px; align-self: start; margin-top: 6px; }
+/* the window's minimum width (860): the pad's padding and gaps shrink so it fits the pane (no sideways scroll) */
+@media (max-width: 960px) {
+  .padmap__top { padding: 0 32px; }
+  .padmap__body { gap: 14px 12px; padding: 22px 24px 26px; }
+  .padmap__middle { flex-direction: column; }
+}
 .padmap__stick-label { font: var(--md-sys-typescale-label-small); color: var(--md-sys-color-on-surface-variant); text-align: center; }
 
 .key {
@@ -797,6 +870,16 @@ button { font: inherit; }
 .tools .row:last-child .row__control { justify-content: flex-start; }
 .tools__figure { margin-top: 6px; font: 600 13px/20px var(--md-ref-typeface-mono); color: var(--md-sys-color-on-surface); }
 
+/* Updates: what the launcher knows about the latest release (one status row: checked, available, installing, failed)
+   above the switch for the check at start. The bar runs under the status text while it checks or installs. */
+.update-card .row { min-height: 76px; }
+.update-card__status .progress { margin-top: 10px; }
+.update-card__status--error .row__supporting { color: var(--md-sys-color-error); }
+.update-progress { display: grid; gap: 12px; min-width: min(420px, 70vw); }
+.update-progress__line { font: var(--md-sys-typescale-body-large); font-variant-numeric: tabular-nums; }
+.update-progress__note { font: var(--md-sys-typescale-body-small); color: var(--md-sys-color-on-surface-variant); }
+.notes--update { max-height: min(40vh, 320px); margin-bottom: 12px; }
+
 /* Folder tree: the root row, then one branch per file or folder hanging off a trunk line. */
 .tree { padding: 16px 12px 12px 20px; }
 .tree__root { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 12px; }
@@ -889,3 +972,122 @@ button { font: inherit; }
 
 /* Auto (monitor) for the internal resolution: the Auto / Manual choice between the title and the slider (disp-auto) */
 .auto-pick { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+
+/* ---- Settings cards (launcher-look-1202): a header per card, small sub-headers, the AI panel ------------------- */
+.card-header { margin: 28px 4px 8px; scroll-margin-top: 16px; }
+.card-header > .subheader { margin: 0; font: var(--md-sys-typescale-title-large); color: var(--md-sys-color-on-surface); }
+.card-header__line { margin: 2px 0 0; font: var(--md-sys-typescale-body-medium); color: var(--md-sys-color-on-surface-variant); }
+.list__subheader {
+  padding: 14px 16px 4px;
+  font: var(--md-sys-typescale-label-large);
+  color: var(--md-sys-color-primary);
+}
+.list > .list__subheader + *, .list > * + .list__subheader { border-top: none; }
+.list > * + .list__subheader { border-top: 1px solid var(--md-sys-color-outline-variant); }
+/* AI: its rows read as part of the AI choice, inset in one tonal panel under it */
+.ai-panel {
+  margin: 0 16px 12px;
+  border-radius: var(--md-sys-shape-corner-medium);
+  background: var(--md-sys-color-surface-container-high);
+}
+.list > .ai-panel { border-top: none; }
+.ai-panel > * + * { border-top: 1px solid var(--md-sys-color-outline-variant); }
+
+/* The active rail item wears the stone's cut corners (components.css "Cut corners"). */
+.rail__item[aria-current="page"] .rail__indicator {
+  border-radius: 0;
+  clip-path: polygon(8px 0, calc(100% - 8px) 0, 100% 8px, 100% calc(100% - 8px), calc(100% - 8px) 100%, 8px 100%, 0 calc(100% - 8px), 0 8px);
+}
+
+/* Settings: the "Saved" chip keeps a fixed slot on the toa.ini row, so nothing below it moves when it shows. */
+.banner__overline--status { flex-wrap: nowrap; align-items: flex-start; }
+.banner__overline--status > .serial,
+.banner__overline--status > .chip--slot { flex: none; }
+.banner__overline-text { flex: 1 1 auto; min-width: 0; padding-top: 6px; }
+.chip--slot { opacity: 0; visibility: hidden; transition: opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard), visibility 0s linear var(--md-sys-motion-duration-short4); }
+.chip--slot.is-shown { opacity: 1; visibility: visible; transition: opacity var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard), visibility 0s; }
+@media (prefers-reduced-motion: reduce) { .chip--slot, .chip--slot.is-shown { transition: none; } }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+
+/* launcher-anchor-1202: Settings keeps the clicked option still itself (settings.js keepAnchor); the browser's scroll
+   anchoring would move the page a second time. A description that changes with its row's options reserves the height
+   of its tallest text: all texts share one grid cell, only the current one is shown. */
+#pane { overflow-anchor: none; }
+.row__supporting--stack { display: grid; }
+.row__supporting--stack > span { grid-area: 1 / 1; }
+.row__supporting--stack > .is-reserve { visibility: hidden; }
+
+/* texcache-size-1203: the AI texture cache size row (in the AI panel). The usage line and the warning line keep their
+   height when empty, so reading the folder or crossing the free space moves nothing. */
+.cache-size__pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.cache-size__custom { display: inline-flex; align-items: center; gap: 8px; font: var(--md-sys-typescale-body-large); color: var(--md-sys-color-on-surface); }
+.cache-size__custom.is-off { color: var(--md-sys-color-on-surface-variant); }
+.cache-size__custom .field { width: 88px; height: 40px; padding: 0 12px; border-radius: var(--md-sys-shape-corner-extra-small); border: 1px solid var(--md-sys-color-outline);
+  background: transparent; color: inherit; font: inherit; }
+.cache-size__custom .field:disabled { border-color: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent); color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent); }
+.cache-size__custom .field:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 0; border-color: var(--md-sys-color-primary); }
+.cache-size__usage, .cache-size__warn { min-height: 20px; }
+.cache-size__warn { color: var(--md-sys-color-tertiary); }
+
+/* ---- Wide windows (launcher-wide-1203) ---------------------------------------------------------------------
+   From 1200 px the page group is centred instead of hugging the rail. Play splits into the hero and a supporting
+   column from 1440 px; Settings gets its sections as a sticky tab column beside the cards. Below 1200 px nothing
+   here applies. */
+.side-tabs { display: none; }
+@media (min-width: 1200px) {
+  .page { max-width: 1280px; margin-inline: auto; }
+
+  #page-settings:not([hidden]) {
+    display: grid;
+    grid-template-columns: 184px minmax(0, 1fr);
+    grid-template-rows: repeat(14, auto);
+    column-gap: 32px;
+  }
+  #page-settings > * { grid-column: 2; }
+  #page-settings > .banner { grid-column: 1 / -1; }
+  #page-settings > .banner + .side-tabs + .card-header { margin-top: 12px; } /* the banner's 16 px no longer folds in */
+  #page-settings .banner .jump { display: none; }
+  #page-settings > .side-tabs {
+    grid-column: 1;
+    grid-row: 2 / -1;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    display: grid;
+    gap: 2px;
+    padding-top: 12px;
+  }
+  .side-tabs__item {
+    display: flex;
+    align-items: center;
+    height: 48px;
+    padding: 0 16px;
+    border: none;
+    border-radius: var(--md-sys-shape-corner-full);
+    background: transparent;
+    color: var(--md-sys-color-on-surface-variant);
+    font: var(--md-sys-typescale-label-large);
+    text-align: start;
+    cursor: pointer;
+    transition: background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+  }
+  .side-tabs__item:hover { background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent); }
+  .side-tabs__item:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
+  .side-tabs__item[aria-current] {
+    background: var(--md-sys-color-secondary-container);
+    color: var(--md-sys-color-on-secondary-container);
+  }
+}
+@media (min-width: 1440px) {
+  .page { max-width: 1440px; }
+  #page-play:not([hidden]) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(340px, 400px);
+    column-gap: 16px;
+    align-items: start;
+  }
+  #page-play > * { grid-column: 2; }
+  #page-play > .art { grid-column: 1 / -1; }
+  #page-play > .hero { grid-column: 1; grid-row: span 3; align-self: start; }
+}
+@media (min-width: 1200px) and (prefers-reduced-motion: reduce) { .side-tabs__item { transition: none; } }

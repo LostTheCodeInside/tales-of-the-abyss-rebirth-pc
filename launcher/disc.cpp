@@ -290,8 +290,12 @@ namespace toa
         {
             if (accessDenied(code))
                 return "The game's folder " + utf8(folder) + " cannot be written to (" + systemMessage(code) +
+#ifdef _WIN32
                        "). Unpack the game into a folder you can write to, such as one in Documents, not into "
                        "Program Files.";
+#else
+                       "). Unpack the game into a folder you can write to, such as one in Documents.";
+#endif
             return "The game's files cannot be written to " + utf8(folder) + ": " + systemMessage(code) + ".";
         }
 
@@ -309,8 +313,13 @@ namespace toa
         {"OV_PDVD_FIELD_US.OVL", "2d019c6db8afe9436ac38d283f20657ddc98eca3"},
         {"OV_PDVD_SFD_US.OVL", "28acbd182fb42f87dfe5d9a79345a79b60bb0701"},
         {"OV_PDVD_SKIT_US.OVL", "dd4d5760f7f556a18478030770e5392b47513e82"},
-        {"SLUS_213.86", "14433ab91a8d93a83a34cefba41b93d843912bb2"},
+        {"SLUS_213.86", "14433ab91a8d93a83a34cefba41b93d843912bb2", "2084196b15f559e3ecd8a2d30694fc273cdf9fe5"},
     };
+
+    bool discDigestKnown(const DiscFile &file, const std::string &hex)
+    {
+        return hex == file.sha1 || (file.sha1Alt != nullptr && hex == file.sha1Alt);
+    }
 
     Sha1::Sha1() : m_h{0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u} {}
 
@@ -617,7 +626,7 @@ namespace toa
                 ok = false;
                 what = std::string(file.name) + " cannot be written: " + systemMessage(lastSystemError()) + ".";
             }
-            if (ok && sha.hex() != file.sha1)
+            if (ok && !discDigestKnown(file, sha.hex()))
             {
                 ok = false;
                 what = std::string(file.name) + " differs from the retail USA disc (SLUS-21386, version 1.00): the "

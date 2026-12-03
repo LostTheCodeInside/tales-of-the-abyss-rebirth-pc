@@ -168,9 +168,21 @@ toa_render_shader(gs_fxaa_cs_spirv cs_6_0 cs_fxaa kGsFxaaCsSpirv -spirv -fspv-ta
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_sharp.hlsl")
 toa_render_shader(gs_sharp_cs_spirv cs_6_0 cs_sharp kGsSharpCsSpirv -spirv -fspv-target-env=vulkan1.3)
 
-add_library(toa_render STATIC gs_memory.cpp gs_renderer.cpp vk/vk_device.cpp ${shader_headers})
+# gs_esrgan.hlsl: the item picture's network (PS2X_NATIVE_TEX_UPSCALE=esrgan, Vulkan compute on the upscale worker; not on macOS).
+# SPIR-V 1.3 (vulkan1.1): its own device asks for Vulkan 1.1 only.
+if(NOT APPLE)
+    set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_esrgan.hlsl")
+    toa_render_shader(gs_esrgan_conv_cs_spirv cs_6_0 cs_conv kGsEsrganConvCsSpirv -spirv -fspv-target-env=vulkan1.1)
+    toa_render_shader(gs_esrgan_shuffle_cs_spirv cs_6_0 cs_shuffle kGsEsrganShuffleCsSpirv -spirv -fspv-target-env=vulkan1.1)
+endif()
+
+add_library(toa_render STATIC gs_memory.cpp gs_renderer.cpp gs_tex_upscale.cpp gs_tex_cache.cpp gs_tex_esrgan.cpp gs_tex_disc.cpp gs_tex_prebake.cpp gs_hd_icons.cpp vk/vk_device.cpp ${shader_headers})
 target_include_directories(toa_render PUBLIC "${TOA_ROOT}/runtime/ps2xRuntime/include"
     PRIVATE "${shader_dir}" "${TOA_ROOT}/thirdparty/pcsx2/3rdparty/vulkan/include")
+# PS2X_NATIVE_TEX_UPSCALE's scaler: xBRZ 1.9 (thirdparty/xbrz, unmodified).
+target_sources(toa_render PRIVATE "${TOA_ROOT}/thirdparty/xbrz/xbrz.cpp")
+target_include_directories(toa_render PRIVATE "${TOA_ROOT}/thirdparty/xbrz")
+target_compile_definitions(toa_render PRIVATE TOA_HAVE_XBRZ=1)
 if(NOT toa_render_warp_spirv)
     target_compile_definitions(toa_render PRIVATE TOA_RENDER_NO_WARP_SPIRV=1)
 endif()

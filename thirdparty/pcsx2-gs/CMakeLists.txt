@@ -18,6 +18,14 @@ set(DIRECTX_HEADERS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../directx-headers")
 add_library(pcsx2_flags INTERFACE)
 target_compile_features(pcsx2_flags INTERFACE cxx_std_20)
 target_compile_definitions(pcsx2_flags INTERFACE _M_X86=1 IMGUI_USER_CONFIG="pcsx2gs_imconfig.h")
+# __FILE__ in PCSX2's asserts: a path inside the source tree, not the build machine's folder (clang and clang-cl).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+        target_compile_options(pcsx2_flags INTERFACE "/clang:-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
+    else()
+        target_compile_options(pcsx2_flags INTERFACE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}/=")
+    endif()
+endif()
 target_include_directories(pcsx2_flags INTERFACE
     "${P}" "${P}/pcsx2" "${CMAKE_CURRENT_SOURCE_DIR}/compat"
     "${P}/3rdparty/fmt/include" "${P}/3rdparty/imgui/include" "${P}/3rdparty/xbyak"

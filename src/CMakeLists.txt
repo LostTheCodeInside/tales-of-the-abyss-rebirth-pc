@@ -179,7 +179,11 @@ else()
         set_target_properties(toa PROPERTIES BUILD_RPATH "$ORIGIN")
     endif()
     # The build folder is outside the repository: toa looks for disc/ and the disc image next to this source tree too.
-    target_compile_definitions(toa PRIVATE TOA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    # Off for a release build (the player's folder only; no build machine path in the program).
+    option(TOA_EMBED_SOURCE_ROOT "Let toa look for disc/ next to this source tree" ON)
+    if(TOA_EMBED_SOURCE_ROOT)
+        target_compile_definitions(toa PRIVATE TOA_SOURCE_ROOT="${CMAKE_SOURCE_DIR}")
+    endif()
 endif()
 if(PS2X_ENABLE_DEBUG_UI AND TARGET rlImGui)
     target_sources(toa PRIVATE "${CMAKE_SOURCE_DIR}/runtime/ps2xRuntime/src/lib/ps2_debug_panel.cpp")

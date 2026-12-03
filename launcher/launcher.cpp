@@ -18,7 +18,9 @@
 #include "game_icon.h"
 #include "json.h"
 #include "memcard.h"
+#include "prebake.h"
 #include "saves.h"
+#include "update.h"
 #include "util.h"
 
 #include <windows.h>
@@ -33,17 +35,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -62,8 +68,13 @@ namespace
 
     constexpr UINT WM_APP_POST = WM_APP + 1;   // lParam: std::string * with a message for the page (worker threads)
     constexpr UINT WM_APP_EXITED = WM_APP + 2; // the game ended; wParam: its exit code
+    constexpr UINT WM_APP_PREBAKE_EXITED = WM_APP + 3; // the texture bake ended; wParam: its exit code, lParam: its run
+    constexpr UINT WM_APP_PREBAKE_SYNC = WM_APP + 4;   // a worker finished something the bake waits for (disc copy, update)
     constexpr UINT_PTR kLogTimer = 1;
     constexpr UINT_PTR kCaptureTimer = 2;
+    constexpr UINT_PTR kUpdateTimer = 3; // the install's progress to the page
+    constexpr UINT_PTR kPrebakeTimer = 4; // looks again for a toa.exe the launcher did not start, which holds the bake
+    constexpr UINT_PTR kBackgroundTimer = 5; // reads the progress of a bake left running when the launcher closed
     constexpr ULONG_PTR kCopyShow = 0x544F4100u; // WM_COPYDATA from a second start: show this window
     constexpr ULONG_PTR kCopyPlay = 0x544F4101u; // ... and start the game
 
@@ -72,6 +83,10 @@ namespace
     constexpr size_t kMaxLineBytes = 2000u;
     constexpr uint64_t kMaxLogBytes = 64ull << 20;
     constexpr size_t kMaxMessageBytes = 1u << 20;
+    constexpr uint64_t kMaxPrebakeLogBytes = 1ull << 20;
+    constexpr UINT kPrebakeStopped = 0xC000013Au; // the exit code of a bake the launcher ends (as Ctrl+C)
+    constexpr UINT kPrebakeRetryMs = 15000u;      // after a bake ended for a game the launcher did not start
+    constexpr UINT kPrebakeGamePollMs = 5000u;    // the cache's size on the page while the launcher's game runs
 
     // The settings toa.exe takes from the environment before toa.ini (src/main.cpp): set, they win over the page.
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
@@ -79,11 +94,13 @@ namespace
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE",
                                           "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE",
-                                          "PS2X_BUTTON_ICONS", "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY"};
+                                          "PS2X_BUTTON_ICONS", "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY",
+                                          "PS2X_NATIVE_HD_TEXT", "PS2X_NATIVE_TEX_FILTER",
+                                          "PS2X_NATIVE_TEX_UPSCALE", "PS2X_NATIVE_HD_ICONS"};
 
     // The page's surface and on-surface colours (launcher/ui/css/tokens.css), for the title bar and the first frame.
-    constexpr COLORREF kSurfaceLight = RGB(0xF6, 0xFA, 0xF8);
-    constexpr COLORREF kSurfaceDark = RGB(0x10, 0x14, 0x14);
+    constexpr COLORREF kSurfaceLight = RGB(0xFC, 0xF9, 0xF3);
+    constexpr COLORREF kSurfaceDark = RGB(0x14, 0x12, 0x1F);
     constexpr COLORREF kOnSurfaceLight = RGB(0x18, 0x1C, 0x1C);
     constexpr COLORREF kOnSurfaceDark = RGB(0xDF, 0xE3, 0xE2);
 
@@ -100,6 +117,31 @@ namespace
         std::deque<std::string> tail;
     };
 
+    // The AI texture bake (toa.exe --prebake-textures): one at a time, at idle priority, while the launcher's window is
+    // open and no game runs. Its "prebake ..." lines go to the page (prebake.h).
+    struct Prebake
+    {
+        HANDLE process = nullptr;
+        std::atomic<DWORD> pid{0}; // read by otherGameProcess() on worker threads
+        HANDLE job = nullptr;      // kills the bake with the launcher, also when the launcher itself is killed
+        std::thread reader;
+        bool paused = false;       // [Launcher] PrebakePaused: the player's Pause, kept across starts
+        std::string result;        // how the last run ended by itself (prebake::resultOf); empty: none, or it was stopped
+        std::string stopWhy;       // why the launcher stopped the current run (its log's last line); guarded by mutex
+        DWORD code = 0;            // its exit code
+        std::string error;         // the launcher's own reason (toa.exe did not start)
+        ULONGLONG retryAt = 0;     // result "game": not before this tick
+        std::mutex mutex;          // run and lines: the reader thread writes lines
+        unsigned run = 0;          // counts starts; the lines and the exit of an older run are dropped
+        std::string lines[prebake::kKinds]; // the run's last start, scope, progress and end line
+        // A bake that goes on without the launcher (toa.exe --prebake-textures --background, started when the launcher
+        // closed): seen through its progress file; the launcher shows it and never starts a second one.
+        std::atomic<DWORD> backgroundPid{0}; // also skipped by otherGameProcess() (it is not a game)
+        std::string backgroundState;         // running | paused-game | paused-user | paused-battery
+        std::string backgroundLines[prebake::kKinds];
+        bool backgroundStopAsked = false;    // the launcher wrote "stop" (pause, update, mode off): not the player's Stop
+    };
+
     struct App
     {
         HINSTANCE instance = nullptr;
@@ -114,6 +156,7 @@ namespace
         Com<ICoreWebView2Controller> controller;
         Com<ICoreWebView2> webview;
         Game game;
+        Prebake prebake;
         std::atomic<bool> busy{false}; // a file job (backup, restore, ...) runs on a worker thread
         bool quitConfirmed = false;
         bool closeAsked = false; // the page shows its "close anyway?" dialog
@@ -133,6 +176,14 @@ namespace
         };
         std::mutex extractMutex;
         Extraction extraction;
+        // Updates from GitHub releases (update.h): one check or install at a time.
+        std::atomic<bool> updateRunning{false};
+        std::atomic<bool> installing{false};
+        std::atomic<bool> closeAfterInstall{false}; // the window was closed while the install replaced files
+        std::atomic<bool> cleaning{false};          // the last install's leftovers are being cleaned up (or put back)
+        update::Progress updateProgress;
+        bool updated = false; // started with --updated (the old launcher's restart after an install)
+        HANDLE single = nullptr; // the one-launcher mutex, released for the restart
     };
     App g;
 
@@ -150,12 +201,95 @@ namespace
         return value ? narrow(value) : std::string();
     }
 
-    // Where toa.exe keeps PCSX2's shader cache (gs_pcsx2_backend.cpp: PS2X_DATA_DIR, else its own folder): shadercache\.
+    // The folder toa.exe keeps its caches in (gs_pcsx2_backend.cpp, src/main.cpp): PS2X_DATA_DIR, else its own folder.
+    fs::path dataDir()
+    {
+        const std::string dir = environmentValue("PS2X_DATA_DIR");
+        return dir.empty() ? g.exeDir : pathFromUtf8(dir);
+    }
+
+    // The texture cache (src/main.cpp): the network's pictures; baked\ holds what the bake made.
+    fs::path texCache() { return dataDir() / L"texcache"; }
+
+    // toa.exe's files in the texture cache (src/render/gs_tex_prebake.h): the running bake's progress, written whole
+    // ("state=<state> pid=<pid>" and its last line of each kind), and the launcher's requests to a background bake.
+    constexpr const wchar_t *kPrebakeProgressFile = L"prebake-progress.txt";
+    constexpr const wchar_t *kPrebakeControlFile = L"prebake-control.txt";
+
+    struct BakeProgress
+    {
+        std::string state; // empty: no file
+        DWORD pid = 0;
+        std::string lines[prebake::kKinds];
+    };
+
+    BakeProgress readBakeProgress()
+    {
+        BakeProgress progress;
+        std::ifstream file(texCache() / kPrebakeProgressFile, std::ios::binary);
+        std::string line;
+        if (!file || !std::getline(file, line) || line.compare(0, 6, "state=") != 0)
+            return progress;
+        const size_t space = line.find(" pid=");
+        if (space == std::string::npos)
+            return progress;
+        progress.state = line.substr(6, space - 6);
+        progress.pid = static_cast<DWORD>(std::strtoul(line.c_str() + space + 5, nullptr, 10));
+        for (int count = 0; count < 8 && std::getline(file, line); ++count)
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const int kind = prebake::lineKind(line);
+            if (kind != prebake::kNone && line.size() <= 1024)
+                progress.lines[kind] = line;
+        }
+        return progress;
+    }
+
+    std::string lowerPath(const fs::path &path);
+
+    // The pid of a background bake when that process is alive and is this folder's toa.exe, else 0 (the launcher's own
+    // bake writes the same file).
+    DWORD liveBakePid(const BakeProgress &progress)
+    {
+        if (!progress.pid || progress.state.empty() || progress.state == "ended" || progress.pid == g.prebake.pid)
+            return 0;
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, progress.pid);
+        if (!process)
+            return 0;
+        bool live = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        if (live)
+        {
+            wchar_t image[MAX_PATH * 4];
+            DWORD size = static_cast<DWORD>(std::size(image));
+            live = QueryFullProcessImageNameW(process, 0, image, &size) && lowerPath(fs::path(std::wstring(image, size))) == lowerPath(gameExe());
+        }
+        CloseHandle(process);
+        return live ? progress.pid : 0;
+    }
+
+    // Asks a background bake to stop, pause or resume (it reads the file every 250 ms); the serial makes the same word
+    // written again a new request. Written whole (temp + rename).
+    void writeBakeControl(const char *word)
+    {
+        static unsigned serial = 0;
+        const fs::path to = texCache() / kPrebakeControlFile, tmp = texCache() / L"prebake-control.tmp";
+        {
+            std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
+            if (!file)
+                return;
+            file << word << ' ' << ++serial << ' ' << GetTickCount64() << '\n';
+            if (!file.flush())
+                return;
+        }
+        MoveFileExW(tmp.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    // Where toa.exe keeps PCSX2's shader cache: shadercache\ in the data folder.
     // A shadercache_pcsx2\ from before 0.1.0 is renamed once, as toa.exe does; when the rename fails it stays in use.
     fs::path shaderCache()
     {
-        const std::string dataDir = environmentValue("PS2X_DATA_DIR");
-        const fs::path base = dataDir.empty() ? g.exeDir : pathFromUtf8(dataDir);
+        const fs::path base = dataDir();
         const fs::path cache = base / L"shadercache", old = base / L"shadercache_pcsx2";
         if (!fileInfo(cache).exists && fileInfo(old).directory && !moveFile(old, cache, false))
             return old;
@@ -173,6 +307,10 @@ namespace
     DWORD otherGameProcess()
     {
         const std::string wanted = lowerPath(gameExe());
+        // A background bake is not a game (read here too: worker threads ask before the launcher has looked).
+        DWORD bakePid = g.prebake.backgroundPid;
+        if (!bakePid)
+            bakePid = liveBakePid(readBakeProgress());
         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snapshot == INVALID_HANDLE_VALUE)
             return 0;
@@ -181,7 +319,8 @@ namespace
         entry.dwSize = sizeof(entry);
         for (BOOL more = Process32FirstW(snapshot, &entry); more && !found; more = Process32NextW(snapshot, &entry))
         {
-            if (_wcsicmp(entry.szExeFile, L"toa.exe") != 0 || entry.th32ProcessID == g.game.pid)
+            if (_wcsicmp(entry.szExeFile, L"toa.exe") != 0 || entry.th32ProcessID == g.game.pid ||
+                entry.th32ProcessID == g.prebake.pid || entry.th32ProcessID == bakePid)
                 continue;
             HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
             if (!process)
@@ -236,6 +375,10 @@ namespace
         message.set("event", event).set("data", std::move(data));
         postToPage(json::dump(message));
     }
+
+    std::string prebakeHold();
+    Value prebakeStatus(const std::string &hold);
+    void prebakeSync();
 
     // A file job on a worker thread, so the window keeps answering; the reply comes back through WM_APP_POST. Jobs
     // that write (backup, restore, ...) run one at a time; reading ones (lists, sizes) run beside them.
@@ -424,6 +567,7 @@ namespace
                 g.extraction.error = result.ok ? std::string() : result.error;
             }
             emitFromWorker("discExtract", Value::object().set("running", false).set("ok", result.ok).set("error", result.error));
+            PostMessageW(g.window, WM_APP_PREBAKE_SYNC, 0, 0); // the bake waits for the game's files
         }).detach();
         return true;
     }
@@ -526,6 +670,7 @@ namespace
 
         Value init = Value::object();
         init.set("version", kVersion).set("webview", narrow(version.get()));
+        init.set("updated", g.updated).set("installing", g.installing.load()).set("updatesReady", update::configured());
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
         init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
@@ -535,6 +680,7 @@ namespace
         init.set("disc", discStatusChecked(ini)).set("states", statesJson());
         init.set("running", gameRunning()).set("art", artJson());
         init.set("lastRun", g.lastRun);
+        init.set("prebake", prebakeStatus(prebakeHold()));
         if (!g.capturePath.empty())
         {
             Value test = Value::object();
@@ -562,6 +708,12 @@ namespace
             applyDiscIcon(path);
         result.set("accepted", error.empty()).set("error", error).set("path", utf8(path));
         result.set("disc", discStatusChecked(config::load(iniPath()), error.empty()));
+        if (error.empty())
+        {
+            g.prebake.result.clear(); // a bake that stopped on the old image tries the new one
+            g.prebake.error.clear();
+            prebakeSync();
+        }
         return result;
     }
 
@@ -656,6 +808,67 @@ namespace
         emit("log", std::move(data));
     }
 
+    // A child of the launcher: toa.exe with `arguments`, in the launcher's folder, without a console window; its standard
+    // output and error go to a pipe (readEnd, for a reader thread), its input is NUL, and no other handle of the
+    // launcher goes to it. info.hThread is the caller's to close.
+    bool startChild(const std::wstring &arguments, DWORD flags, const char *what, PROCESS_INFORMATION &info, HANDLE &readEnd,
+                    std::string &error)
+    {
+        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
+        HANDLE writeEnd = nullptr;
+        readEnd = nullptr;
+        if (!CreatePipe(&readEnd, &writeEnd, &inheritable, 1u << 16))
+        {
+            error = std::string("No pipe for ") + what + "'s output: " + systemMessage(GetLastError());
+            readEnd = nullptr;
+            return false;
+        }
+        SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
+        HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING,
+                                 0, nullptr);
+        // Only these two handles go to toa.exe.
+        HANDLE inherit[2] = {writeEnd, nul};
+        SIZE_T attributeSize = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
+        std::vector<unsigned char> attributeBuffer(attributeSize);
+        auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeBuffer.data());
+        const bool attributesOk = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) &&
+                                  UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                                            nul == INVALID_HANDLE_VALUE ? sizeof(HANDLE) : sizeof(inherit),
+                                                            nullptr, nullptr);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof(startup);
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = nul == INVALID_HANDLE_VALUE ? nullptr : nul;
+        startup.StartupInfo.hStdOutput = writeEnd;
+        startup.StartupInfo.hStdError = writeEnd;
+        startup.lpAttributeList = attributesOk ? attributes : nullptr;
+
+        const std::wstring exe = gameExe().native();
+        std::wstring commandLine = L"\"" + exe + L"\"" + arguments;
+        info = {};
+        const BOOL started = CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
+                                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | flags |
+                                                (attributesOk ? EXTENDED_STARTUPINFO_PRESENT : 0),
+                                            nullptr, g.exeDir.c_str(), &startup.StartupInfo, &info);
+        const DWORD startError = GetLastError();
+        if (attributesOk)
+            DeleteProcThreadAttributeList(attributes);
+        CloseHandle(writeEnd);
+        if (nul != INVALID_HANDLE_VALUE)
+            CloseHandle(nul);
+        if (!started)
+        {
+            error = "toa.exe did not start: " + systemMessage(startError);
+            CloseHandle(readEnd);
+            readEnd = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void stopPrebake(DWORD waitMs = 5000, const char *why = "the launcher closed");
+
     bool startGame(bool resume, const std::string &state, std::string &error)
     {
         if (gameRunning())
@@ -698,63 +911,22 @@ namespace
         if (log == INVALID_HANDLE_VALUE)
             log = nullptr; // the game still runs; the page gets the output
 
-        SECURITY_ATTRIBUTES inheritable{sizeof(inheritable), nullptr, TRUE};
-        HANDLE readEnd = nullptr;
-        HANDLE writeEnd = nullptr;
-        if (!CreatePipe(&readEnd, &writeEnd, &inheritable, 1u << 16))
-        {
-            error = "No pipe for the game's output: " + systemMessage(GetLastError());
-            if (log)
-                CloseHandle(log);
-            return false;
-        }
-        SetHandleInformation(readEnd, HANDLE_FLAG_INHERIT, 0);
-        HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, OPEN_EXISTING,
-                                 0, nullptr);
-        // Only these two handles go to toa.exe.
-        HANDLE inherit[2] = {writeEnd, nul};
-        SIZE_T attributeSize = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
-        std::vector<unsigned char> attributeBuffer(attributeSize);
-        auto *attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributeBuffer.data());
-        const bool attributesOk = InitializeProcThreadAttributeList(attributes, 1, 0, &attributeSize) &&
-                                  UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
-                                                            nul == INVALID_HANDLE_VALUE ? sizeof(HANDLE) : sizeof(inherit),
-                                                            nullptr, nullptr);
-        STARTUPINFOEXW startup{};
-        startup.StartupInfo.cb = sizeof(startup);
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = nul == INVALID_HANDLE_VALUE ? nullptr : nul;
-        startup.StartupInfo.hStdOutput = writeEnd;
-        startup.StartupInfo.hStdError = writeEnd;
-        startup.lpAttributeList = attributesOk ? attributes : nullptr;
-
+        stopPrebake(5000, "the game started"); // never beside the game: the bake can stop at any moment, and starts again when the game ends
         // PS2X_STATE_LOAD_AT only for this child: set around CreateProcess, then put back.
         const wchar_t *previous = _wgetenv(L"PS2X_STATE_LOAD_AT");
         const std::wstring previousValue = previous ? previous : L"";
         if (resume)
             SetEnvironmentVariableW(L"PS2X_STATE_LOAD_AT", loadAt.c_str());
-        const std::wstring exe = gameExe().native();
-        std::wstring commandLine = L"\"" + exe + L"\"";
         PROCESS_INFORMATION info{};
-        const BOOL started = CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, TRUE,
-                                            CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT |
-                                                (attributesOk ? EXTENDED_STARTUPINFO_PRESENT : 0),
-                                            nullptr, g.exeDir.c_str(), &startup.StartupInfo, &info);
-        const DWORD startError = GetLastError();
+        HANDLE readEnd = nullptr;
+        const bool started = startChild(L"", 0, "the game", info, readEnd, error);
         if (resume)
             SetEnvironmentVariableW(L"PS2X_STATE_LOAD_AT", previous ? previousValue.c_str() : nullptr);
-        if (attributesOk)
-            DeleteProcThreadAttributeList(attributes);
-        CloseHandle(writeEnd);
-        if (nul != INVALID_HANDLE_VALUE)
-            CloseHandle(nul);
         if (!started)
         {
-            error = "toa.exe did not start: " + systemMessage(startError);
-            CloseHandle(readEnd);
             if (log)
                 CloseHandle(log);
+            prebakeSync();
             return false;
         }
         CloseHandle(info.hThread);
@@ -778,6 +950,7 @@ namespace
         }
         g.game.reader = std::thread(readerMain, readEnd, log, info.hProcess);
         SetTimer(g.window, kLogTimer, 200, nullptr);
+        prebakeSync(); // the page: the bake waits for the game
         return true;
     }
 
@@ -861,6 +1034,411 @@ namespace
         if (IsIconic(g.window))
             ShowWindow(g.window, SW_RESTORE);
         SetForegroundWindow(g.window);
+        prebakeSync(); // the bake goes on unless the player paused it or it had finished
+    }
+
+    // ---- The AI texture bake --------------------------------------------------------------------------------------
+
+    // Reads the bake's output until it closes: everything into logs\prebake.log (1 MB at most), its "prebake ..." lines
+    // to the page; then reports the exit with the run's number (an older run's exit is dropped).
+    void prebakeReaderMain(HANDLE pipe, HANDLE log, HANDLE process, unsigned run)
+    {
+        uint64_t logged = 0;
+        const auto take = [run](std::string line)
+        {
+            if (!line.empty() && line.back() == '\r')
+                line.pop_back();
+            const int kind = prebake::lineKind(line);
+            if (kind == prebake::kNone || line.size() > kMaxLineBytes)
+                return;
+            line = bytesToUtf8(line);
+            {
+                std::lock_guard<std::mutex> lock(g.prebake.mutex);
+                if (g.prebake.run != run)
+                    return;
+                g.prebake.lines[kind] = line;
+            }
+            emitFromWorker("prebakeLine", Value::object().set("run", run).set("line", line));
+        };
+        std::string partial;
+        std::vector<char> buffer(4096);
+        for (;;)
+        {
+            DWORD got = 0;
+            if (!ReadFile(pipe, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr) || got == 0)
+                break; // ERROR_BROKEN_PIPE: the bake has exited
+            if (logged < kMaxPrebakeLogBytes)
+            {
+                writeAll(log, std::string(buffer.data(), got));
+                logged += got;
+                if (logged >= kMaxPrebakeLogBytes)
+                    writeAll(log, "\r\n[toa_launcher] the log stops here (1 MB)\r\n");
+            }
+            partial.append(buffer.data(), got);
+            size_t start = 0;
+            for (size_t end; (end = partial.find('\n', start)) != std::string::npos; start = end + 1u)
+                take(partial.substr(start, end - start));
+            partial.erase(0, start);
+            if (partial.size() > kMaxLineBytes)
+                partial.clear(); // no line of the bake is this long: skip to the next newline
+        }
+        if (!partial.empty())
+            take(partial);
+        WaitForSingleObject(process, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(process, &code);
+        std::string why;
+        if (code == kPrebakeStopped)
+        {
+            std::lock_guard<std::mutex> lock(g.prebake.mutex);
+            if (g.prebake.run == run)
+                why = g.prebake.stopWhy;
+        }
+        else if (code == 4)
+            why = "the game started (it saw the game itself)"; // prebake::resultOf: 4 = the game started
+        char footer[160];
+        if (!why.empty())
+            std::snprintf(footer, sizeof(footer), "\r\n[toa_launcher] the bake stopped: %s\r\n", why.c_str());
+        else
+            std::snprintf(footer, sizeof(footer), "\r\n[toa_launcher] the bake ended with code %lu (0x%08lX)\r\n", code, code);
+        writeAll(log, footer);
+        CloseHandle(process);
+        CloseHandle(pipe);
+        if (log)
+            CloseHandle(log);
+        PostMessageW(g.window, WM_APP_PREBAKE_EXITED, code, static_cast<LPARAM>(run));
+    }
+
+    // Reads a background bake's progress file: its pid while it runs and its lines for the page. When one the launcher
+    // saw running has ended by itself, its end line becomes the bake's result (done, cap, nonetwork, error, or stopped
+    // from its tray icon); a stop the launcher asked for is not a result.
+    void refreshBackground()
+    {
+        Prebake &bake = g.prebake;
+        const BakeProgress progress = readBakeProgress();
+        const DWORD pid = liveBakePid(progress);
+        const DWORD was = bake.backgroundPid;
+        if (pid)
+        {
+            bake.backgroundState = progress.state;
+            for (int kind = 0; kind < prebake::kKinds; ++kind)
+                bake.backgroundLines[kind] = progress.lines[kind];
+        }
+        else if (was && progress.pid == was && !progress.lines[prebake::kEnd].empty())
+        {
+            const std::string &end = progress.lines[prebake::kEnd];
+            const size_t at = end.find("result=");
+            const std::string result = at == std::string::npos ? std::string() : end.substr(at + 7, end.find(' ', at) - (at + 7));
+            if (result == "done" || result == "cap" || result == "nonetwork" || result == "error" ||
+                (result == "stopped" && !bake.backgroundStopAsked))
+            {
+                bake.result = result;
+                bake.code = 0;
+                std::lock_guard<std::mutex> lock(bake.mutex);
+                ++bake.run; // the page shows these lines as the last run's
+                for (int kind = 0; kind < prebake::kKinds; ++kind)
+                    bake.lines[kind] = progress.lines[kind];
+            }
+        }
+        if (!pid)
+        {
+            bake.backgroundState.clear();
+            bake.backgroundStopAsked = false;
+        }
+        bake.backgroundPid = pid;
+    }
+
+    // Why the bake does not run now, or empty when it may: off (not the AI mode with the native renderer, or no window
+    // yet), test (a capture run), paused, background (a bake goes on without the launcher, started when it closed),
+    // finished (it ended by itself: done, cap, nonetwork, error, stopped, crash), game (the game runs), update (an update
+    // is installed or tidied up), setup (no game files or disc image yet). Looks at the background bake first.
+    std::string prebakeHold()
+    {
+        const Prebake &bake = g.prebake;
+        if (!g.uiStarted)
+            return "off";
+        if (!g.capturePath.empty())
+            return "test";
+        refreshBackground();
+        const config::Loaded ini = config::load(iniPath());
+        if (settingValue(ini, "Display", "NativeTexUpscale", "off") != "esrgan" ||
+            settingValue(ini, "Display", "Renderer", "native-vk") != "native-vk")
+            return "off";
+        if (bake.paused)
+            return "paused";
+        if (bake.backgroundPid || (bake.result == "running" && GetTickCount64() < bake.retryAt))
+            return "background";
+        if (!bake.result.empty() && bake.result != "game" && bake.result != "running")
+            return "finished";
+        if (gameRunning() || otherGameProcess() || (bake.result == "game" && GetTickCount64() < bake.retryAt))
+            return "game";
+        if (g.installing || g.cleaning)
+            return "update";
+        if (!fileInfo(gameExe()).exists)
+            return "setup";
+        const Value disc = discStatus(ini);
+        if (!disc["ok"].boolean() || disc["discFolder"].string().empty())
+            return "setup";
+        return {};
+    }
+
+    // The cache's space on disk: the pinned packs (p-*.tcp, the first tier) and the runtime packs (r-*.tcp: the second tier
+    // and what the game stores while it plays), so the page's size moves with the in-game bake too.
+    uint64_t pinnedPackBytes()
+    {
+        uint64_t bytes = 0;
+        std::error_code ec;
+        for (fs::directory_iterator it(texCache(), ec), end; !ec && it != end; it.increment(ec))
+        {
+            const std::wstring name = it->path().filename().native();
+            if (name.size() > 6 && (name.compare(0, 2, L"p-") == 0 || name.compare(0, 2, L"r-") == 0) && name.compare(name.size() - 4, 4, L".tcp") == 0)
+            {
+                std::error_code sizeError;
+                const uintmax_t size = it->file_size(sizeError);
+                if (!sizeError)
+                    bytes += size;
+            }
+        }
+        return bytes;
+    }
+
+    Value prebakeStatus(const std::string &hold)
+    {
+        Prebake &bake = g.prebake;
+        Value status = Value::object();
+        const bool background = hold == "background";
+        status.set("running", bake.process != nullptr || background).set("paused", bake.paused).set("hold", hold);
+        status.set("background", background).set("backgroundState", bake.backgroundState);
+        status.set("result", bake.result).set("code", static_cast<double>(bake.code)).set("error", bake.error);
+        status.set("bakedBytes", pinnedPackBytes());
+        status.set("whilePlaying", settingValue(config::load(iniPath()), "Display", "PrebakeWhilePlaying", "1") != "0");
+        Value lines = Value::array();
+        {
+            std::lock_guard<std::mutex> lock(bake.mutex);
+            status.set("run", bake.run);
+            for (const std::string &line : background ? bake.backgroundLines : bake.lines)
+                if (!line.empty())
+                    lines.push(line);
+        }
+        status.set("lines", std::move(lines));
+        return status;
+    }
+
+    bool startPrebake()
+    {
+        Prebake &bake = g.prebake;
+        bake.result.clear();
+        bake.error.clear();
+        bake.code = 0;
+        if (!bake.job)
+        {
+            bake.job = CreateJobObjectW(nullptr, nullptr);
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (bake.job && !SetInformationJobObject(bake.job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+            {
+                CloseHandle(bake.job);
+                bake.job = nullptr; // the launcher still ends the bake when it closes normally
+            }
+        }
+        std::error_code ec;
+        fs::create_directories(logsDir(), ec);
+        HANDLE log = CreateFileW((logsDir() / L"prebake.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (log == INVALID_HANDLE_VALUE)
+            log = nullptr; // the bake still runs; the page gets its lines
+        PROCESS_INFORMATION info{};
+        HANDLE readEnd = nullptr;
+        std::string error;
+        // Suspended until it is in the job; idle priority (it lowers itself too); toa.exe reads toa.ini as for a game.
+        if (!startChild(L" --prebake-textures", CREATE_SUSPENDED | IDLE_PRIORITY_CLASS, "the texture bake", info, readEnd, error))
+        {
+            if (log)
+                CloseHandle(log);
+            bake.result = "error";
+            bake.error = error;
+            return false;
+        }
+        if (bake.job)
+            AssignProcessToJobObject(bake.job, info.hProcess); // fails only inside a job without nesting: no harm
+        HANDLE watch = nullptr; // the reader's own handle: it may outlive bake.process when the launcher closes
+        if (!DuplicateHandle(GetCurrentProcess(), info.hProcess, GetCurrentProcess(), &watch, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            watch = nullptr;
+        unsigned run = 0;
+        {
+            std::lock_guard<std::mutex> lock(bake.mutex);
+            run = ++bake.run;
+            for (std::string &line : bake.lines)
+                line.clear();
+        }
+        bool reading = false;
+        if (watch)
+        {
+            try
+            {
+                bake.reader = std::thread(prebakeReaderMain, readEnd, log, watch, run);
+                reading = true;
+            }
+            catch (const std::system_error &)
+            {
+                CloseHandle(watch);
+            }
+        }
+        if (!reading)
+        {
+            TerminateProcess(info.hProcess, kPrebakeStopped);
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            CloseHandle(readEnd);
+            if (log)
+                CloseHandle(log);
+            bake.result = "error";
+            bake.error = "The launcher could not watch the texture bake.";
+            return false;
+        }
+        ResumeThread(info.hThread);
+        CloseHandle(info.hThread);
+        bake.process = info.hProcess;
+        bake.pid = info.dwProcessId;
+        return true;
+    }
+
+    // Ends a running bake and waits for it. Every file the bake writes is written whole or not at all, so it can stop at
+    // any moment and the next run goes on from there. A stop is not a result: the bake starts again when it is wanted.
+    void stopPrebake(DWORD waitMs, const char *why)
+    {
+        Prebake &bake = g.prebake;
+        if (!bake.process)
+            return;
+        {
+            std::lock_guard<std::mutex> lock(bake.mutex);
+            bake.stopWhy = why; // the reader writes it as the log's last line
+        }
+        TerminateProcess(bake.process, kPrebakeStopped);
+        const bool ended = WaitForSingleObject(bake.process, waitMs) == WAIT_OBJECT_0;
+        if (bake.reader.joinable())
+        {
+            if (ended)
+                bake.reader.join(); // the pipe closed with the process; its exit message is dropped (no process)
+            else
+                bake.reader.detach();
+        }
+        CloseHandle(bake.process);
+        bake.process = nullptr;
+        bake.pid = 0;
+    }
+
+    // Starts or stops the bake as prebakeHold() says, and tells the page. A background bake stops for the same reasons
+    // (paused, the mode turned off, an update replaces toa.exe); while one runs its progress is read every second.
+    void prebakeSync()
+    {
+        std::string hold = prebakeHold();
+        if (g.prebake.backgroundPid && (hold == "off" || hold == "paused" || g.installing || g.cleaning))
+        {
+            writeBakeControl("stop");
+            g.prebake.backgroundStopAsked = true;
+        }
+        if (g.prebake.process && !hold.empty())
+            stopPrebake(5000, hold == "game" ? "the game started" : hold == "paused" ? "paused" : hold == "off" ? "the AI textures were turned off"
+                              : hold == "update" ? "an update" : "the launcher stopped it");
+        else if (!g.prebake.process && hold.empty() && !startPrebake())
+            hold = "finished";
+        // While a game runs: the page's size every few seconds (the in-game bake writes runtime packs). A toa.exe the
+        // launcher did not start holds the bake: look again later (the launcher's own game ends with WM_APP_EXITED,
+        // which syncs and starts the bake again).
+        if (hold == "game")
+            SetTimer(g.window, kPrebakeTimer, gameRunning() ? kPrebakeGamePollMs : kPrebakeRetryMs, nullptr);
+        else
+            KillTimer(g.window, kPrebakeTimer);
+        if (g.prebake.backgroundPid || hold == "background")
+            SetTimer(g.window, kBackgroundTimer, 1000, nullptr);
+        else
+            KillTimer(g.window, kBackgroundTimer);
+        emit("prebake", prebakeStatus(hold));
+    }
+
+    // When the launcher closes with the bake due (or waiting for the game) and [Display] PrebakeBackground is on (the
+    // default), toa.exe goes on with it alone: detached, at low priority, pausing for the game and on battery, its tray
+    // icon showing the progress (gs_tex_prebake.cpp). Never a second one.
+    bool prebakeDetachWanted()
+    {
+        const std::string hold = prebakeHold();
+        if (g.prebake.backgroundPid || (!hold.empty() && hold != "game"))
+            return false;
+        return settingValue(config::load(iniPath()), "Display", "PrebakeBackground", "1") != "0";
+    }
+
+    void startDetachedPrebake()
+    {
+        const std::wstring exe = gameExe().native();
+        std::wstring commandLine = L"\"" + exe + L"\" --prebake-textures --background";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        const DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | BELOW_NORMAL_PRIORITY_CLASS;
+        // Out of any job the launcher runs in (a job that ends with it); inside one that allows no breakaway it stays.
+        BOOL started = CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, FALSE, flags | CREATE_BREAKAWAY_FROM_JOB,
+                                      nullptr, g.exeDir.c_str(), &startup, &info);
+        if (!started && GetLastError() == ERROR_ACCESS_DENIED)
+            started = CreateProcessW(exe.c_str(), commandLine.data(), nullptr, nullptr, FALSE, flags, nullptr, g.exeDir.c_str(),
+                                     &startup, &info);
+        if (!started)
+            return; // the launcher's next start bakes as before
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+
+    void onPrebakeExited(DWORD code, unsigned run)
+    {
+        Prebake &bake = g.prebake;
+        {
+            std::lock_guard<std::mutex> lock(bake.mutex);
+            if (!bake.process || run != bake.run)
+                return; // stopped by the launcher (stopPrebake cleaned up), or an older run
+        }
+        if (bake.reader.joinable())
+            bake.reader.join();
+        CloseHandle(bake.process);
+        bake.process = nullptr;
+        bake.pid = 0;
+        bake.result = prebake::resultOf(code);
+        bake.code = code;
+        if (bake.result == "game" || bake.result == "running") // running: another bake holds the folder (a background one)
+            bake.retryAt = GetTickCount64() + kPrebakeRetryMs; // never in a loop when the game's lock is still seen
+        prebakeSync();
+    }
+
+    // Settings the bake depends on: the AI mode and the renderer (whether it runs), the scale (it bakes at the scale the
+    // game will play at, read when it starts) and Pause. A changed value starts, stops or restarts it.
+    void prebakeSettingsSaved(const config::Loaded &before, const std::vector<config::Update> &updates)
+    {
+        bool changed = false;
+        bool restart = false;
+        for (const config::Update &update : updates)
+        {
+            const auto setting = std::find_if(config::settings().begin(), config::settings().end(), [&](const config::Setting &s)
+                                              { return update.section == s.section && update.key == s.key; });
+            const char *fallback = setting != config::settings().end() ? setting->fallback : "";
+            if (settingValue(before, update.section.c_str(), update.key.c_str(), fallback) == update.value)
+                continue;
+            if (update.section == "Launcher" && update.key == "PrebakePaused")
+            {
+                g.prebake.paused = update.value == "1";
+                changed = true;
+            }
+            else if (update.section == "Display" && (update.key == "NativeTexUpscale" || update.key == "Renderer" || update.key == "Scale"))
+            {
+                changed = true;
+                restart = restart || update.key == "Scale";
+            }
+        }
+        if (!changed)
+            return;
+        g.prebake.result.clear(); // another mode or scale may need more textures
+        g.prebake.error.clear();
+        if (restart)
+            stopPrebake();
+        prebakeSync();
     }
 
     // ---- Windows dialogs and shell --------------------------------------------------------------------------------
@@ -945,7 +1523,11 @@ namespace
 
     using Command = void (*)(double id, const Value &args);
 
-    void cmdInit(double id, const Value &) { reply(id, initJson()); }
+    void cmdInit(double id, const Value &)
+    {
+        reply(id, initJson());
+        prebakeSync(); // the page is up: the bake starts when it is due
+    }
 
     void cmdSaveSettings(double id, const Value &args)
     {
@@ -969,10 +1551,11 @@ namespace
                 theme = value.string();
         }
         const size_t requested = updates.size();
+        const config::Loaded before = config::load(iniPath());
         // One time: the old launcher wrote FastLoad=0 as its default, and Fast loading is on by default now (no row in
         // the page). On the first save an explicit FastLoad=0 without the marker becomes 1 and the marker is written;
         // a 0 written by hand after that stays.
-        for (config::Update &update : config::fastLoadMigration(config::load(iniPath())))
+        for (config::Update &update : config::fastLoadMigration(before))
             updates.push_back(std::move(update));
         std::string error;
         if (!config::save(iniPath(), updates, error))
@@ -986,6 +1569,7 @@ namespace
             applyTheme();
         }
         reply(id, Value::object().set("saved", requested));
+        prebakeSettingsSaved(before, updates);
     }
 
     void cmdSavePad(double id, const Value &args)
@@ -1041,6 +1625,16 @@ namespace
 
     void cmdPlay(double id, const Value &args)
     {
+        if (g.installing)
+        {
+            fail(id, "An update is being installed. Play when it has finished.");
+            return;
+        }
+        if (g.cleaning)
+        {
+            fail(id, "The last update is still being tidied up. Try again in a few seconds.");
+            return;
+        }
         std::string error;
         const config::Loaded ini = config::load(iniPath());
         const Value disc = discStatus(ini);
@@ -1386,6 +1980,12 @@ namespace
             path = iniPath();
             file = true;
         }
+        else if (what == "releases") // the release page, for installing by hand
+        {
+            ShellExecuteW(g.window, L"open", widen(update::releasePage()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            reply(id, Value::object());
+            return;
+        }
         else
         {
             fail(id, "Unknown folder.");
@@ -1428,7 +2028,15 @@ namespace
         {
             uint64_t files = 0;
             const uint64_t bytes = folderSize(shaderCache(), &files);
-            return Value::object().set("bytes", bytes).set("files", files).set("path", utf8(shaderCache()));
+            // texcache-size-1203: the AI texture cache's size and the free space on its drive (the folder may not exist yet)
+            std::error_code ec;
+            const uint64_t texBytes = folderSize(texCache());
+            fs::path probe = texCache();
+            while (!probe.empty() && !fs::exists(probe, ec) && probe.has_parent_path() && probe.parent_path() != probe)
+                probe = probe.parent_path();
+            const fs::space_info space = fs::space(probe, ec);
+            return Value::object().set("bytes", bytes).set("files", files).set("path", utf8(shaderCache()))
+                .set("texBytes", texBytes).set("texFree", ec ? 0 : static_cast<uint64_t>(space.available)).set("texFreeKnown", !ec);
         }, false);
     }
 
@@ -1479,12 +2087,201 @@ namespace
             SetTimer(g.window, kCaptureTimer, 700, nullptr); // let the page settle (fonts, transitions)
     }
 
+    // ---- Updates (update.h) ---------------------------------------------------------------------------------------
+
+    // The latest release on GitHub: {tag, version, newer, notes, current}; an error names why it couldn't be asked.
+    void cmdUpdateCheck(double id, const Value &)
+    {
+        if (!update::configured())
+        {
+            fail(id, "Updates aren't set up in this build.");
+            return;
+        }
+        if (g.updateRunning.exchange(true))
+        {
+            fail(id, "An update check is already running.");
+            return;
+        }
+        runJob(id, [](std::string &error)
+        {
+            std::string tag, notes;
+            const bool ok = update::latest(tag, notes, error);
+            g.updateRunning = false;
+            Value result = Value::object();
+            if (!ok)
+                return result;
+            result.set("tag", tag).set("version", tag.empty() ? std::string() : (tag[0] == 'v' ? tag.substr(1) : tag));
+            result.set("newer", !tag.empty() && update::newer(tag, kVersion)).set("notes", notes).set("current", kVersion);
+            return result;
+        }, false);
+    }
+
+    // Downloads, checks and installs release args.tag; the page then asks for the restart (updateRestart). Never
+    // while the game runs or a file job (backup, restore, disc copy) is busy.
+    void cmdUpdateInstall(double id, const Value &args)
+    {
+        const std::string tag = args["tag"].string();
+        if (!update::validTag(tag) || !update::newer(tag, kVersion))
+        {
+            fail(id, "Not a newer version.");
+            return;
+        }
+        if (gameRunning())
+        {
+            fail(id, "Close the game first. Your files are unchanged.");
+            return;
+        }
+        if (g.cleaning)
+        {
+            fail(id, "The last update is still being tidied up. Try again in a few seconds.");
+            return;
+        }
+        {
+            std::lock_guard lock(g.extractMutex);
+            if (g.extraction.running)
+            {
+                fail(id, "The game's files are still being copied from the disc. Try again when it has finished.");
+                return;
+            }
+        }
+        if (g.installing.exchange(true))
+        {
+            fail(id, "An update is already being installed.");
+            return;
+        }
+        if (g.busy.exchange(true))
+        {
+            g.installing = false;
+            fail(id, "Another file operation is still running.");
+            return;
+        }
+        g.busy = false; // runJob takes it again, for the install's whole run
+        prebakeSync();  // the install replaces toa.exe: the bake stops until it has finished
+        SetTimer(g.window, kUpdateTimer, 250, nullptr);
+        runJob(id, [tag](std::string &error)
+        {
+            const bool ok = update::install(g.exeDir, tag, g.updateProgress, error);
+            g.installing = false;
+            if (g.closeAfterInstall)
+                PostMessageW(g.window, WM_CLOSE, 0, 0);
+            if (!ok)
+            {
+                update::log("install failed: %s", error.c_str());
+                if (!error.empty())
+                    error[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(error[0])));
+                error += ". Your files are unchanged.";
+            }
+            return Value::object().set("installed", ok);
+        });
+    }
+
+    void updateProgressTick()
+    {
+        if (!g.installing)
+        {
+            KillTimer(g.window, kUpdateTimer);
+            prebakeSync();
+        }
+        static const char *const phases[] = {"download", "check", "replace"};
+        const int phase = std::clamp(g.updateProgress.phase.load(), 0, 2);
+        emit("updateProgress", Value::object()
+                                   .set("phase", std::string(phases[phase]))
+                                   .set("done", static_cast<double>(g.updateProgress.done.load()))
+                                   .set("total", static_cast<double>(g.updateProgress.total.load()))
+                                   .set("running", g.installing.load()));
+    }
+
+    // The new launcher, with --updated (it removes what the install left behind); this one closes.
+    void cmdUpdateRestart(double id, const Value &)
+    {
+        if (g.installing)
+        {
+            fail(id, "The update is still being installed.");
+            return;
+        }
+        if (g.single)
+        {
+            CloseHandle(g.single); // or the new launcher would hand over to this one
+            g.single = nullptr;
+        }
+        const fs::path exe = g.exeDir / L"toa_launcher.exe";
+        std::wstring command = L"\"" + exe.wstring() + L"\" --updated";
+        STARTUPINFOW startup{};
+        startup.cb = sizeof startup;
+        PROCESS_INFORMATION process{};
+        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, g.exeDir.c_str(), &startup, &process))
+        {
+            fail(id, "The new launcher did not start. Open toa_launcher.exe again to use it.");
+            return;
+        }
+        CloseHandle(process.hThread);
+        CloseHandle(process.hProcess);
+        reply(id, Value::object());
+        g.quitConfirmed = true;
+        PostMessageW(g.window, WM_CLOSE, 0, 0);
+    }
+
+    // What an install left behind (update-state\ and its journal: the .old files of a finished install, or the old
+    // files to put back after one that was cut off), a few times: the old launcher may still be closing. No install
+    // starts meanwhile.
+    void startUpdateCleanup()
+    {
+        std::error_code ec;
+        if (!fs::exists(fs::symlink_status(g.exeDir / update::kStateDir, ec)))
+            return;
+        g.cleaning = true;
+        std::thread([]
+        {
+            for (int tries = 0; tries < 20; tries++)
+            {
+                if (update::cleanup(g.exeDir))
+                {
+                    g.cleaning = false;
+                    PostMessageW(g.window, WM_APP_PREBAKE_SYNC, 0, 0); // the bake waits for this
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            update::log("cleanup left files behind (the next start tries again)");
+            g.cleaning = false;
+            PostMessageW(g.window, WM_APP_PREBAKE_SYNC, 0, 0);
+        }).detach();
+    }
+
+    // The bake's Pause (kept in toa.ini [Launcher] PrebakePaused) and Resume, which also retries one that stopped. The
+    // page gets the new state as a "prebake" event first.
+    void cmdPrebake(double id, const Value &args)
+    {
+        const std::string &action = args["action"].string();
+        if (action != "pause" && action != "resume")
+        {
+            fail(id, "Unknown action.");
+            return;
+        }
+        const bool pause = action == "pause";
+        std::string error;
+        const bool saved = config::save(iniPath(), {{"Launcher", "PrebakePaused", pause ? "1" : "0"}}, error);
+        g.prebake.paused = pause; // for this session even when toa.ini could not be written
+        if (!pause)
+        {
+            if (g.prebake.backgroundPid)
+                writeBakeControl("resume"); // a background bake paused from its tray icon
+            g.prebake.result.clear();
+            g.prebake.error.clear();
+            g.prebake.retryAt = 0;
+        }
+        prebakeSync();
+        reply(id, Value::object().set("saved", saved).set("error", saved ? std::string() : "toa.ini could not be saved: " + error));
+    }
+
     const std::pair<const char *, Command> kCommands[] = {
         {"init", cmdInit},       {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad}, {"chooseIso", cmdChooseIso},
         {"disc", cmdDisc},       {"play", cmdPlay},                 {"stop", cmdStop},       {"saves", cmdSaves},
         {"backup", cmdBackup},   {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
         {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo},
         {"clearCache", cmdClearCache}, {"keepOpen", cmdKeepOpen},         {"quit", cmdQuit},       {"ready", cmdReady},
+        {"updateCheck", cmdUpdateCheck}, {"updateInstall", cmdUpdateInstall}, {"updateRestart", cmdUpdateRestart},
+        {"prebake", cmdPrebake},
     };
 
     void onMessage(const std::string &text)
@@ -2015,6 +2812,15 @@ namespace
                 flushLog();
             else if (wParam == kCaptureTimer)
                 capturePage();
+            else if (wParam == kUpdateTimer)
+                updateProgressTick();
+            else if (wParam == kPrebakeTimer)
+            {
+                KillTimer(window, kPrebakeTimer);
+                prebakeSync();
+            }
+            else if (wParam == kBackgroundTimer)
+                prebakeSync(); // the background bake's progress, or the launcher's own bake once it ended
             return 0;
         case WM_APP_POST:
         {
@@ -2025,20 +2831,39 @@ namespace
         case WM_APP_EXITED:
             onGameExited(static_cast<DWORD>(wParam));
             return 0;
+        case WM_APP_PREBAKE_EXITED:
+            onPrebakeExited(static_cast<DWORD>(wParam), static_cast<unsigned>(lParam));
+            return 0;
+        case WM_APP_PREBAKE_SYNC:
+            prebakeSync();
+            return 0;
         case WM_CLOSE:
             // The page asks first (the game keeps running, a file job would stop half-way); closing again while it
             // asks closes, so a page that does not answer cannot keep the window open.
             if (g.uiStarted && g.webview && !g.quitConfirmed && !g.closeAsked && (gameRunning() || g.busy))
             {
                 g.closeAsked = true;
-                emit("closeRequested", Value::object().set("running", gameRunning()).set("busy", g.busy.load()));
+                emit("closeRequested", Value::object().set("running", gameRunning()).set("busy", g.busy.load()).set("installing", g.installing.load()));
                 if (IsIconic(window))
                     ShowWindow(window, SW_RESTORE);
                 return 0;
             }
+            // An install that is replacing files finishes first (it takes a moment); one still downloading or checking
+            // stops at its next step, and every file stays as it was.
+            if (g.installing)
+            {
+                int idle = update::kIdle;
+                if (!g.updateProgress.gate.compare_exchange_strong(idle, update::kClosing) && idle == update::kReplacing)
+                {
+                    g.closeAfterInstall = true; // the install's job closes the window when it is done
+                    return 0;
+                }
+            }
             DestroyWindow(window);
             return 0;
         case WM_DESTROY:
+        {
+            const bool detach = prebakeDetachWanted();
             if (g.controller)
                 g.controller->Close();
             g.controller.reset();
@@ -2046,8 +2871,15 @@ namespace
             g.environment.reset();
             if (g.game.reader.joinable())
                 g.game.reader.detach(); // the game goes on without the launcher
+            stopPrebake(2000);          // the bake does not: a background one goes on from where it ended
+            if (g.prebake.job)
+                CloseHandle(g.prebake.job);
+            g.prebake.job = nullptr;
+            if (detach)
+                startDetachedPrebake();
             PostQuitMessage(0);
             return 0;
+        }
         }
         return DefWindowProcW(window, message, wParam, lParam);
     }
@@ -2082,10 +2914,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     for (int i = 1; argv && i < argc; ++i)
         if (wcscmp(argv[i], L"--play") == 0)
             g.playOnly = true;
+        else if (wcscmp(argv[i], L"--updated") == 0)
+            g.updated = true;
     LocalFree(argv);
 
     // One launcher at a time (two would write toa.ini and the saves together): a second start hands over.
     HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\ToaLauncher.SLUS-21386");
+    g.single = single;
     if (single && GetLastError() == ERROR_ALREADY_EXISTS)
     {
         if (HWND other = FindWindowW(kWindowClass, nullptr))
@@ -2102,10 +2937,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         return 1;
     g.instance = instance;
     g.exeDir = exeDirectory();
+    startUpdateCleanup();
     if (const wchar_t *capture = _wgetenv(L"TOA_LAUNCHER_CAPTURE"); capture && *capture)
         g.capturePath = capture;
     const config::Loaded ini = config::load(iniPath());
     g.theme = settingValue(ini, "Launcher", "Theme", "system");
+    g.prebake.paused = settingValue(ini, "Launcher", "PrebakePaused", "0") == "1";
     if (const std::string theme = environmentValue("TOA_LAUNCHER_THEME"); !g.capturePath.empty() && !theme.empty())
         g.theme = theme;
 
@@ -2155,7 +2992,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         DispatchMessageW(&message);
     }
     CoUninitialize();
-    if (single)
-        CloseHandle(single);
+    if (g.single)
+        CloseHandle(g.single);
     return 0;
 }

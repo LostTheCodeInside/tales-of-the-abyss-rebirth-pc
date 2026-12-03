@@ -219,7 +219,7 @@ namespace toa::render
         // The display registers of a vsync (regset1: PMODE 0, SMODE2 2, DISPFB1 7, DISPLAY1 8, DISPFB2 9, DISPLAY2 10,
         // BGCOLOR 14), the only ones the native back end's present reads.
         // vsyncTick: the field's tick from the front end's marker (kind 4, asked for only with PS2X_SCREENSHOT_FIELDS, so the
-        // inner back end's screenshots fire above 60 too), else 0.
+        // inner back end's screenshots fire above 60 too, or PS2X_NATIVE_TEX_UPSCALE=esrgan, for the item picture), else 0.
         GSPresentationRequest requestOf(const GSVSyncRegs &regs, uint64_t vsyncTick)
         {
             GSPresentationRequest r{};
@@ -335,8 +335,11 @@ namespace toa::render
             FrameRateBackend(std::unique_ptr<GSRasterBackend> native, NativeFrameSink &sink)
                 : m_native(std::move(native)), m_sink(sink), m_adapter(*m_native), m_interpSink(*this)
             {
-                if (std::getenv("PS2X_SCREENSHOT_FIELDS") != nullptr)
-                    ps2xGsRequestVsyncTicks(true); // the inner back end's screenshots need the field's tick (marker kind 4)
+                // The inner back end's screenshots and the esrgan item picture (the renderer's guest tick: which field's picture
+                // update a draw belongs to) need the field's tick (marker kind 4); at 60 the front end's request carries it.
+                const char *texUpscale = std::getenv("PS2X_NATIVE_TEX_UPSCALE");
+                if (std::getenv("PS2X_SCREENSHOT_FIELDS") != nullptr || (texUpscale && std::string(texUpscale) == "esrgan"))
+                    ps2xGsRequestVsyncTicks(true);
             }
 
             ~FrameRateBackend() override

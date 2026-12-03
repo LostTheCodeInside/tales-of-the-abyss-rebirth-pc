@@ -1,5 +1,8 @@
 #include "gs_renderer.h"
+#include "gs_item_picture.h"
+#include "gs_hd_icons.h"
 #include "runtime/gs/gs_levelb.h"
+#include "runtime/ps2_button_icons.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,6 +39,50 @@ namespace toa::render
         constexpr uint64_t kTextureFields = 120, kTargetFields = 600;
         constexpr size_t kTextureBudget = 256u << 20u; // decoded textures kept (GPU memory), least recently used go first
         constexpr size_t kScaledBudget = 256u << 20u;  // scale-native: textures kept at the targets' scale (GPU memory)
+        // tex-upscale (setTexUpscale): GPU memory of the 2x copies, the worker's cache of scaled texels (host memory), the
+        // copies made into textures a field and the GS memory pages copied into jobs a field (no cap with the sync knob).
+        constexpr size_t kUpBudget = 256u << 20u, kUpHostBudget = 128u << 20u, kUpFieldUpload = 8u << 20u, kUpFieldPages = 4u << 20u;
+        constexpr uint32_t kUpMinSize = 8u, kUpMaxSize = 512u;              // both axes (texels)
+        // texture()'s m_textureUpWrap for an HD icon (setHdIcons): this bit, the icon's scale in bits 2-5.
+        constexpr uint8_t kUpHdIcon = 0x80u;
+        // texture()'s m_textureUpWrap for a copy of a texture marked as the item picture (esrgan): drawn before the HD text rule.
+        constexpr uint8_t kUpPicture = 0x40u;
+        // texture()'s m_textureUpWrap for a network copy (esrgan; the copy's scale alone does not tell it at Scale 2).
+        constexpr uint16_t kUpAi = 0x100u;
+        // esrgan R1: triangles of a batch measured at most (evenly spread), and the rule: median screen px per texel x Scale.
+        constexpr uint32_t kUpMagTris = 64u;
+        constexpr float kUpMagRule = 3.0f;
+        constexpr uint32_t kUpMagDraws = 32u; // R1 measures at most this many draws of a place per version of its texels
+
+        // A texture's place in GS memory (m_upMotion): TBP0, TBW, PSM, width, height of its key.
+        uint64_t upPlace(const std::vector<uint64_t> &key)
+        {
+            return key[0] | key[1] << 14u | key[2] << 20u | key[3] << 26u | key[4] << 37u;
+        }
+
+        // esrgan R5: the bytes of the texture's pages (equal hashes: the same load again).
+        uint64_t upPagesHash(const uint8_t *memory, const std::bitset<512> &pages)
+        {
+            uint64_t h = 0x243F6A8885A308D3ull;
+            for (uint32_t page = 0; page < 512u; ++page)
+            {
+                if (!pages[page])
+                    continue;
+                const uint8_t *p = memory + static_cast<size_t>(page) * kGsPageBytes;
+                h = (h ^ page) * 0x9E3779B97F4A7C15ull;
+                for (size_t i = 0; i < kGsPageBytes; i += 8u)
+                {
+                    uint64_t w;
+                    std::memcpy(&w, p + i, 8u);
+                    h = (h ^ w) * 0x9E3779B97F4A7C15ull;
+                    h ^= h >> 29u;
+                }
+            }
+            return h ? h : 1u;
+        }
+        constexpr uint32_t kUpAnimatedRefills = 3u, kUpAnimatedFields = 60u; // that often changed (UpMotion): never upscaled
+        constexpr uint32_t kUpPaletteKinds = 8u;
+        constexpr uint64_t kUpMotionFields = 600u;
 
         // bloom-native (PS2X_NATIVE_BLOOM_1X): what a primitive of a bloom pass does with its texture (bloomShape()).
         constexpr uint32_t kBloomNone = 0;      // not a bloom pass
@@ -204,6 +251,592 @@ namespace toa::render
         }
     }
 
+    void GSRenderer::syncCopyLevels()
+    {
+        m_afCopyOn = m_upscaler && m_afCopy != 0u && m_anisotropy > 1u && m_device.textureLevelsSupported();
+        if (m_upscaler)
+            m_upscaler->setLevels(m_afCopyOn);
+        if (m_upscaler && m_anisotropy > 1u && !m_afCopyLogged)
+        {
+            m_afCopyLogged = true;
+            std::fprintf(stderr, "[gs] native anisotropic copy: %s (PS2X_NATIVE_AF_COPY%s)\n", m_afCopyOn ? (m_afCopy == 2u ? "nearest level" : "two levels blended") : "off",
+                         m_afCopyOn ? ", 3D draws filter the upscaled copy through its mip levels"
+                         : m_afCopy == 0u ? "=0: those draws keep the 1x texture"
+                                          : ": the device has no mip levels, those draws keep the 1x texture");
+        }
+    }
+
+    void GSRenderer::setTexUpscale(TexUpscaleMode mode, bool sync)
+    {
+        m_upscaler.reset();
+        m_upSync = sync;
+        if (mode == TexUpscaleMode::Off)
+            return;
+        // esrgan: the network's copies are kept at the play scale (2..4: the net's 4x output box-filtered down), the scale that
+        // is also part of their key on disk.
+        const uint32_t aiScale = std::clamp(m_scale, 2u, 4u);
+        m_upscaler = std::make_unique<TexUpscaler>(mode, kUpHostBudget, aiScale);
+        const char *lazy = std::getenv("PS2X_NATIVE_TEX_LAZY");
+        m_upLazy = !(lazy && lazy[0] == '0');
+        const char *afCopy = std::getenv("PS2X_NATIVE_AF_COPY");
+        m_afCopy = !afCopy || !*afCopy ? 1u : afCopy[0] == '0' ? 0u : std::strcmp(afCopy, "nearest") == 0 ? 2u : 1u;
+        syncCopyLevels();
+        std::fprintf(stderr, "[gs] native tex upscale: %s (PS2X_NATIVE_TEX_UPSCALE%s%s), textures loaded into GS memory scaled 2x on a worker, "
+                     "budget %zu MB\n", texUpscaleModeName(mode), texUpscaleHasXbrz() ? "" : "; xBRZ not built in: texels repeated",
+                     sync ? "; each one waited for (PS2X_NATIVE_TEX_UPSCALE_SYNC)" : "", kUpBudget >> 20u);
+        if (mode == TexUpscaleMode::Esrgan)
+            std::fprintf(stderr, "[gs] native tex upscale: esrgan copies at %ux (play scale %u), class rule R1: median magnification x scale >= %.0f\n",
+                         aiScale, m_scale, static_cast<double>(kUpMagRule));
+    }
+
+    namespace
+    {
+        bool b3Log()
+        {
+            static const bool on = [] { const char *v = std::getenv("PS2X_ESRGAN_B3_LOG"); return v && *v == '1'; }();
+            return on;
+        }
+    }
+
+    void GSRenderer::upscaleHit(const GSDrawState &st, CachedTexture &slot, const std::vector<uint64_t> &key, const std::bitset<512> &pages,
+                                uint32_t partCount)
+    {
+        // Ask for a copy (at most once per version), then bind the copy if one is there.
+        // esrgan's picture candidate (32x32 PSMT4, CLAMP both ways) and its mark, read in ask() and kept on the slot below.
+        const bool candidate = m_upscaler->mode() == TexUpscaleMode::Esrgan && st.context.tex0.psm == GS_PSM_T4 && st.textureWidth == 32u &&
+                               st.textureHeight == 32u && (st.context.clamp & 3u) == 1u && ((st.context.clamp >> 2) & 3u) == 1u;
+        const bool marked = candidate && !m_markKey.empty() && key == m_markKey && m_guestTick <= m_markTick + 1u;
+        const bool esrgan = m_upscaler->mode() == TexUpscaleMode::Esrgan;
+        const uint64_t place = esrgan ? upPlace(key) : 0u;
+        m_texturePlace = place;
+        const auto ask = [&] {
+            if (slot.upscaled || slot.upState != 0u || slot.filled >= m_field) // a later field: not one uploaded each field
+                return;
+            // esrgan's lazy ask: a texture goes to the worker once a draw of its place would take the copy (asked at a later
+            // hit); one drawn only at 1x (anisotropic 3D, REGION modes, HD text) costs no job. The item picture is asked at once.
+            if (esrgan && !candidate && m_upLazy)
+            {
+                const auto motion = m_upMotion.find(place);
+                if (motion == m_upMotion.end() || !motion->second.wanted)
+                {
+                    ++m_upLazyHeld;
+                    return;
+                }
+            }
+            const GSTex0Reg &t = st.context.tex0;
+            const uint32_t w = st.textureWidth, h = st.textureHeight;
+            const uint32_t wms = static_cast<uint32_t>(st.context.clamp & 3u), wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3u);
+            // esrgan: only the camp menu's item picture goes through the network, and only once its draw matched the rect the
+            // picture object published (markPicture) in this or the last field. A candidate (32x32 PSMT4, clamped) not marked
+            // yet waits a few fields for its mark before it takes xbrz2, since the job is made once per version. A marked picture
+            // is scaled even at an animated place (the list's pictures change in place as the cursor moves); every other texture
+            // at an animated place is left as it is.
+            constexpr uint32_t kPictureWait = 4u;
+            if (slot.animated && !marked)
+                return;
+            m_picAnimated += slot.animated ? 1u : 0u;
+            if (candidate && b3Log())
+                std::fprintf(stderr, "[esrgan-b3] cand tbp %x marked %d animated %d tick %llu mtick %llu field %llu filled %llu same %d\n",
+                             t.tbp0, marked, slot.animated ? 1 : 0, static_cast<unsigned long long>(m_guestTick),
+                             static_cast<unsigned long long>(m_markTick), static_cast<unsigned long long>(m_field),
+                             static_cast<unsigned long long>(slot.filled), key == m_markKey);
+            if (candidate && !marked && m_field < slot.filled + kPictureWait)
+                return;
+            m_picWaitOut += candidate && !marked ? 1u : 0u;
+            {
+                // Not at this version: texels a draw made (a target's, or pages a draw wrote last), a size out of range. A palette in
+                // the texture's pages needs no rule: a write there is a new version (the slot is filled again and its copy dropped).
+                int skip = -1;
+                if (partCount)
+                    skip = 0;
+                else if (w < kUpMinSize || h < kUpMinSize || w > kUpMaxSize || h > kUpMaxSize)
+                    skip = 1;
+                else
+                {
+                    for (uint32_t page = 0; page < 512u && skip < 0; ++page)
+                        if (pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu)
+                            skip = 2;
+                }
+                if (skip >= 0)
+                {
+                    slot.upState = 2u;
+                    ++m_upSkipped[skip];
+                }
+                // Not now: the CPU's copy of a page is older than the GPU's (a read-back is a GPU wait), a REGION mode (the copy is
+                // not drawn there), this field's page copies used up.
+                else if ((pages & m_cpuStale).none() && wms < 2u && wmt < 2u && m_bloomShape == kBloomNone)
+                {
+                    const size_t bytes = pages.count() * kGsPageBytes;
+                    if (m_upSync || m_upFieldPages == 0u || m_upFieldPages + bytes <= kUpFieldPages)
+                    {
+                        TexUpscaleJob job;
+                        job.key = key;
+                        job.tag = slot.tag;
+                        job.version = slot.upVersion;
+                        job.tex0 = t;
+                        job.texa = st.texa;
+                        job.width = w;
+                        job.height = h;
+                        job.wrap = static_cast<uint8_t>((wms == 0u ? kTexUpscaleWrapU : 0u) | (wmt == 0u ? kTexUpscaleWrapV : 0u));
+                        job.ai = marked;
+                        // esrgan's class (not the picture or a picture candidate): the texel rules, memory, disk and the network
+                        // run on the worker; here the magnification rule (R1) of the draws of this place since its texels changed.
+                        job.esr = esrgan && !candidate && upMagPass(place);
+                        m_picJobs += marked ? 1u : 0u;
+                        if (job.ai && b3Log())
+                            std::fprintf(stderr, "[esrgan-b3] ai job tbp %x tick %llu\n", t.tbp0, static_cast<unsigned long long>(m_guestTick));
+                        job.pages = pages;
+                        job.bytes.resize(bytes);
+                        size_t at = 0;
+                        for (uint32_t page = 0; page < 512u; ++page)
+                            if (pages[page])
+                            {
+                                std::memcpy(job.bytes.data() + at, m_memory.data() + static_cast<size_t>(page) * kGsPageBytes, kGsPageBytes);
+                                at += kGsPageBytes;
+                            }
+                        job.clut = m_memory.clut();
+                        job.clutCbp = m_memory.clutCbp();
+                        const uint64_t keyHash = upKeyHash(key);
+                        if (m_upscaler->submit(std::move(job)))
+                        {
+                            slot.upState = 1u;
+                            ++m_upAsked;
+                            if (m_upAskField.size() > 8192u)
+                                m_upAskField.clear();
+                            const auto [ask, fresh] = m_upAskField.try_emplace(keyHash, m_field);
+                            if (!fresh)
+                            {
+                                m_upReask2 += m_field - ask->second <= 2u ? 1u : 0u;
+                                ask->second = m_field;
+                            }
+                            m_upFieldPages += bytes;
+                            if (m_upSync)
+                            {
+                                m_upscaler->waitIdle();
+                                upscaleTake();
+                            }
+                        }
+                        else
+                            ++m_upFull; // asked again on a later hit
+                    }
+                }
+            }
+        };
+        ask();
+        // A mark holds for the texture's version (the copy is made once per version): every draw of it takes the copy, also
+        // in a field the picture object did not update, and one marked after its wait ran out (an xbrz2 copy).
+        slot.upPicture = slot.upPicture || marked;
+        if (slot.upscaled)
+        {
+            m_textureUp = slot.upscaled.get();
+            m_textureUpWrap = static_cast<uint16_t>(slot.upWrap | (slot.upPicture ? kUpPicture : 0u));
+        }
+    }
+
+    // setHdIcons: an icon texture is known by its content: the PSMT4 index map read as the draw reads it, packed as the game
+    // uploads it (runtime/ps2_button_icons.h) and hashed like the swap hashes uploads. The game's PS icons, our Xbox art and
+    // our key caps with the labels shown are told apart; the art takes its colours from the texture's own CLUT.
+    void GSRenderer::hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount)
+    {
+        namespace bi = ps2x::btnicons;
+        if (slot.hdState == 0u)
+        {
+            const GSTex0Reg &t = st.context.tex0;
+            const uint32_t w = st.textureWidth, h = st.textureHeight;
+            const bi::Table *table = bi::g_table.load(std::memory_order_acquire);
+            bool gpu = false;
+            for (uint32_t page = 0; page < 512u && !gpu; ++page)
+                gpu = pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu;
+            if (m_scale < 2u || partCount || gpu || t.psm != GS_PSM_T4 || w != 64u || (h != 32u && h != 64u) || !table)
+                slot.hdState = 1u;
+            else if ((pages & m_cpuStale).any())
+                ++m_hdIconStale; // GS memory's CPU copy is older: checked at a later hit
+            else
+            {
+                slot.hdState = 1u;
+                ++m_hdIconChecked;
+                std::array<uint32_t, 12> labels{};
+                if (bi::g_labelsReady.load(std::memory_order_acquire))
+                    for (size_t b = 0; b < labels.size(); ++b)
+                        labels[b] = bi::g_keyLabels[b].load(std::memory_order_relaxed);
+                if (m_hdIconTable != table || labels != m_hdIconLabels)
+                {
+                    m_hdIconTable = table;
+                    m_hdIconLabels = labels;
+                    m_hdIconHashes.clear();
+                    for (uint32_t i = 0; i < table->count; ++i)
+                    {
+                        const bi::Icon &icon = table->icons[i];
+                        const uint8_t b = static_cast<uint8_t>(icon.button);
+                        if (b >= labels.size())
+                            continue;
+                        m_hdIconHashes.push_back({icon.hash, b, 0u});
+                        const std::vector<uint8_t> xbox = bi::uploadBytes(bi::indexMap(*table, icon, bi::Xbox, {}), icon.width, icon.height);
+                        m_hdIconHashes.push_back({bi::hash(xbox.data(), static_cast<uint32_t>(xbox.size())), b, 1u});
+                        char buf[4];
+                        const std::string_view label = bi::label(labels[b], buf);
+                        if (!label.empty())
+                        {
+                            const std::vector<uint8_t> key = bi::uploadBytes(bi::indexMap(*table, icon, bi::Keyboard, label), icon.width, icon.height);
+                            m_hdIconHashes.push_back({bi::hash(key.data(), static_cast<uint32_t>(key.size())), b, 2u});
+                        }
+                    }
+                }
+                std::vector<uint8_t> map(static_cast<size_t>(w) * h);
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                        map[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(m_memory.read(GS_PSM_T4, t.tbp0, t.tbw, x, y) & 0xFu);
+                const std::vector<uint8_t> bytes = bi::uploadBytes(map, w, h);
+                const uint64_t hash = bi::hash(bytes.data(), static_cast<uint32_t>(bytes.size()));
+                const auto found = std::find_if(m_hdIconHashes.begin(), m_hdIconHashes.end(), [&](const HdIconHash &e) { return e.hash == hash; });
+                if (found != m_hdIconHashes.end())
+                {
+                    uint32_t palette[16];
+                    for (uint32_t i = 0; i < 16u; ++i)
+                        palette[i] = m_memory.clutEntry(st.texa, i, t);
+                    char buf[4];
+                    const std::string_view label = found->set == 2u ? bi::label(labels[found->button], buf) : std::string_view{};
+                    const uint32_t s = std::min(m_scale, 8u);
+                    std::vector<uint32_t> texels;
+                    std::unique_ptr<Texture> texture;
+                    if (paintHdIcon(found->button, static_cast<HdIconSet>(found->set), label, w, h, s, palette, texels))
+                        texture = m_device.createTexture(w * s, h * s, texels.data(), false);
+                    if (!texture)
+                        ++m_hdIconFailed; // the 1x texture stays
+                    else
+                    {
+                        slot.hdIcon = std::move(texture);
+                        slot.hdScale = static_cast<uint8_t>(s);
+                        slot.hdState = 2u;
+                        ++m_hdIconMade[found->set];
+                    }
+                }
+            }
+        }
+        if (slot.hdIcon)
+        {
+            m_textureUp = slot.hdIcon.get();
+            m_textureUpWrap = static_cast<uint8_t>(kUpHdIcon | (slot.hdScale << 2u));
+        }
+    }
+
+    void GSRenderer::upscaleFilled(CachedTexture &slot, bool refill, const std::vector<uint64_t> &key, uint32_t cbp)
+    {
+        if (!refill)
+            slot.tag = ++m_upNextTag;
+        else
+        {
+            if (slot.upState == 1u)
+                m_upscaler->cancel(slot.tag); // its job is for the old texels
+            if (slot.upscaled)
+            {
+                m_upBytes -= slot.upBytes;
+                slot.upBytes = 0;
+                m_upRetired.push_back(std::move(slot.upscaled)); // kept draws may still read it
+            }
+        }
+        // key: TBP0, TBW, PSM, width, height, CPSM, CSM, CSA, palette hash, ...
+        const uint64_t place = upPlace(key);
+        if (m_upscaler->mode() == TexUpscaleMode::Esrgan)
+            m_texturePlace = place;
+        const auto [it, fresh] = m_upMotion.try_emplace(place);
+        UpMotion &motion = it->second;
+        const uint32_t csa = static_cast<uint32_t>(key[7]);
+        if (fresh)
+            motion = {m_field, m_field, key[8], slot.version, cbp, csa, 0u, 0u, false};
+        else if (key[8] != motion.palette || slot.version != motion.version)
+        {
+            if (slot.version != motion.version) // new texels: R1 measures the draws of these
+            {
+                motion.mag.fill(0.0f);
+                motion.magWeight = 0.0f;
+                motion.levelB = false;
+                motion.wanted = false;
+                motion.magDraws = 0;
+                motion.magDone = false;
+            }
+            if (m_field - motion.since > kUpAnimatedFields)
+            {
+                motion.since = m_field;
+                motion.changes = motion.kinds = 0;
+            }
+            const bool otherPalette = key[8] != motion.palette && slot.version == motion.version && (cbp != motion.cbp || csa != motion.csa);
+            ++(otherPalette ? m_upOtherPalettes : slot.version != motion.version ? m_upTexelChanges : m_upClutRewrites);
+            if (otherPalette ? ++motion.kinds >= kUpPaletteKinds : ++motion.changes >= kUpAnimatedRefills)
+                if (!motion.animated)
+                {
+                    motion.animated = true;
+                    ++(otherPalette ? m_upAnimatedKinds : m_upAnimated);
+                }
+            motion.palette = key[8];
+            motion.version = slot.version;
+            motion.cbp = cbp;
+            motion.csa = csa;
+        }
+        motion.seen = m_field;
+        slot.animated = motion.animated;
+        slot.upState = 0u;
+        slot.upPicture = false;
+        slot.upVersion = slot.version;
+        slot.filled = m_field;
+    }
+
+    void GSRenderer::noteMag(const GSDrawState &st, const Draw &d, uint64_t place)
+    {
+        // R1: screen px per texel of each triangle (linear: the square root of screen area over UV area, both at 1x), into the
+        // place's histogram weighted by screen area. A long batch: kUpMagTris triangles spread over it, weighted for the rest.
+        const auto it = m_upMotion.find(place);
+        if (it == m_upMotion.end())
+            return;
+        UpMotion &m = it->second;
+        if (!d.vertices)
+        {
+            m.levelB = true; // the VU1 GPU path: its vertices are made on the GPU
+            return;
+        }
+        // Not needed: the decision for these texels is taken, enough draws are in, or the place is animated (never asked by R1).
+        if (m.magDone || m.magDraws >= kUpMagDraws || m.animated)
+        {
+            ++m_upMagSkipped;
+            return;
+        }
+        ++m.magDraws;
+        ++m_upMagDraws;
+        const uint32_t tris = d.vertexCount / 3u;
+        const uint32_t step = tris > kUpMagTris ? tris / kUpMagTris : 1u;
+        const float W = static_cast<float>(st.textureWidth), H = static_cast<float>(st.textureHeight);
+        for (uint32_t i = 0; i < tris; i += step)
+        {
+            GpuVertex v[3]; // one copy of the triangle: a few wide reads of the span, not one read per field
+            std::memcpy(v, d.vertices + static_cast<size_t>(i) * 3u, sizeof(v));
+            float u[3], t[3];
+            for (int k = 0; k < 3; ++k)
+            {
+                if (st.prim.fst)
+                {
+                    u[k] = v[k].s / 16.0f;
+                    t[k] = v[k].t / 16.0f;
+                }
+                else
+                {
+                    const float q = v[k].q != 0.0f ? v[k].q : 1.0f;
+                    u[k] = v[k].s / q * W;
+                    t[k] = v[k].t / q * H;
+                }
+            }
+            const float screen = std::fabs((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y)) * 0.5f;
+            const float uv = std::fabs((u[1] - u[0]) * (t[2] - t[0]) - (u[2] - u[0]) * (t[1] - t[0])) * 0.5f;
+            if (!(screen > 0.0f) || !(uv > 0.0f) || !std::isfinite(screen) || !std::isfinite(uv))
+                continue;
+            const float bin = (0.5f * std::log2(screen / uv) + 4.0f) * 8.0f;
+            const int b = bin <= 0.0f ? 0 : bin >= 63.0f ? 63 : static_cast<int>(bin);
+            const float weight = screen * static_cast<float>(step);
+            m.mag[static_cast<size_t>(b)] += weight;
+            m.magWeight += weight;
+        }
+    }
+
+    bool GSRenderer::upMagPass(uint64_t place)
+    {
+        // The weighted median, interpolated inside its bin, x the play scale against kUpMagRule. A place drawn only by the VU1
+        // GPU path is not measured: it passes (in the texai study the 3D models' textures did: 3.5 to 13 px per texel at 3x).
+        const auto it = m_upMotion.find(place);
+        if (it == m_upMotion.end())
+            return false;
+        UpMotion &m = it->second;
+        m.magDone = true; // the decision for these texels: the draws after it are not measured
+        if (!(m.magWeight > 0.0f))
+        {
+            ++(m.levelB ? m_upR1LevelB : m_upR1Fail);
+            return m.levelB;
+        }
+        const float half = m.magWeight * 0.5f;
+        float below = 0.0f;
+        size_t b = 0;
+        for (; b + 1u < m.mag.size() && below + m.mag[b] < half; ++b)
+            below += m.mag[b];
+        const float within = m.mag[b] > 0.0f ? std::clamp((half - below) / m.mag[b], 0.0f, 1.0f) : 0.0f;
+        const float mag50 = std::exp2((static_cast<float>(b) + within) / 8.0f - 4.0f);
+        const bool pass = mag50 * static_cast<float>(m_scale) >= kUpMagRule;
+        ++(pass ? m_upR1Pass : m_upR1Fail);
+        return pass;
+    }
+
+    void GSRenderer::notePicture(const GSDrawState &st, const Texture *texture)
+    {
+        if (!m_upscaler || m_upscaler->mode() != TexUpscaleMode::Esrgan || !texture)
+            return;
+        const uint32_t wms = static_cast<uint32_t>(st.context.clamp & 3u), wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3u);
+        if (st.context.tex0.psm == GS_PSM_T4 && st.textureWidth == 32u && st.textureHeight == 32u && wms == 1u && wmt == 1u)
+        {
+            m_picTex = texture;
+            m_picKey = m_lastKey;
+            ++m_picCand;
+        }
+    }
+
+    void GSRenderer::markPicture(float x0, float y0, float x1, float y1)
+    {
+        // The picture's draw: a sprite or triangle of the remembered picture-shaped texture, its corners in 1x target pixels as the
+        // GS got them (before sprite cover splits it or the scale), on the rect the EE side published for this or the field before.
+        // Anything else leaves the texture on xbrz2.
+        ++m_picDraws;
+        const ItemPicture p = itemPictureAt(m_guestTick);
+        // Fresh: the object's update of the draw's own field or the one before, with a picture showing. Exact: every corner
+        // equals the sprite's float corner at the GS's 1/16 px.
+        const bool fresh = p.active;
+        const auto same = [](float drawn, float published) { return std::fabs(drawn - published) < 0.0625f; };
+        const bool exact = same(x0, p.x0) && same(y0, p.y0) && same(x1, p.x1) && same(y1, p.y1);
+        m_picNoUpdate += fresh ? 0u : 1u;
+        m_picRectMiss += fresh && !exact ? 1u : 0u;
+        if (fresh && exact)
+        {
+            ++m_picMarks;
+            m_markKey = m_picKey;
+            m_markTick = m_guestTick;
+        }
+        if (b3Log())
+            std::fprintf(stderr, "[esrgan-b3] tick %llu match %d draw %.3f,%.3f-%.3f,%.3f published tick %llu active %d %.3f,%.3f-%.3f,%.3f key tbp %llx\n",
+                         static_cast<unsigned long long>(m_guestTick), fresh && exact ? 1 : 0, x0, y0, x1, y1, static_cast<unsigned long long>(p.tick), p.active ? 1 : 0,
+                         p.x0, p.y0, p.x1, p.y1, static_cast<unsigned long long>(m_picKey.empty() ? 0u : m_picKey[0]));
+    }
+
+    void GSRenderer::upscaleTake()
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t waiting0 = m_upWaiting.size();
+        upscaleTakeTimed();
+        const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+        m_upTakeUs += us; m_upTakeMaxUs = std::max(m_upTakeMaxUs, us); ++m_upTakeN;
+        if (us >= 4000u && m_upSlowLogged < 32u)
+        {
+            ++m_upSlowLogged;
+            std::fprintf(stderr, "[tex-upscale] slow take: tick %llu, %.2f ms, results waiting %zu -> %zu\n", static_cast<unsigned long long>(m_guestTick),
+                         us / 1000.0, waiting0, m_upWaiting.size());
+        }
+    }
+
+    void GSRenderer::upscaleTakeTimed()
+    {
+        if (m_upscaler->ready())
+            m_upscaler->take(m_upWaiting);
+        m_upFirstField = std::min(m_upFirstField, m_field);
+        size_t i = 0;
+        for (; i < m_upWaiting.size(); ++i)
+        {
+            const TexUpscaleResult &r = m_upWaiting[i];
+            ++m_upResults;
+            const auto it = m_textures.find(r.key);
+            // An upgrade (esrgan: the network's copy after the xbrz2 one) finds its slot done (2); every other result one asked (1).
+            if (it == m_textures.end() || it->second.tag != r.tag || it->second.upVersion != r.version || it->second.upState != (r.upgrade ? 2u : 1u))
+            {
+                ++m_upStale; // filled again or gone since: asked again at the new version
+                ++(it == m_textures.end() ? m_upRejGone : it->second.tag != r.tag ? m_upRejTag : it->second.upVersion != r.version ? m_upRejVersion : m_upRejState);
+                continue;
+            }
+            CachedTexture &slot = it->second;
+            slot.upState = 2u;
+            if (!r.texels)
+            {
+                ++m_upFailed; // an upgrade: the xbrz2 copy stays
+                continue;
+            }
+            const bool levels = m_afCopyOn && r.levels > 1u && r.mips;
+            const size_t bytes = (r.texels->size() + (levels ? r.mips->size() : 0u)) * sizeof(uint32_t);
+            if (!m_upSync && m_upFieldBytes != 0u && m_upFieldBytes + bytes > kUpFieldUpload)
+            {
+                slot.upState = r.upgrade ? 2u : 1u; // the next field
+                --m_upResults; // seen again next field
+                ++m_upDeferred;
+                break;
+            }
+            const size_t replaced = r.upgrade && slot.upscaled ? slot.upBytes : 0u; // the copy an upgrade replaces
+            // Past the budget: the least recently used copies go (their 1x textures stay).
+            while (m_upBytes - replaced + bytes > kUpBudget)
+            {
+                CachedTexture *oldest = nullptr;
+                const std::vector<uint64_t> *oldestKey = nullptr;
+                for (auto &[k, c] : m_textures)
+                    if (c.upscaled && &c != &slot && (!oldest || c.used < oldest->used))
+                    {
+                        oldest = &c;
+                        oldestKey = &k;
+                    }
+                if (!oldest)
+                    break;
+                m_upBytes -= oldest->upBytes;
+                oldest->upBytes = 0;
+                ++m_upEvicted;
+                m_upEvictedHot += oldest->used + 1u >= m_field ? 1u : 0u;
+                if (m_upEvictedKeys.size() > 8192u)
+                    m_upEvictedKeys.clear();
+                m_upEvictedKeys.insert(upKeyHash(*oldestKey));
+                m_upRetired.push_back(std::move(oldest->upscaled));
+            }
+            if (m_upBytes - replaced + bytes > kUpBudget)
+            {
+                ++m_upBudgetOut;
+                continue;
+            }
+            std::unique_ptr<Texture> texture;
+            const auto c0 = std::chrono::steady_clock::now();
+            if (levels)
+            {
+                const void *level[8];
+                const uint32_t w0 = r.width * r.scale, h0 = r.height * r.scale, count = std::min<uint32_t>(r.levels, 8u);
+                level[0] = r.texels->data();
+                size_t at = 0;
+                for (uint32_t i = 1; i < count; ++i)
+                {
+                    level[i] = r.mips->data() + at;
+                    at += static_cast<size_t>(std::max(w0 >> i, 1u)) * std::max(h0 >> i, 1u);
+                }
+                if (at <= r.mips->size())
+                    texture = m_device.createTextureLevels(w0, h0, count, level);
+                m_upLevelsMade += texture && texture->levels > 1u ? 1u : 0u;
+            }
+            else
+                texture = m_device.createTexture(r.width * r.scale, r.height * r.scale, r.texels->data(), false);
+            {
+                const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - c0).count());
+                m_upCreateUs += us; m_upCreateMaxUs = std::max(m_upCreateMaxUs, us);
+                if (us >= 2000u)
+                {
+                    ++m_upCreateSlow;
+                    if (m_upSlowLogged < 32u)
+                    {
+                        ++m_upSlowLogged;
+                        std::fprintf(stderr, "[tex-upscale] slow copy upload: tick %llu, %.2f ms, %ux%u%s, %s, %.1f MB\n", static_cast<unsigned long long>(m_guestTick),
+                                     us / 1000.0, r.width * r.scale, r.height * r.scale, levels ? " with levels" : "", r.ai ? "network" : "xbrz", bytes / 1048576.0);
+                    }
+                }
+            }
+            if (!texture)
+            {
+                ++m_upCreateFailed;
+                ++m_upFailed; // the 1x texture stays; the device's error comes back with its next real call if it is broken
+                continue;
+            }
+            if (slot.upscaled)
+            {
+                m_upBytes -= slot.upBytes;
+                m_upRetired.push_back(std::move(slot.upscaled)); // kept draws may still read it
+                ++m_upUpgrades;
+            }
+            slot.upscaled = std::move(texture);
+            slot.upBytes = bytes;
+            // bits 2-5: a scale other than 2; kUpAi: the network's
+            slot.upWrap = static_cast<uint16_t>(r.wrap | (r.scale != 2u ? (r.scale & 15u) << 2u : 0u) | (r.ai ? kUpAi : 0u));
+            m_upBytes += bytes;
+            m_upPeak = std::max(m_upPeak, m_upBytes);
+            m_upFieldBytes += bytes;
+            ++m_upMade;
+            if (!m_upEvictedKeys.empty() && m_upEvictedKeys.erase(upKeyHash(r.key)))
+                ++m_upEvictRetaken;
+        }
+        m_upWaiting.erase(m_upWaiting.begin(), m_upWaiting.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+
     void GSRenderer::chooseMode()
     {
         if (m_modeChosen)
@@ -216,10 +849,32 @@ namespace toa::render
     GSRenderer::~GSRenderer()
     {
         close(EndOther);
-        if (m_anisotropy)
+        if (m_hdText || m_cubic)
+            std::fprintf(stderr, "[gs] native hd text %s, cubic %s at %ux: %llu text draws (%llu nearest; %llu 2D draws of other formats not flagged), %llu cubic draws, %llu left out (target, REGION, scaled texture)\n",
+                         m_hdText ? "on" : "off", m_cubic ? "on" : "off", m_scale, static_cast<unsigned long long>(m_hdTextDraws),
+                         static_cast<unsigned long long>(m_hdTextNearest), static_cast<unsigned long long>(m_hdTextOther),
+                         static_cast<unsigned long long>(m_cubicDraws), static_cast<unsigned long long>(m_filtersLeftOut));
+        if (m_anisotropy > 1u)
             std::fprintf(stderr, "[gs] native anisotropy: up to %ux, %llu draws filtered, %llu not (2D: one Q), %llu not (a texture drawn by the GS)\n", m_anisotropy,
                          static_cast<unsigned long long>(m_anisoDraws), static_cast<unsigned long long>(m_anisoFlat),
                          static_cast<unsigned long long>(m_anisoTarget));
+        if (m_upscaler && m_upscaler->mode() == TexUpscaleMode::Esrgan)
+        {
+            const ItemPictureCounts pc = itemPictureCounts();
+            std::fprintf(stderr, "[gs] esrgan picture chain: %llu updates (%llu active), %llu candidates bound, %llu picture draws, %llu without an active "
+                                 "update of their field, %llu rect misses, %llu marked, %llu past the wait (xbrz2), %llu marked at an animated place, %llu ai jobs\n",
+                         static_cast<unsigned long long>(pc.updates), static_cast<unsigned long long>(pc.active),
+                         static_cast<unsigned long long>(m_picCand), static_cast<unsigned long long>(m_picDraws),
+                         static_cast<unsigned long long>(m_picNoUpdate), static_cast<unsigned long long>(m_picRectMiss),
+                         static_cast<unsigned long long>(m_picMarks), static_cast<unsigned long long>(m_picWaitOut),
+                         static_cast<unsigned long long>(m_picAnimated), static_cast<unsigned long long>(m_picJobs));
+            const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+            std::fprintf(stderr, "[gs] esrgan class: R1 %llu asks passed, %llu kept on xbrz2, %llu passed unmeasured (VU1 GPU draws only); "
+                                 "R5 %llu loads of the same bytes kept; %llu network copies replaced an xbrz2 one; %llu draws with a network "
+                                 "copy (%llu px); R1 measured %llu draws, %llu not (decided, enough, animated)\n",
+                         u(m_upR1Pass), u(m_upR1Fail), u(m_upR1LevelB), u(m_upSameUploads), u(m_upUpgrades), u(m_upClassAiDraws), u(m_upClassAiPx),
+                         u(m_upMagDraws), u(m_upMagSkipped));
+        }
         if (m_rtScale)
             std::fprintf(stderr, "[gs] native rt scale: %llu textures made at %ux (peak %.1f MB), %llu at 1x past the %zu MB budget, %llu draws read one\n",
                          static_cast<unsigned long long>(m_scaledMade), m_scale, m_scaledPeak / 1048576.0,
@@ -231,6 +886,49 @@ namespace toa::render
                          "%llu batches drawn again below the old height\n",
                          static_cast<unsigned long long>(m_growTargets), static_cast<unsigned long long>(m_growPages), m_scale,
                          static_cast<unsigned long long>(m_growStalePages), static_cast<unsigned long long>(m_growRedraws));
+        if (m_upscaler)
+        {
+            const TexUpscaleStats w = m_upscaler->stats();
+            const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+            std::fprintf(stderr, "[gs] native tex upscale: %s%s, %llu asked, %llu made (peak %.1f of %zu MB), %llu queue full, %llu dropped stale from the "
+                         "queue, %llu stale when done, queue max %zu jobs (%.1f MB), %llu failed, "
+                         "%llu past the budget; animated places %llu (changes: %llu new texels, %llu CLUT rewrites) + %llu (%llu other palettes); "
+                         "not asked: %llu from a target, %llu size, %llu drawn by the GS; "
+                         "worker %llu scaled (%llu texels, ms p50 %.2f p99 %.2f max %.2f), %llu cache hits (peak %.1f MB)\n",
+                         texUpscaleModeName(m_upscaler->mode()), texUpscaleHasXbrz() ? "" : " (xBRZ not built in: texels repeated)", u(m_upAsked),
+                         u(m_upMade), m_upPeak / 1048576.0, kUpBudget >> 20u, u(m_upFull), u(w.cancelled), u(m_upStale), w.queueMax, w.queueBytesMax / 1048576.0, u(m_upFailed), u(m_upBudgetOut),
+                         u(m_upAnimated), u(m_upTexelChanges), u(m_upClutRewrites), u(m_upAnimatedKinds), u(m_upOtherPalettes), u(m_upSkipped[0]), u(m_upSkipped[1]), u(m_upSkipped[2]), u(w.done), u(w.texelsIn),
+                         w.msP50, w.msP99, w.msMax, u(w.cacheHits), w.hostPeak / 1048576.0);
+            std::fprintf(stderr, "[gs] native tex upscale GS-thread time: %llu takes %.1f ms (max %.2f), %llu copies made, create + upload %.1f ms "
+                         "(max %.2f, %llu over 2 ms)\n",
+                         u(m_upTakeN), m_upTakeUs / 1000.0, m_upTakeMaxUs / 1000.0, u(m_upMade), m_upCreateUs / 1000.0, m_upCreateMaxUs / 1000.0, u(m_upCreateSlow));
+            {
+                const double fields = m_upFirstField == UINT64_MAX || m_field <= m_upFirstField ? 1.0 : static_cast<double>(m_field - m_upFirstField);
+                std::fprintf(stderr, "[gs] native tex upscale churn: over %.0f fields %.3f takes and %.3f results per field; results not used: %llu gone, "
+                             "%llu tag, %llu version, %llu state, %llu no texels, %llu past the budget, %llu create failed; %llu deferred by the "
+                             "upload cap; %llu asks of the same texture within 2 fields; %llu evictions (%.3f per field, %llu of copies used this or "
+                             "the last field), %llu copies made again after an eviction\n",
+                             fields, m_upTakeN / fields, m_upResults / fields, u(m_upRejGone), u(m_upRejTag), u(m_upRejVersion), u(m_upRejState),
+                             u(m_upFailed - m_upCreateFailed), u(m_upBudgetOut), u(m_upCreateFailed), u(m_upDeferred), u(m_upReask2), u(m_upEvicted),
+                             m_upEvicted / fields, u(m_upEvictedHot), u(m_upEvictRetaken));
+            }
+            std::fprintf(stderr, "[gs] native tex upscale draws: %llu with the copy (%llu px), 1x for anisotropic filtering %llu (%llu px), "
+                         "1x for REGION modes %llu (%llu px), 1x for the other wrap %llu (%llu px), 1x for HD text %llu (%llu px); "
+                         "item picture with the copy: %llu ai 4x (%llu px), %llu xbrz2 (%llu px); lazy ask: %llu places wanted a copy, %llu asks held; "
+                         "anisotropic copy: %llu draws (%llu px) through mip levels, %llu copies made with levels\n",
+                         u(m_upDraws), u(m_upPx), u(m_upAfDraws), u(m_upAfPx), u(m_upRegionDraws), u(m_upRegionPx), u(m_upWrapDraws), u(m_upWrapPx),
+                         u(m_upHdTextDraws), u(m_upHdTextPx), u(m_upAiDraws), u(m_upAiPx), u(m_upPicXbrzDraws), u(m_upPicXbrzPx), u(m_upLazyWanted), u(m_upLazyHeld),
+                         u(m_upAfCopyDraws), u(m_upAfCopyPx), u(m_upLevelsMade));
+        }
+        if (m_hdIcons)
+        {
+            const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+            std::fprintf(stderr, "[gs] native hd icons at %ux: %llu textures made (PS %llu, Xbox %llu, keys %llu), %llu icon-sized PSMT4 textures checked, "
+                         "%llu waited for a GPU read-back, %llu failed; %llu draws replaced (%llu px), %llu at 1x (REGION_REPEAT)\n",
+                         std::min(m_scale, 8u), u(m_hdIconMade[0] + m_hdIconMade[1] + m_hdIconMade[2]), u(m_hdIconMade[0]), u(m_hdIconMade[1]),
+                         u(m_hdIconMade[2]), u(m_hdIconChecked), u(m_hdIconStale), u(m_hdIconFailed), u(m_hdIconDraws), u(m_hdIconPx),
+                         u(m_hdIconRepeat));
+        }
         if (m_spriteCover)
             std::fprintf(stderr, "[gs] native sprite cover: %llu sprites drawn over their 1x pixels at %ux, %llu of them cover none (drawn empty), "
                          "%llu left as they are (Q 0); %llu triangles (halves of axis-aligned quads); %llu sprites and triangles cut into edge bands\n",
@@ -1882,8 +2580,12 @@ namespace toa::render
             m_bloomKey = bloomKey;
             m_bloomShape = shape;
             m_texture = st.prim.tme ? texture(st) : nullptr;
+            notePicture(st, m_texture);
             m_textureKeptScale = m_textureScale;
             m_textureKeptFromTarget = m_textureFromTarget;
+            m_textureKeptUp = m_textureUp;
+            m_textureKeptUpWrap = m_textureUpWrap;
+            m_textureKeptPlace = m_texturePlace;
             m_feedbackDrawn[0] = m_feedbackDrawn[1] = INT32_MAX;
             m_feedbackDrawn[2] = m_feedbackDrawn[3] = INT32_MIN;
             m_feedbackEpoch = m_writeEpoch;
@@ -1900,7 +2602,7 @@ namespace toa::render
                 Draw d;
                 d.vertices = again.data();
                 d.vertexCount = static_cast<uint32_t>(again.size());
-                issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, againPerspective, d);
+                issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, againPerspective, d, m_textureKeptUp, m_textureKeptUpWrap);
                 m_spillRow0 = m_spillRow1 = 0u;
                 m_box[0] = m_box[1] = INT32_MAX;
                 m_box[2] = m_box[3] = INT32_MIN;
@@ -1923,6 +2625,19 @@ namespace toa::render
             box[1] = std::min(box[1], static_cast<int32_t>(std::floor(y)));
             box[2] = std::max(box[2], static_cast<int32_t>(std::ceil(x)));
             box[3] = std::max(box[3], static_cast<int32_t>(std::ceil(y)));
+        }
+        if (m_picTex && m_texture == m_picTex && (sprite || triangle))
+        {
+            // esrgan: a sprite or a triangle of the picture-shaped texture (half of a quad spans the quad), as the GS got it.
+            float r[4] = {batch.vertices[0].x - ox, batch.vertices[0].y - oy, r[0], r[1]};
+            for (uint32_t i = 1; i < batch.vertexCount; ++i)
+            {
+                r[0] = std::min(r[0], batch.vertices[i].x - ox);
+                r[1] = std::min(r[1], batch.vertices[i].y - oy);
+                r[2] = std::max(r[2], batch.vertices[i].x - ox);
+                r[3] = std::max(r[3], batch.vertices[i].y - oy);
+            }
+            markPicture(r[0], r[1], r[2], r[3]);
         }
         m_box[0] = std::min(m_box[0], box[0]);
         m_box[1] = std::min(m_box[1], box[1]);
@@ -1976,6 +2691,15 @@ namespace toa::render
             else
                 m_vertices.push_back(o);
         };
+        // HD icons (setHdIcons, the draws issue() gives the icon art): the art is drawn at the targets' scale, so between the
+        // sprite's own edge and the GS's outermost sample it has detail no 1x texel shows. Their edge bands take S, T (U, V)
+        // along the line up to the sprite's own edges and hold them only past those: the GS's pixel there shows the whole
+        // texel its centre picks, and the art's part of that texel is inside the sprite. Held at the centre (the rule for
+        // 1x textures below) the art's first 0.5 pixel x the texels per pixel was never drawn: a flat cut on the left of an
+        // icon the game places half a pixel off (the camp menu's help bar draws its icons, two triangles each, at 1.2 texels per
+        // pixel). Sprites and covered triangles alike.
+        const bool hdIconArt = st.prim.tme && m_textureKeptUp && (m_textureKeptUpWrap & kUpHdIcon) != 0u && m_textureKeptScale <= 1u &&
+                               (c.clamp & 3u) != 3u && ((c.clamp >> 2) & 3u) != 3u;
         if (sprite)
         {
             // Two triangles; a sprite takes Z, colour and fog of its second vertex. Its texture coordinates go linearly
@@ -2000,7 +2724,7 @@ namespace toa::render
             v0.fog = v2.fog = v3.fog = v1.fog;
             const GSVertex &last = batch.vertices[1];
             float corner[4][4]; // sprite cover: x, s, y, t of v0, v2, v1, v3
-            float band[2][4][2]; // sprite cover: per axis the pieces' edges (position, coordinate), low to high
+            float band[2][6][2]; // sprite cover: per axis the pieces' edges (position, coordinate), low to high
             int bands[2] = {0, 0};
             bool covered = false;
             if (m_spriteCover)
@@ -2036,9 +2760,13 @@ namespace toa::render
                         const double lo = std::min(na, nb), hi = std::max(na, nb), first = lo + 0.5, lastc = hi - 0.5;
                         if (lo < hi)
                         {
-                            const double p[4] = {lo, first, lastc, hi}, q[4] = {first, first, lastc, lastc};
+                            // HD icon art: along the line up to the sprite's own edges el / eh (a point there when it lies in a band)
+                            const double el = std::min(a, b), eh = std::max(a, b);
+                            const double qlo = hdIconArt ? std::min(std::max(lo, el), first) : first;
+                            const double qhi = hdIconArt ? std::max(std::min(hi, eh), lastc) : lastc;
+                            const double p[6] = {lo, qlo, first, lastc, qhi, hi}, q[6] = {qlo, qlo, first, lastc, qhi, qhi};
                             int n = 0;
-                            for (int j = 0; j < 4; ++j)
+                            for (int j = 0; j < 6; ++j)
                             {
                                 if (n && static_cast<float>(p[j]) == band[axis][n - 1][0])
                                     continue;
@@ -2076,7 +2804,7 @@ namespace toa::render
             // pieces interpolate from different vertices, and with hi - lo a whole number the two bands' centres hold every
             // subpixel offset of the sprite, so every sample is then 0.05 texel or more from a texel edge (the GPU's
             // interpolation error is far below that); anything else keeps the bands.
-            bool sameTexels = covered && st.prim.tme && !st.linearFilter && m_textureScale == 1u && bands[0] >= 2 && bands[1] >= 2 && oneColour;
+            bool sameTexels = covered && st.prim.tme && !hdIconArt && !st.linearFilter && m_textureScale == 1u && bands[0] >= 2 && bands[1] >= 2 && oneColour;
             for (int axis = 0; axis < 2 && sameTexels; ++axis)
             {
                 const double unit = st.prim.fst ? 1.0 / 16.0 : static_cast<double>(1u << (axis ? st.context.tex0.th : st.context.tex0.tw));
@@ -2133,7 +2861,7 @@ namespace toa::render
         else
         {
             float corner[3][4]; // sprite cover: x, s, y, t of the three vertices
-            float piece[192][4]; // sprite cover with edge bands: x, s, y, t of the pieces' triangles (3 vertices each)
+            float piece[384][4]; // sprite cover with edge bands: x, s, y, t of the pieces' triangles (3 vertices each)
             int pieceVertices = 0;
             bool covered = false;
             if (m_spriteCover)
@@ -2186,12 +2914,18 @@ namespace toa::render
                             ++m_coverPlain; // S and T are not read: the moved triangle in one piece
                         else if (xl < xh && yl < yh && area2 != 0.0)
                         {
-                            double gx[4], gy[4];
+                            // the coordinates' clamp range per axis: the outermost centres, for HD icon art the triangle's own extent
+                            // within the bands (a cell edge there too)
+                            const double xo0 = std::min({x[0], x[1], x[2]}), xo1 = std::max({x[0], x[1], x[2]});
+                            const double yo0 = std::min({y[0], y[1], y[2]}), yo1 = std::max({y[0], y[1], y[2]});
+                            const double cxl = hdIconArt ? std::min(std::max(xl, xo0), xl + 0.5) : xl + 0.5, cxh = hdIconArt ? std::max(std::min(xh, xo1), xh - 0.5) : xh - 0.5;
+                            const double cyl = hdIconArt ? std::min(std::max(yl, yo0), yl + 0.5) : yl + 0.5, cyh = hdIconArt ? std::max(std::min(yh, yo1), yh - 0.5) : yh - 0.5;
+                            double gx[6], gy[6];
                             int nx = 0, ny = 0;
-                            for (double v : {xl, xl + 0.5, xh - 0.5, xh})
+                            for (double v : {xl, cxl, xl + 0.5, xh - 0.5, cxh, xh})
                                 if (!nx || v > gx[nx - 1])
                                     gx[nx++] = v;
-                            for (double v : {yl, yl + 0.5, yh - 0.5, yh})
+                            for (double v : {yl, cyl, yl + 0.5, yh - 0.5, cyh, yh})
                                 if (!ny || v > gy[ny - 1])
                                     gy[ny++] = v;
                             const auto inside = [&](double px, double py) // on an edge counts
@@ -2270,14 +3004,14 @@ namespace toa::render
                                         const Pt *f[3] = {&poly[0], &poly[k], &poly[k + 1]};
                                         if ((f[1]->x - f[0]->x) * (f[2]->y - f[0]->y) == (f[2]->x - f[0]->x) * (f[1]->y - f[0]->y))
                                             continue; // no area
-                                        if (pieceVertices + 3 > 192)
+                                        if (pieceVertices + 3 > 384)
                                         {
-                                            full = true; // cannot happen (9 cells, 7 corners each); the triangle goes out as rev2's
+                                            full = true; // cannot happen (25 cells, 7 corners each); the triangle goes out as rev2's
                                             break;
                                         }
                                         for (const Pt *p : f)
                                         {
-                                            const double px = std::clamp(p->x, xl + 0.5, xh - 0.5), py = std::clamp(p->y, yl + 0.5, yh - 0.5);
+                                            const double px = std::clamp(p->x, cxl, cxh), py = std::clamp(p->y, cyl, cyh);
                                             float *o = piece[pieceVertices++];
                                             o[0] = static_cast<float>(p->x);
                                             o[1] = static_cast<float>(s[0] + sa * (px - x[0]) + sb * (py - y[0]));
@@ -2397,11 +3131,17 @@ namespace toa::render
 
     const Texture *GSRenderer::texture(const GSDrawState &st)
     {
+        m_lastKey.clear(); // the bound texture's full key, set where a cached texture is hit (notePicture reads it)
         ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
         const GSTex0Reg &t = st.context.tex0;
         const uint32_t w = st.textureWidth, h = st.textureHeight;
         m_textureScale = 1u; // scale-native: the returned texture's CachedTexture::scale (1 on every other path)
         m_textureFromTarget = false;
+        m_textureUp = nullptr;
+        m_textureUpWrap = 0u;
+        m_texturePlace = 0u;
+        if (m_upscaler && (m_upscaler->ready() || !m_upWaiting.empty()))
+            upscaleTake();
         // prepareTexture's sources (n4-b b7: up to kTexelSources, in GS memory order).
         std::array<TexelSource, kTexelSources> parts{};
         uint32_t partCount = 0;
@@ -2505,6 +3245,25 @@ namespace toa::render
             sameParts = sameParts && had.id == parts[i].target->id && had.version == parts[i].target->version;
         }
         sameParts = sameParts && sameArea;
+        // esrgan R5: the same bytes loaded again into the texture's pages are not new texels: the slot (and its copy, its place's
+        // motion) stays, at the new version. Only pages the CPU copy holds (none drawn by the GS, none older than the GPU's).
+        uint64_t upHash = 0;
+        const bool upHashable = m_upscaler && m_upscaler->mode() == TexUpscaleMode::Esrgan && partCount == 0u && (pages & m_cpuStale).none() &&
+                                [&] {
+                                    for (uint32_t page = 0; page < 512u; ++page)
+                                        if (pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu)
+                                            return false;
+                                    return true;
+                                }();
+        if (known && sameParts && found->second.version != version && upHashable && found->second.upHash != 0u)
+        {
+            upHash = upPagesHash(m_memory.data(), pages);
+            if (upHash == found->second.upHash)
+            {
+                found->second.version = version;
+                ++m_upSameUploads;
+            }
+        }
         if (known && sameParts && found->second.version == version)
         {
             ++m_stats.textureHits;
@@ -2513,6 +3272,11 @@ namespace toa::render
             m_textureFromTarget = found->second.fromTarget;
             if (g_drawTrace.on)
                 traceTextureInfo(st, parts, partCount, wms, wmt, found->second.scale, true, false, false, 0u, found->second.storage, false);
+            m_lastKey = key;
+            if (m_upscaler)
+                upscaleHit(st, found->second, key, pages, partCount);
+            if (m_hdIcons)
+                hdIconCheck(st, found->second, pages, partCount);
             return found->second.texture.get();
         }
         // Stats::copyWhy: no texture yet / the source drew since / another area / GS memory newer.
@@ -2696,6 +3460,14 @@ namespace toa::render
             for (uint32_t page = 0; page < 512u && !slot.fromTarget; ++page)
                 slot.fromTarget = pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu;
         m_textureFromTarget = slot.fromTarget;
+        slot.upHash = upHashable ? (upHash ? upHash : upPagesHash(m_memory.data(), pages)) : 0u;
+        if (m_upscaler)
+            upscaleFilled(slot, known, key, t.cbp);
+        if (slot.hdIcon)
+            m_upRetired.push_back(std::move(slot.hdIcon)); // kept draws may still read it
+        slot.hdState = 0u;
+        if (m_hdIcons)
+            hdIconCheck(st, slot, pages, partCount);
         if (g_drawTrace.on)
             traceTextureInfo(st, parts, partCount, wms, wmt, slot.scale, false, gpu, decode && !gpu, bandCount, slot.storage, whole);
         return texture;
@@ -2927,6 +3699,12 @@ namespace toa::render
         m_heights.clear();
         m_textures.clear();
         m_textureBytes = 0;
+        m_upBytes = 0;
+        m_upWaiting.clear(); // results for slots that are gone
+        m_upMotion.clear();
+        if (m_upscaler)
+            m_upscaler->cancelAll();
+        m_textureUp = m_textureKeptUp = nullptr;
         m_haveState = false;
         m_texture = nullptr;
         m_feedback = false;
@@ -3038,6 +3816,13 @@ namespace toa::render
         close(EndOther);
         m_haveState = false; // its texture may go
         m_texture = nullptr;
+        m_textureKeptUp = nullptr;
+        m_upRetired.clear(); // the scope is closed: no kept draw reads them
+        m_upFieldBytes = m_upFieldPages = 0;
+        // Places not filled for kUpMotionFields fields are forgotten (an animated one is marked again if it changes again).
+        if (m_field % kUpAnimatedFields == 0u)
+            for (auto it = m_upMotion.begin(); it != m_upMotion.end();)
+                it = it->second.seen + kUpMotionFields < m_field ? m_upMotion.erase(it) : std::next(it);
         // Textures changed in place keep their key (texture()); unused ones go after kTextureFields fields, and one made
         // from a target that went at once (its key can never be found again).
         for (auto it = m_textures.begin(); it != m_textures.end();)
@@ -3048,6 +3833,9 @@ namespace toa::render
             if (c.used + kTextureFields < m_field || sourceGone)
             {
                 m_textureBytes -= c.bytes;
+                m_upBytes -= c.upBytes;
+                if (c.upState == 1u)
+                    m_upscaler->cancel(c.tag);
                 it = m_textures.erase(it);
             }
             else
@@ -3065,6 +3853,9 @@ namespace toa::render
                 if (m_textureBytes <= kTextureBudget / 4u * 3u)
                     break;
                 m_textureBytes -= it->second.bytes;
+                m_upBytes -= it->second.upBytes;
+                if (it->second.upState == 1u)
+                    m_upscaler->cancel(it->second.tag);
                 m_textures.erase(it);
             }
         }
@@ -3094,7 +3885,7 @@ namespace toa::render
         d.vertices = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
         d.vertexCount = static_cast<uint32_t>(count);
         m_batchKept = false;
-        issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, m_perspective, d);
+        issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, m_perspective, d, m_textureKeptUp, m_textureKeptUpWrap, m_textureKeptPlace);
         m_perspective = false;
         if (direct)
         {
@@ -3111,11 +3902,14 @@ namespace toa::render
         m_box[2] = m_box[3] = INT32_MIN;
     }
 
-    void GSRenderer::issue(const GSDrawState &st, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &d)
+    void GSRenderer::issue(const GSDrawState &st, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &d,
+                           const Texture *up, uint16_t upWrap, uint64_t place)
     {
         const GSContext &c = st.context;
         if ((st.prim.tme && !texture) || !open())
             return;
+        if (place && st.prim.tme)
+            noteMag(st, d, place); // esrgan R1
         m_emitSource = nullptr; // m_vertices is filled again for each primitive
         // The targets' GPU copies of the pages it draws on are now the newer ones (Z only when written). The scissor in
         // target rows (m_yOffset: a view inside the target).
@@ -3158,6 +3952,104 @@ namespace toa::render
         uint32_t flags = (m_swRounding && !flatColour) ? DrawFlag::SwRounding : 0u;
         if (st.prim.fge)
             flags |= DrawFlag::Fge;
+        bool upDrawn = false;
+        bool afCopyDraw = false; // PS2X_NATIVE_AF_COPY: the copy's levels take the anisotropic taps
+        // The draws the HD text block below flags (before its target / scaled / REGION checks), for tex-upscale's 1x choice.
+        const auto hdTextDraw = [&]() {
+            const bool tested = (c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u;
+            const bool flat = st.prim.type == GS_PRIM_SPRITE || st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN;
+            const uint32_t psm = c.tex0.psm;
+            const bool indexed = psm == GS_PSM_T4 || psm == GS_PSM_T8 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH || psm == GS_PSM_T8H;
+            return m_hdText && m_scale > 1u && flat && (st.prim.fst || !perspective) && c.tex0.tcc && (tested || st.prim.abe) && indexed;
+        };
+        // The anisotropic filter's draws that keep the 1x texture (3D bilinear triangles with perspective, a texture from GS memory).
+        const auto afKeeps1x = [&](bool triangle) {
+            return m_anisotropy > 1u && !st.prim.fst && st.linearFilter && triangle && perspective && !fromTarget;
+        };
+        if (place && st.prim.tme && !up && texScale <= 1u && !fromTarget && m_upLazy)
+        {
+            // esrgan's lazy ask: would this draw take a copy (the checks below, the wrap left to the copy's padding)?
+            const uint32_t wms = static_cast<uint32_t>(c.clamp & 3u), wmt = static_cast<uint32_t>((c.clamp >> 2) & 3u);
+            const bool triangle = st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN;
+            if (wms < 2u && wmt < 2u && !hdTextDraw() && (m_afCopyOn || !afKeeps1x(triangle)))
+                if (const auto it = m_upMotion.find(place); it != m_upMotion.end() && !it->second.wanted)
+                {
+                    it->second.wanted = true;
+                    ++m_upLazyWanted;
+                }
+        }
+        if (st.prim.tme && up && (upWrap & kUpHdIcon) != 0u && texScale <= 1u)
+        {
+            // HD icons: our art at the targets' scale in place of the texture (and of its upscaled copy, and before HD text),
+            // through the scaled sampler; REGION_REPEAT (no wrapScaled rule) keeps the 1x texture.
+            const uint64_t px = bx0 < bx1 && by0 < by1 ? static_cast<uint64_t>(bx1 - bx0) * static_cast<uint64_t>(by1 - by0) : 0u;
+            if ((c.clamp & 3u) == 3u || ((c.clamp >> 2) & 3u) == 3u)
+                ++m_hdIconRepeat;
+            else
+            {
+                texture = up;
+                texScale = (upWrap >> 2u) & 15u;
+                upDrawn = true;
+                ++m_hdIconDraws;
+                m_hdIconPx += px;
+            }
+        }
+        else if (st.prim.tme && up && texScale <= 1u)
+        {
+            // tex-upscale: the 2x copy through the scaled sampler, unless the draw needs the 1x texture: REGION_CLAMP /
+            // REGION_REPEAT (atlas cells; wrapScaled has no REGION_REPEAT), a wrap the copy was not padded for, or
+            // anisotropic filtering above 1x (it filters 1x textures only; limit 1 is HD text / cubic's GS_ANISO shaders,
+            // no AF taps). HD text's draws keep it too (PS2X_NATIVE_HD_TEXT wins over the copy; cubic does not), except
+            // the copy of a texture marked as the item picture (kUpPicture: the mark proves a picture, not text).
+            const uint32_t wms = static_cast<uint32_t>(c.clamp & 3u), wmt = static_cast<uint32_t>((c.clamp >> 2) & 3u);
+            const uint64_t px = bx0 < bx1 && by0 < by1 ? static_cast<uint64_t>(bx1 - bx0) * static_cast<uint64_t>(by1 - by0) : 0u;
+            const bool triangle = st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN;
+            if (wms >= 2u || wmt >= 2u)
+            {
+                ++m_upRegionDraws;
+                m_upRegionPx += px;
+            }
+            else if ((wms == 0u) != ((upWrap & kTexUpscaleWrapU) != 0u) || (wmt == 0u) != ((upWrap & kTexUpscaleWrapV) != 0u))
+            {
+                ++m_upWrapDraws;
+                m_upWrapPx += px;
+            }
+            else if (!fromTarget && (upWrap & kUpPicture) == 0u && hdTextDraw())
+            {
+                ++m_upHdTextDraws;
+                m_upHdTextPx += px;
+            }
+            else if (afKeeps1x(triangle) && !(m_afCopy != 0u && up->levels > 1u))
+            {
+                ++m_upAfDraws;
+                m_upAfPx += px;
+            }
+            else
+            {
+                if (afKeeps1x(triangle))
+                {
+                    afCopyDraw = true;
+                    ++m_upAfCopyDraws;
+                    m_upAfCopyPx += px;
+                }
+                texture = up;
+                texScale = (upWrap >> 2u) & 15u ? (upWrap >> 2u) & 15u : 2u;
+                upDrawn = true;
+                ++m_upDraws;
+                m_upPx += px;
+                if ((upWrap & kUpPicture) != 0u)
+                {
+                    const bool ai = (upWrap & kUpAi) != 0u;
+                    (ai ? m_upAiDraws : m_upPicXbrzDraws) += 1u;
+                    (ai ? m_upAiPx : m_upPicXbrzPx) += px;
+                }
+                else if ((upWrap & kUpAi) != 0u)
+                {
+                    ++m_upClassAiDraws;
+                    m_upClassAiPx += px;
+                }
+            }
+        }
         if (st.prim.tme)
         {
             d.texture = texture;
@@ -3173,11 +4065,11 @@ namespace toa::render
             k.texSize = st.textureWidth | (static_cast<uint32_t>(st.textureHeight) << 16);
             // scale-native: the scale texture() made it at (its slot's, 1 with the knob off), never guessed from its width.
             k.texScale = texScale;
-            m_scaledDraws += k.texScale > 1u ? 1u : 0u;
+            m_scaledDraws += k.texScale > 1u && !upDrawn ? 1u : 0u;
             // Anisotropic filtering: the bilinear triangles of 3D geometry (S, T, Q; not a sprite) with a texture from GS
             // memory, by state alone. A texture the GS drew (a target, a copy of one) keeps its filter, and so does one at
             // the targets' scale. The taps count by their alpha where it decides what is seen (alpha test, source alpha).
-            if (m_anisotropy && !st.prim.fst && st.linearFilter && texScale <= 1u &&
+            if (m_anisotropy && !st.prim.fst && st.linearFilter && (texScale <= 1u || afCopyDraw) &&
                 (st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN))
             {
                 const bool tested = (c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u;
@@ -3189,7 +4081,35 @@ namespace toa::render
                 else
                 {
                     flags |= (m_anisotropy << DrawFlag::AnisoShift) | (c.tex0.tcc && (tested || blended) ? DrawFlag::AnisoAlpha : 0u);
+                    if (afCopyDraw)
+                        flags |= DrawFlag::AnisoCopy | (m_afCopy == 2u ? DrawFlag::AnisoNearest : 0u);
                     ++m_anisoDraws;
+                }
+            }
+            // HD text / cubic: a texture from GS memory at 1x, not REGION, at a scale above 1 (Scale 1: never flagged).
+            if ((m_hdText || m_cubic) && m_scale > 1u)
+            {
+                const bool tested = (c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u;
+                // 2D: U/V, or S/T with one Q over the batch (the game's text and HUD are S/T triangles with one Q); a CLUT
+                // texture (the fonts are T4): a 2D draw of another format is counted, not flagged.
+                const bool flat = st.prim.type == GS_PRIM_SPRITE || st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN;
+                const bool candidate = m_hdText && flat && (st.prim.fst || !perspective) && c.tex0.tcc && (tested || st.prim.abe);
+                const uint32_t psm = c.tex0.psm;
+                const bool indexed = psm == GS_PSM_T4 || psm == GS_PSM_T8 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH || psm == GS_PSM_T8H;
+                const bool text = candidate && indexed;
+                m_hdTextOther += candidate && !indexed ? 1u : 0u;
+                if (fromTarget || texScale > 1u || (c.clamp & 2u) != 0u || (c.clamp & 8u) != 0u)
+                    m_filtersLeftOut += text || (m_cubic && st.linearFilter) ? 1u : 0u;
+                else if (text)
+                {
+                    flags |= DrawFlag::HdText;
+                    ++m_hdTextDraws;
+                    m_hdTextNearest += st.linearFilter ? 0u : 1u;
+                }
+                else if (m_cubic && st.linearFilter)
+                {
+                    flags |= DrawFlag::MagCubic;
+                    ++m_cubicDraws;
                 }
             }
             k.clampU = static_cast<uint32_t>((c.clamp >> 4) & 0x3FFu) | (static_cast<uint32_t>((c.clamp >> 14) & 0x3FFu) << 16);
@@ -3346,6 +4266,7 @@ namespace toa::render
         m_feedback = false;
         m_feedbackColor = false;
         const Texture *texture = st.prim.tme ? this->texture(st) : nullptr;
+        notePicture(st, texture);
         if (st.prim.tme && !texture)
             return;
         auto vu = m_device.createBuffer(vuMemory, 0x4000);
@@ -3369,7 +4290,7 @@ namespace toa::render
         m_box[3] = static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1;
         ++m_stats.vu1Runs;
         m_stats.vu1Triangles += itop >= 2 ? itop - 2 : 0;
-        issue(st, texture, m_textureScale, m_textureFromTarget, true, d); // the program's Q is 1 / w
+        issue(st, texture, m_textureScale, m_textureFromTarget, true, d, m_textureUp, m_textureUpWrap, m_texturePlace); // the program's Q is 1 / w
         m_box[0] = m_box[1] = INT32_MAX;
         m_box[2] = m_box[3] = INT32_MIN;
     }
@@ -3413,6 +4334,7 @@ namespace toa::render
         m_feedback = false;
         m_feedbackColor = false;
         const Texture *texture = st.prim.tme ? this->texture(st) : nullptr;
+        notePicture(st, texture);
         if (st.prim.tme && !texture)
             return 0u;
         // The windows (after bind / texture, which may have closed the frame): the frame's chunk, or a new one.
@@ -3504,7 +4426,7 @@ namespace toa::render
         m_stats.vu1Runs += drawn;
         for (uint32_t i = 0; i < drawn; ++i)
             m_stats.vu1Triangles += table[i][1] >= 2u ? table[i][1] - 2u : 0u;
-        issue(st, texture, m_textureScale, m_textureFromTarget, true, d);
+        issue(st, texture, m_textureScale, m_textureFromTarget, true, d, m_textureUp, m_textureUpWrap, m_texturePlace);
         m_box[0] = m_box[1] = INT32_MAX;
         m_box[2] = m_box[3] = INT32_MIN;
         return drawn;

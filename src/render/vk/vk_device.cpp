@@ -498,6 +498,8 @@ namespace toa::render
 
             std::string description() const override { return m_description; }
             std::unique_ptr<Texture> createTexture(uint32_t width, uint32_t height, const void *rgba, bool gpuWritten) override;
+            std::unique_ptr<Texture> createTextureLevels(uint32_t width, uint32_t height, uint32_t count, const void *const *levels) override;
+            bool textureLevelsSupported() const override { return true; }
             std::unique_ptr<Texture> createTarget(uint32_t width, uint32_t height, Format format, const void *initial) override;
             bool exactSupported() const override { return m_exactSupported; }
             std::unique_ptr<Buffer> createBuffer(const void *data, uint32_t bytes) override;
@@ -599,8 +601,12 @@ namespace toa::render
             bool gsMemoryMerge(const GsMemoryConstants &k); // GsMemoryOp::Merge (no image: binding 1 stays unwritten)
             void freeBuffer(GpuBuffer &b);
             std::unique_ptr<VkTexture> createImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                                                   VkImageAspectFlags aspect);
+                                                   VkImageAspectFlags aspect, uint32_t levels = 1u);
             bool upload(VkTexture &t, VkImageAspectFlags aspect, const void *data, size_t bytes, VkImageLayout finalLayout);
+            // RGBA8 texels of every level of `t` (level i at levels[i]), one staging span and one copy per level.
+            bool uploadLevels(VkTexture &t, const void *const *levels, VkImageLayout finalLayout);
+            // The sampled-image descriptor of a texture createTexture / createTextureLevels made.
+            bool describeSampled(VkTexture &t);
             void barrier(VkCommandBuffer cmd, VkTexture &t, VkImageAspectFlags aspect, VkImageLayout to);
             // m_cmd begun (a barrier after what it holds already, unless trackBarriers), then a rendering scope on the
             // frame's targets.
@@ -1244,9 +1250,10 @@ namespace toa::render
                     reinterpret_cast<PFN_vkGetInstanceProcAddr>(reinterpret_cast<void *>(GetProcAddress(m_library, "vkGetInstanceProcAddr")));
 #else
 #ifdef __APPLE__
-            // macOS: PS2X_VULKAN_LIBRARY, then the Vulkan loader, then MoltenVK itself (an ICD that exports
-            // vkGetInstanceProcAddr: no loader needed). Homebrew: brew install molten-vk.
-            const char *names[] = {std::getenv("PS2X_VULKAN_LIBRARY"), "libvulkan.1.dylib", "libMoltenVK.dylib",
+            // macOS: PS2X_VULKAN_LIBRARY, then the MoltenVK the release ships next to toa, then the Vulkan loader, then
+            // MoltenVK itself (an ICD that exports vkGetInstanceProcAddr: no loader needed). Homebrew: brew install molten-vk.
+            const char *names[] = {std::getenv("PS2X_VULKAN_LIBRARY"), "@executable_path/libMoltenVK.dylib", "libvulkan.1.dylib",
+                                   "libMoltenVK.dylib",
                                    "/opt/homebrew/lib/libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib"};
 #else
             const char *names[] = {std::getenv("PS2X_VULKAN_LIBRARY"), "libvulkan.so.1", "libvulkan.so"};
@@ -1886,16 +1893,17 @@ namespace toa::render
         }
 
         std::unique_ptr<VkTexture> VulkanDevice::createImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                                                             VkImageAspectFlags aspect)
+                                                             VkImageAspectFlags aspect, uint32_t levels)
         {
             auto t = std::make_unique<VkTexture>();
             t->width = width;
             t->height = height;
+            t->levels = std::max(levels, 1u);
             VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ici.imageType = VK_IMAGE_TYPE_2D;
             ici.format = format;
             ici.extent = {width, height, 1};
-            ici.mipLevels = 1;
+            ici.mipLevels = t->levels;
             ici.arrayLayers = 1;
             ici.samples = VK_SAMPLE_COUNT_1_BIT;
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1942,7 +1950,7 @@ namespace toa::render
             vci.image = t->image;
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = format;
-            vci.subresourceRange = {aspect, 0, 1, 0, 1};
+            vci.subresourceRange = {aspect, 0, t->levels, 0, 1};
             if ((r = vk.vkCreateImageView(m_device, &vci, nullptr, &t->view)) != VK_SUCCESS)
             {
                 fail("vkCreateImageView", r);
@@ -2416,7 +2424,7 @@ namespace toa::render
             b.newLayout = to;
             b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             b.image = t.image;
-            b.subresourceRange = {aspect, 0, 1, 0, 1};
+            b.subresourceRange = {aspect, 0, t.levels, 0, 1};
             VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
             di.imageMemoryBarrierCount = 1;
             di.pImageMemoryBarriers = &b;
@@ -2456,7 +2464,7 @@ namespace toa::render
                 b.newLayout = to;
                 b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 b.image = t.image;
-                b.subresourceRange = {u.aspect, 0, 1, 0, 1};
+                b.subresourceRange = {u.aspect, 0, t.levels, 0, 1};
                 t.layout = to;
             }
             VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -2713,6 +2721,45 @@ namespace toa::render
             return true;
         }
 
+        bool VulkanDevice::uploadLevels(VkTexture &t, const void *const *levels, VkImageLayout finalLayout)
+        {
+            ClassScope clsScope_(m_cls, NativeDeviceClasses::Upload); // R0c
+            size_t bytes = 0;
+            for (uint32_t i = 0; i < t.levels; ++i)
+                bytes += static_cast<size_t>(std::max(t.width >> i, 1u)) * std::max(t.height >> i, 1u) * 4u;
+            StageSpan staging;
+            if (!stage(bytes, WaitSite::StagingUpload, staging))
+                return false;
+            if (!m_uploadOpen)
+            {
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                const VkResult r = vk.vkBeginCommandBuffer(m_uploadCmd, &bi);
+                if (r != VK_SUCCESS)
+                    return fail("vkBeginCommandBuffer (uploads)", r); // the span stays with the flight
+                m_uploadOpen = true;
+            }
+            VkBufferImageCopy copies[16];
+            const uint32_t count = std::min(t.levels, 16u);
+            size_t at = 0;
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                const uint32_t w = std::max(t.width >> i, 1u), h = std::max(t.height >> i, 1u);
+                const size_t size = static_cast<size_t>(w) * h * 4u;
+                std::memcpy(static_cast<uint8_t *>(staging.mapped) + at, levels[i], size);
+                copies[i] = VkBufferImageCopy{};
+                copies[i].bufferOffset = staging.offset + at;
+                copies[i].imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1};
+                copies[i].imageExtent = {w, h, 1};
+                at += size;
+            }
+            flushStage(staging, bytes);
+            barrier(m_uploadCmd, t, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vk.vkCmdCopyBufferToImage(m_uploadCmd, staging.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, copies);
+            barrier(m_uploadCmd, t, VK_IMAGE_ASPECT_COLOR_BIT, finalLayout);
+            return true;
+        }
+
         VkDescriptorSet VulkanDevice::allocateSet()
         {
             ClassScope clsScope_(m_cls, NativeDeviceClasses::DescriptorSet); // R0c
@@ -2915,29 +2962,54 @@ namespace toa::render
             t->home = gpuWritten && trackBarriers() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             if (!upload(*t, VK_IMAGE_ASPECT_COLOR_BIT, rgba, static_cast<size_t>(width) * height * 4, t->home))
                 return nullptr;
+            if (!describeSampled(*t))
+                return nullptr;
+            return t;
+        }
+
+        std::unique_ptr<Texture> VulkanDevice::createTextureLevels(uint32_t width, uint32_t height, uint32_t count, const void *const *levels)
+        {
+            if (count <= 1u)
+                return createTexture(width, height, levels[0], false);
+            ClassScope clsScope_(m_cls, NativeDeviceClasses::CreateTexture); // R0c
+            uint32_t most = 1u; // a level of at least 1 x 1
+            while ((std::max(width, height) >> most) != 0u)
+                ++most;
+            auto t = createImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, std::min(count, most));
+            if (!t)
+                return nullptr;
+            t->home = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (!uploadLevels(*t, levels, t->home) || !describeSampled(*t))
+                return nullptr;
+            return t;
+        }
+
+        bool VulkanDevice::describeSampled(VkTexture &t)
+        {
             if (!m_freeSets.empty())
             {
-                t->set = m_freeSets.back();
+                t.set = m_freeSets.back();
                 m_freeSets.pop_back();
             }
             else
-                t->set = allocateSet();
-            if (!t->set)
-                return nullptr;
-            t->release = [this, base = std::move(t->release)](VkTexture &self)
+                t.set = allocateSet();
+            if (!t.set)
+                return false;
+            t.release = [this, base = std::move(t.release)](VkTexture &self)
             {
                 defer([this, set = self.set]
                       { m_freeSets.push_back(set); });
                 base(self);
             };
-            VkDescriptorImageInfo ii{VK_NULL_HANDLE, t->view, t->home};
+            VkDescriptorImageInfo ii{VK_NULL_HANDLE, t.view, t.home};
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = t->set;
+            w.dstSet = t.set;
             w.descriptorCount = 1;
             w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             w.pImageInfo = &ii;
             vk.vkUpdateDescriptorSets(m_device, 1, &w, 0, nullptr);
-            return t;
+            return true;
         }
 
         std::unique_ptr<Texture> VulkanDevice::createTarget(uint32_t width, uint32_t height, Format format, const void *initial)

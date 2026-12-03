@@ -297,6 +297,7 @@
 .chip .icon { width: 18px; height: 18px; }
 .chip--ok { color: var(--toa-success); }
 .chip--error { color: var(--md-sys-color-error); }
+.chip--look { color: var(--md-sys-color-tertiary); }
 
 /* A key on the keyboard, or a control on the gamepad, in a binding. */
 .cap {
@@ -337,9 +338,9 @@
 }
 .notice__title { font: var(--md-sys-typescale-title-small); }
 .notice--error { background: var(--md-sys-color-error-container); color: var(--md-sys-color-on-error-container); }
-.notice--warning { background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); }
-/* The tertiary red (Luke's hair) marks the warning; red containers stay for errors. */
-.notice--warning > .icon { color: var(--md-sys-color-tertiary); }
+.notice--warning { background: var(--md-sys-color-tertiary-container); color: var(--md-sys-color-on-tertiary-container); }
+/* The tertiary gold (the icon's ring) marks what needs a look; red stays for errors. */
+.notice--warning > .icon { color: var(--md-sys-color-on-tertiary-container); }
 .notice .button { margin: -4px -8px -4px 0; }
 
 /* ---- Dialog and snackbar ---------------------------------------------------------------------------------- */
@@ -461,3 +462,38 @@ select.select:disabled { opacity: 0.38; cursor: default; }
 .game-keys__row .cap { min-width: 40px; justify-content: center; }
 .game-keys__sub { margin: 16px 0 8px; font: var(--md-sys-typescale-label-large, 600 14px/20px var(--md-ref-typeface-plain)); color: var(--md-sys-color-on-surface-variant); }
 .game-keys__list--testing { color: var(--md-sys-color-on-surface-variant); }
+
+/* ---- Cut corners = chosen / active (the stone in the icon) ------------------------------------------------ */
+/* The chosen choice, the active rail item and the Play button. The fill and the state layer are clipped
+   pseudo-elements, so the element's own focus outline is never cut off. Everything else stays rounded. */
+@property --toa-cut { syntax: "<length>"; inherits: true; initial-value: 0px; }
+.button--hero,
+.group__item[aria-checked="true"] {
+  --toa-cut: 7px;
+  --toa-cut-fill: var(--md-sys-color-primary);
+  border-radius: 0;
+  background: transparent;
+}
+.button--hero { --toa-cut: 8px; transition: --toa-cut var(--md-sys-motion-duration-medium2) var(--md-sys-motion-spring-fast-spatial); }
+.button--hero:not(:disabled):hover { border-radius: 0; --toa-cut: 14px; }
+.button--hero:active:not(:disabled),
+.group__item[aria-checked="true"]:active:not(:disabled) { border-radius: 0; --toa-cut: 4px; }
+.button--hero:disabled { --toa-cut-fill: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent); background: transparent; }
+.button--hero::after,
+.group__item[aria-checked="true"]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  background: var(--toa-cut-fill);
+}
+.button--hero::before,
+.button--hero::after,
+.group__item[aria-checked="true"]::before,
+.group__item[aria-checked="true"]::after {
+  border-radius: 0;
+  clip-path: polygon(var(--toa-cut) 0, calc(100% - var(--toa-cut)) 0, 100% var(--toa-cut), 100% calc(100% - var(--toa-cut)),
+                     calc(100% - var(--toa-cut)) 100%, var(--toa-cut) 100%, 0 calc(100% - var(--toa-cut)), 0 var(--toa-cut));
+}
+
+@media (prefers-reduced-motion: reduce) { .button--hero { transition: none; } }

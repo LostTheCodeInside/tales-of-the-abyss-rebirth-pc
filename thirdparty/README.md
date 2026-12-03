@@ -9,6 +9,7 @@ in it means that port.
 | `pcsx2/` | PCSX2's GS (hardware renderer), `common/` and the libraries they use (fmt, imgui, cpuinfo, D3D12MA, xbyak, fast_float, WIL, xxhash) | [PCSX2/pcsx2](https://github.com/PCSX2/pcsx2) commit `2954ebe` (2026-10-11) | GPL-3.0 (`pcsx2/COPYING.GPLv3`); each library's license is in its folder |
 | `pcsx2-gs/` | ours: builds `pcsx2/` into `pcsx2gs.dll` with a C interface (`include/pcsx2gs_api.h`), the host stubs, the shaders/font and the shader cache. See `docs/GS_PCSX2.md` | this project | GPL-3.0 |
 | `directx-headers/` | `include/` of DirectX-Headers (`directx/d3d12.h` and friends, needed by PCSX2's DX12 code) | [microsoft/DirectX-Headers](https://github.com/microsoft/DirectX-Headers) commit `461ef51` | MIT (`directx-headers/LICENSE`) |
+| `xbrz/` | xBRZ 1.9 (2026-01-24) as released, the native renderer's texture upscaler (`PS2X_NATIVE_TEX_UPSCALE`) | [sourceforge.net/projects/xbrz](https://sourceforge.net/projects/xbrz/) `xBRZ_1.9.zip` | GPL-3.0 with the author's exception (`xbrz/License.txt`) |
 
 `pcsx2/` holds only the files the build compiles or includes: the sources listed in `pcsx2-gs/CMakeLists.txt` and
 the headers from Ninja's dependency log of a full build (`ninja -t deps`), plus the license files and the whole

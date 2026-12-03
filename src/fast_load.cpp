@@ -31,6 +31,7 @@
 // State is kept as guest facts, not host call frames (a guest wait unwinds the host stack).
 
 #include "fast_load.h"
+#include "render/gs_item_picture.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -465,7 +466,26 @@ namespace
             if (t >= kPictureHold) // also leaves a NaN alone
                 raiseTimer(rdram, object + 0xD4u, kPictureWait, 0u, "item picture");
         }
+        const bool update = ctx->pc == kPictureUpdate; // ctx->pc moves on in the call
         sub_00352790_0x352790(rdram, ctx, runtime);
+        // texture upscaling "esrgan": publish the picture for the native renderer (host reads only). +0x08 sprite, its
+        // quad's first and last corner at +0x40/+0x44 and +0x100/+0x104 (640x480 menu space), +0x104 of the object: shown.
+        if (update && object != 0u)
+        {
+            toa::render::ItemPicture p;
+            p.tick = runtime->memory().gs().vsyncTick.load(std::memory_order_relaxed);
+            const uint32_t sprite = read32(rdram, object + 0x08u);
+            p.active = read32(rdram, object + 0x104u) == 1u && sprite != 0u;
+            if (p.active)
+            {
+                const auto f = [&](uint32_t at) { const uint32_t b = read32(rdram, sprite + at); float v = 0.0f; std::memcpy(&v, &b, sizeof(v)); return v; };
+                p.x0 = f(0x40u);
+                p.y0 = f(0x44u);
+                p.x1 = f(0x100u);
+                p.y1 = f(0x104u);
+            }
+            toa::render::publishItemPicture(p);
+        }
     }
 
     void frameWait(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

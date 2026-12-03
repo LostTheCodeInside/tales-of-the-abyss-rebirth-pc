@@ -34,6 +34,7 @@
 #endif
 #if defined(TOA_NATIVE_RENDERER)
 #include "render/gs_native_backend.h"
+#include "render/gs_tex_prebake.h"
 #include "runtime/gs/gs_threaded_backend.h"
 #endif
 
@@ -52,6 +53,7 @@
 #include <future>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include <system_error>
@@ -117,6 +119,7 @@ namespace
     {
         std::cout << "usage: toa [--iso <image.iso>] [--disc <folder with " << kBootElf << ">]\n"
                   << "       toa --export-card <new.ps2>   (savedata/SLUS-21386 -> a PCSX2 memory card image)\n"
+                  << "       toa --prebake-textures [--iso <image.iso>] [--background]   (AI texture upscaling: the disc's textures into the texture cache ahead of play)\n"
                   << "Needs your own USA disc (SLUS-21386) and the files tools\\disc.py extract writes from it.\n";
     }
 
@@ -283,6 +286,30 @@ namespace
         const std::string nativeAniso = get("Display", "NativeAnisotropy");
         if (nativeAniso == "2" || nativeAniso == "4" || nativeAniso == "8" || nativeAniso == "16")
             setDefault("PS2X_NATIVE_ANISOTROPY", nativeAniso);
+        // Native (Vulkan) sharp text edges and bicubic magnification (own keys, default off; the environment wins).
+        if (get("Display", "NativeHdText") == "1")
+            setDefault("PS2X_NATIVE_HD_TEXT", "1");
+        if (get("Display", "NativeTexFilter") == "cubic")
+            setDefault("PS2X_NATIVE_TEX_FILTER", "cubic");
+        // Native (Vulkan) HD button icons (own key; the environment wins). With the native Vulkan renderer on by default (set in
+        // that group below; btn-hd-1130), "0" turns them off.
+        const std::string hdIcons = get("Display", "NativeHdIcons");
+        if (hdIcons == "0" || hdIcons == "1")
+            setDefault("PS2X_NATIVE_HD_ICONS", hdIcons);
+        // AI texture cache size cap in MB (texcache-size-1203, launcher Settings; default 2048 in gs_tex_upscale.cpp): a whole
+        // number 1024..65536, anything else is left out (one log line). Read by the game and by --prebake-textures.
+        if (const std::string cacheMb = get("Display", "NativeTexCacheMB"); !cacheMb.empty())
+        {
+            const bool digits = cacheMb.size() <= 5 && cacheMb[0] != '0' && cacheMb.find_first_not_of("0123456789") == std::string::npos;
+            if (digits && std::stoi(cacheMb) >= 1024 && std::stoi(cacheMb) <= 65536)
+                setDefault("PS2X_NATIVE_TEX_CACHE_MB", cacheMb);
+            else
+                std::fprintf(stderr, "[display] NativeTexCacheMB=%s is not a whole number from 1024 to 65536: left out\n", cacheMb.c_str());
+        }
+        // Native (Vulkan) texture upscaling (own key, default off; the environment wins).
+        const std::string texUpscale = get("Display", "NativeTexUpscale");
+        if (texUpscale == "xbrz2" || texUpscale == "hybrid2" || texUpscale == "esrgan")
+            setDefault("PS2X_NATIVE_TEX_UPSCALE", texUpscale);
         // Native (Vulkan): the window present shrinks the picture with Lanczos-3 ("Sharp scaling"). "1" sets it as before; with the
         // native Vulkan renderer it is on by default (sharp-default-1128, on the user's word; set in that group below; macOS too
         // since the Mac A/B of 11-28: about 0.02-0.03 ms GPU per present, no cost above the noise) and only "0" turns it off.
@@ -396,6 +423,8 @@ namespace
         if (renderer == "native-vk" && nativeChosen)
         {
             presentSharpDefault();
+            if (hdIcons != "0") // HD button icons (btn-hd-1130): on unless toa.ini says NativeHdIcons=0
+                setDefault("PS2X_NATIVE_HD_ICONS", "1");
             for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_NATIVE_MASKED_WRITE=1", "PS2X_NATIVE_CLUT_CPU=1",
                                      "PS2X_NATIVE_FAST_UPLOAD=1", "PS2X_NATIVE_PALETTE_CACHE=1", "PS2X_GS_WAKE_BATCH=1",
                                      "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1", "PS2X_NATIVE_SWAP_KEEP=1",
@@ -501,10 +530,13 @@ namespace
         // PS2X_GS_RENDERER=native-vk in the environment): only the knobs measured on the Mac (mac-knobs-1126, exe 803f183f,
         // Scale 3: the same picture as without them in 5 scenes, 2-5 points less CPU, the GS thread behind 37 times instead of
         // 195 at 120). RT_SCALE (changes the picture, no gain), the VU job pool and PRESENT_AT_VSYNC (slower there) and the
-        // > 60 group (wrong on a 60 Hz display) stay off. One knob per entry; the environment still wins. Sharp scaling as above.
+        // > 60 group (wrong on a 60 Hz display) stay off. One knob per entry; the environment still wins. Sharp scaling and HD
+        // button icons as above.
         else if (renderer.empty() && nativeChosen)
         {
             presentSharpDefault();
+            if (hdIcons != "0")
+                setDefault("PS2X_NATIVE_HD_ICONS", "1");
             for (const char *knob : {"PS2X_GS_WAKE_BATCH=1", "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1",
                                      "PS2X_NATIVE_SWAP_KEEP=1", "PS2X_GS_PACKET_LOCK=1"})
                 setKnob(knob);
@@ -594,6 +626,8 @@ int main(int argc, char *argv[])
 
     fs::path iso;
     fs::path disc;
+    bool prebake = false;
+    bool prebakeBackground = false;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -626,6 +660,14 @@ int main(int argc, char *argv[])
         {
             disc = argv[++i];
         }
+        else if (arg == "--prebake-textures")
+        {
+            prebake = true;
+        }
+        else if (arg == "--background")
+        {
+            prebakeBackground = true; // with --prebake-textures: the bake goes on after the launcher closed (pauses, tray)
+        }
         else if (arg == "--help" || arg == "-h")
         {
             printUsage();
@@ -644,6 +686,21 @@ int main(int argc, char *argv[])
     }
     const Ini settings = readIni(exeDir / "toa.ini");
     applySettings(settings);
+    // The network's pictures kept on disk (gs_tex_cache.h) in the player's data folder (PS2X_DATA_DIR, else next to the exe,
+    // as the shader cache), a folder the updater never touches; toa.ini [Display] NativeTexCache=0 turns it off.
+    const char *dataEnv = std::getenv("PS2X_DATA_DIR");
+    const fs::path dataDir = dataEnv && *dataEnv ? fs::path(dataEnv) : exeDir;
+    const auto displaySection = settings.find("Display");
+    const bool texCacheOff = displaySection != settings.end() && displaySection->second.count("NativeTexCache") &&
+                             displaySection->second.at("NativeTexCache") == "0";
+    const fs::path texCache = dataDir / "texcache";
+    // PS2X_NATIVE_TEX_UPSCALE=esrgan (from the environment or toa.ini): the network's weights next to the exe (the
+    // environment wins) and the cache folder; any other mode sets nothing.
+    if (const char *mode = std::getenv("PS2X_NATIVE_TEX_UPSCALE"); (mode && std::string(mode) == "esrgan") || prebake)
+    {
+        setDefault("PS2X_NATIVE_ESRGAN_WEIGHTS", (exeDir / "models" / "realesr-animevideov3.toaesr").string());
+        setDefault("PS2X_NATIVE_TEX_CACHE", texCacheOff ? std::string("0") : texCache.string());
+    }
 #if defined(TOA_LEVELB)
     toa_lbgpu::start(); // level B (PS2X_LEVELB): after the knob list above, before the game threads start
 #endif
@@ -677,6 +734,74 @@ int main(int argc, char *argv[])
     {
         iso = root.parent_path() / kDiscImage;
     }
+#if defined(TOA_NATIVE_RENDERER)
+    // toa.ini [Display] PrebakeWhilePlaying (default 1): the game bakes the disc's textures not on disk yet while it plays,
+    // with the GPU time the frames leave (gs_tex_upscale.h); PS2X_NATIVE_TEX_BAKE names the disc image or folder.
+    if (const char *mode = std::getenv("PS2X_NATIVE_TEX_UPSCALE"); !prebake && mode && std::string(mode) == "esrgan" && !texCacheOff)
+    {
+        const bool whilePlaying = !(displaySection != settings.end() && displaySection->second.count("PrebakeWhilePlaying") &&
+                                    displaySection->second.at("PrebakeWhilePlaying") == "0");
+        std::error_code bakeError;
+#ifdef __APPLE__
+        (void)whilePlaying; // no network on macOS (esrgan scales as xbrz2 there): nothing to bake
+        if (true)
+#else
+        if (!whilePlaying)
+#endif
+            setDefault("PS2X_NATIVE_TEX_BAKE", "0");
+        else if (!iso.empty() && fs::is_regular_file(iso, bakeError))
+            setDefault("PS2X_NATIVE_TEX_BAKE", iso.string());
+        else if (!disc.empty() && fs::is_directory(disc, bakeError))
+            setDefault("PS2X_NATIVE_TEX_BAKE", fs::path(disc).string());
+    }
+    if (prebake)
+    {
+        // The disc's textures at the scale the game will play at (toa.ini Scale, auto from the monitor as above), into the
+        // cache folder the game reads; the launcher runs this and shows its progress lines.
+        const char *cache = environment("PS2X_NATIVE_TEX_CACHE");
+        if (!cache || !*cache || std::string(cache) == "0")
+        {
+            std::cout << "prebake end result=error why=cache-off" << std::endl;
+            std::cerr << "error: the texture cache is off (toa.ini [Display] NativeTexCache=0 or PS2X_NATIVE_TEX_CACHE=0)\n";
+            return 1;
+        }
+        if (iso.empty() || !fs::is_regular_file(iso, error))
+        {
+            std::cout << "prebake end result=error why=no-disc" << std::endl;
+            std::cerr << "error: the disc image " << (iso.empty() ? std::string("(none)") : iso.string()) << " is not there; pass --iso <image.iso>\n";
+            return 1;
+        }
+        toa::render::PrebakeOptions options;
+        options.background = prebakeBackground;
+        options.iso = iso.string();
+        options.cache = cache;
+        if (const char *weights = environment("PS2X_NATIVE_ESRGAN_WEIGHTS"))
+            options.weights = weights;
+        const char *scale = environment("PS2X_GS_SCALE");
+        options.scale = static_cast<uint32_t>(scale && *scale ? std::strtoul(scale, nullptr, 10) : 1u);
+        if (const char *cap = environment("PS2X_NATIVE_TEX_CACHE_MB"); cap && *cap)
+        {
+            char *end = nullptr;
+            const unsigned long long mb = std::strtoull(cap, &end, 10);
+            if (end && *end == '\0' && mb >= 1u && mb <= 65536u)
+                options.capBytes = mb << 20u;
+        }
+        return toa::render::prebakeTextures(options);
+    }
+    // A running game ends a bake (gs_tex_prebake.h): the lock is held for the whole run where the cache folder is.
+    // The folder is the one a bake would use: PS2X_NATIVE_TEX_CACHE when set (set above for esrgan), else <data>/texcache.
+    static std::optional<toa::render::TexCacheGameLock> texCacheGameLock;
+    const char *lockEnv = std::getenv("PS2X_NATIVE_TEX_CACHE");
+    const fs::path lockFolder = lockEnv && *lockEnv ? fs::path(lockEnv) : texCache;
+    if (!texCacheOff && lockFolder != "0" && fs::is_directory(lockFolder, error))
+        texCacheGameLock.emplace(lockFolder.string());
+#else
+    if (prebake)
+    {
+        std::cerr << "error: --prebake-textures needs the native renderer\n";
+        return 2;
+    }
+#endif
     if (disc.empty() || !fs::exists(disc / kBootElf, error))
     {
         std::cerr << "error: " << kBootElf << " not found" << (disc.empty() ? "" : " in " + disc.string())

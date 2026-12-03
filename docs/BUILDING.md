@@ -91,6 +91,23 @@ On six cores of a Ryzen 9 9950X the whole build takes about 7 minutes (MSVC on a
 the result runs faster: the manor's garden at about 205 M EE cycles a second against 81 M with MSVC (alternating
 runs from the same save state), with the same VU1 checks passing (`PS2X_VU1_NATIVE_VERIFY`, `PS2X_VU1_VARIANT_VERIFY`).
 
+### The Linux game and launcher
+
+The Linux build compiles the game natively with the same LLVM release (`cmake/toolchain-linux-clang.cmake`,
+`-DTOA_TOOLS_ONLY=OFF`). For a release that starts on other distributions, build against an Ubuntu 22.04 sysroot
+(glibc 2.35) made with docker, with the launcher (GTK 3 + webkit2gtk-4.1) included:
+
+```sh
+sh tools/linux_sysroot.sh                      # build/sysroot-jammy (about 1.3 GB); elsewhere: set TOA_JAMMY_SYSROOT
+cmake -S . -B build/linux-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DTOA_TOOLS_ONLY=OFF -DTOA_LINUX_LAUNCHER=ON \
+      -DCMAKE_TOOLCHAIN_FILE=cmake/toolchain-linux-jammy.cmake
+cmake --build build/linux-release --target toa toa_launcher
+bash tools/package_release_linux.sh --version <x.y.z> --build build/linux-release --docs <dir> --source <url>
+```
+
+The package script strips the programs and refuses one that needs a newer glibc than 2.35, the shared libstdc++, a
+library outside its list or a path of the build machine.
+
 ### VU1 microprograms
 
 The game draws through VU1 microprograms, which the runtime interprets unless they were compiled ahead of time

@@ -78,7 +78,7 @@ async function loadEntries() {
   }
 }
 
-function renderEntry(entry) {
+export function renderEntry(entry) {
   const parts = [];
   let list = null;
   for (const block of entry.blocks) {

@@ -34,6 +34,8 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -100,6 +102,18 @@ namespace
         std::string capturePath;
         std::string e2ePath; // test hook: TOA_LAUNCHER_E2E=<script.js>, its result to TOA_LAUNCHER_E2E_OUT
         int lockFd = -1;
+        // The game's files taken from the disc image into disc/ (extractDiscFiles on a worker thread, as launcher.cpp).
+        struct Extraction
+        {
+            bool running = false;
+            int done = 0; // files finished
+            int total = 0;
+            std::string name;  // the file being written
+            std::string error; // of the last run; empty when it worked or none ran
+            fs::path iso;      // the image of the last run
+        };
+        std::mutex extractMutex;
+        Extraction extraction;
     };
     App g;
 
@@ -315,6 +329,16 @@ namespace
         status.set("iso", utf8(iso.path)).set("source", iso.source);
         status.set("gameExe", fileInfo(gameExe()).exists);
         status.set("discFolder", utf8(discFolder()));
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            const App::Extraction &run = g.extraction;
+            status.set("extract", Value::object()
+                                      .set("running", run.running)
+                                      .set("done", run.done)
+                                      .set("total", run.total)
+                                      .set("name", run.name)
+                                      .set("error", run.error));
+        }
         if (iso.path.empty())
         {
             status.set("exists", false).set("ok", false).set("error", "No disc image chosen.");
@@ -326,6 +350,78 @@ namespace
         if (error.empty() && disc.serial != kSerial)
             error = "This is " + disc.serial + ". The port runs the USA release, SLUS-21386.";
         status.set("ok", error.empty()).set("error", error);
+        return status;
+    }
+
+    // An event for the page from a worker thread: posted on the main queue, where the web view lives.
+    void emitFromWorker(const char *event, Value data)
+    {
+        Value message = Value::object();
+        message.set("event", event).set("data", std::move(data));
+        auto text = std::make_shared<std::string>(json::dump(message));
+        onMain(^{ postToPage(*text); });
+    }
+
+    void extractProgress(void *, int index, int count, const char *name)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            g.extraction.done = index;
+            g.extraction.total = count;
+            g.extraction.name = name;
+        }
+        emitFromWorker("discExtract", Value::object().set("running", true).set("done", index).set("total", count).set("name", name));
+    }
+
+    // The game's files come from the player's own image, as in launcher.cpp: when the chosen image is the USA disc and
+    // no disc/ folder is found, they are written to disc/ in the data root on a worker thread (the page shows file n of
+    // 11, then Game files). A failed run is not repeated for the same image unless `retry` (a new image, or Try again).
+    bool startExtraction(const Value &status, bool retry)
+    {
+        if (!status["ok"].boolean() || !status["discFolder"].string().empty())
+            return false;
+        const fs::path iso = pathFromUtf8(status["iso"].string());
+        {
+            std::lock_guard<std::mutex> lock(g.extractMutex);
+            App::Extraction &run = g.extraction;
+            if (run.running || (!retry && !run.error.empty() && run.iso == iso))
+                return false;
+            run = {};
+            run.running = true;
+            run.total = static_cast<int>(std::size(kRetailFiles));
+            run.iso = iso;
+        }
+        const fs::path out = g.exeDir / "disc";
+        std::thread([iso, out]
+        {
+            ExtractResult result;
+            try
+            {
+                result = extractDiscFiles(iso, out, kRetailFiles, std::size(kRetailFiles), extractProgress);
+            }
+            catch (const std::exception &e)
+            {
+                result.ok = false;
+                result.error = std::string("The game's files could not be extracted: ") + e.what();
+            }
+            {
+                std::lock_guard<std::mutex> lock(g.extractMutex);
+                g.extraction.running = false;
+                g.extraction.done = result.ok ? g.extraction.total : g.extraction.done;
+                g.extraction.name.clear();
+                g.extraction.error = result.ok ? std::string() : result.error;
+            }
+            emitFromWorker("discExtract", Value::object().set("running", false).set("ok", result.ok).set("error", result.error));
+        }).detach();
+        return true;
+    }
+
+    // discStatus, after starting the extraction when it is due (so the reply already says it runs).
+    Value discStatusChecked(const config::Loaded &ini, bool retry = false)
+    {
+        Value status = discStatus(ini);
+        if (startExtraction(status, retry))
+            status = discStatus(ini);
         return status;
     }
 
@@ -439,7 +535,7 @@ namespace
         init.set("rejected", std::move(rejected)).set("iniError", ini.error);
         init.set("overrides", std::move(overrides));
         init.set("display", displayJson());
-        init.set("disc", discStatus(ini)).set("states", statesJson());
+        init.set("disc", discStatusChecked(ini)).set("states", statesJson());
         init.set("running", gameRunning()).set("art", artJson());
         init.set("lastRun", g.lastRun);
         if (!g.capturePath.empty() || !g.e2ePath.empty())
@@ -463,7 +559,7 @@ namespace
         if (error.empty() && !config::save(iniPath(), {{"Game", "Iso", utf8(path)}}, error))
             error = "toa.ini could not be written: " + error;
         result.set("accepted", error.empty()).set("error", error).set("path", utf8(path));
-        result.set("disc", discStatus(config::load(iniPath())));
+        result.set("disc", discStatusChecked(config::load(iniPath()), error.empty()));
         return result;
     }
 
@@ -957,7 +1053,10 @@ namespace
         reply(id, useIso(*path));
     }
 
-    void cmdDisc(double id, const Value &) { reply(id, discStatus(config::load(iniPath()))); }
+    void cmdDisc(double id, const Value &args)
+    {
+        reply(id, discStatusChecked(config::load(iniPath()), args["retry"].boolean()));
+    }
 
     void cmdPlay(double id, const Value &args)
     {
@@ -971,7 +1070,13 @@ namespace
         }
         if (disc["discFolder"].string().empty())
         {
-            fail(id, "The game's files (disc/SLUS_213.86) were not found. Run: python3 tools/disc.py extract <image.iso> disc");
+            const Value &extract = disc["extract"];
+            if (extract["running"].boolean())
+                fail(id, "The game's files are still being copied from the disc image.");
+            else if (!extract["error"].string().empty())
+                fail(id, "The game's files are missing: " + extract["error"].string());
+            else
+                fail(id, "The game's files are missing: choose your disc image on the Play page.");
             return;
         }
         if (!startGame(args["resume"].boolean(), args["state"].string(), error))
@@ -984,7 +1089,8 @@ namespace
         [g.window miniaturize:nil];
     }
 
-    // SIGTERM to the toa this launcher spawned (its pid only), SIGKILL when it is still there 3 s later.
+    // SIGTERM to the toa this launcher spawned (its pid only): toa closes as from its window (the memory cards commit,
+    // ps2_host_backend.cpp gives itself 15 s). SIGKILL only when it is still there 16 s later.
     void cmdStop(double id, const Value &)
     {
         if (!gameRunning())
@@ -1002,7 +1108,7 @@ namespace
         }
         // pid is reaped only in onGameExited on this same main queue, which also clears g.game.pid first; so while
         // g.game.pid == pid it is still this child (a zombie at worst), never a reused number.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             if (g.game.pid == pid)
                 ::kill(pid, SIGKILL);
         });
@@ -1741,7 +1847,8 @@ namespace
         if (bundle.find("/AppTranslocation/") != std::string::npos)
         {
             error = "macOS runs this copy from a temporary folder (App Translocation), away from the game's files. "
-                    "Move Tales of the Abyss.app with the Finder (into the game folder, next to toa), then open it again.";
+                    "Quit, then in Terminal run once: xattr -dr com.apple.quarantine <the game folder>, "
+                    "and open Tales of the Abyss.app again.";
             return {};
         }
         return fs::path(bundle).parent_path();

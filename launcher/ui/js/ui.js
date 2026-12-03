@@ -2,11 +2,14 @@
 
 // h('button', {class: 'button', onclick: fn}, 'Text', child): attributes starting with "on" become listeners;
 // text goes in as text, never as HTML.
-// What the page calls the game and its folders: toa.exe and backslashes on Windows, toa and slashes on macOS
-// (init.platform from the host; Windows sends none). pcsx2: whether PCSX2 GS exists there (the Renderer row).
-export const host = { game: 'toa.exe', sep: '\\', webview: 'WebView2 ', art: 'https://art.toa-launcher.example/', pcsx2: true };
+// What the page calls the game and its folders: toa.exe and backslashes on Windows, toa and slashes on macOS and
+// Linux (init.platform from the host; Windows sends none). pcsx2: whether PCSX2 GS exists there (the Renderer row).
+// backgroundBake: the bake can go on after the launcher closes (Windows; the others bake while the launcher is open).
+// esrgan: the AI texture network (not on macOS or Linux: no AI choice there).
+export const host = { game: 'toa.exe', sep: '\\', webview: 'WebView2 ', art: 'https://art.toa-launcher.example/', pcsx2: true, backgroundBake: true, esrgan: true };
 export function setHost(platform) {
-  if (platform === 'macos') Object.assign(host, { game: 'toa', sep: '/', webview: '', art: 'toa-app://art/', pcsx2: false });
+  if (platform === 'macos' || platform === 'linux') Object.assign(host, { game: 'toa', sep: '/', webview: '', art: 'toa-app://art/', pcsx2: false, backgroundBake: false, esrgan: false });
+  else if (platform) host.backgroundBake = false;
 }
 
 export function h(tag, attributes = {}, ...children) {

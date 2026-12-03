@@ -862,10 +862,15 @@ void Interpolator::SplitTail()
 Interpolator::Segment Interpolator::TakeSegment()
 {
     Segment seg;
-    seg.bytes.swap(m_spare.bytes);
-    seg.writes.swap(m_spare.writes);
-    seg.verts.swap(m_spare.verts);
-    seg.prims.swap(m_spare.prims);
+    if (!m_spare.empty())
+    {
+        Segment &spare = m_spare.back();
+        seg.bytes.swap(spare.bytes);
+        seg.writes.swap(spare.writes);
+        seg.verts.swap(spare.verts);
+        seg.prims.swap(spare.prims);
+        m_spare.pop_back();
+    }
     seg.bytes.clear();
     seg.writes.clear();
     seg.verts.clear();
@@ -875,15 +880,29 @@ Interpolator::Segment Interpolator::TakeSegment()
 
 void Interpolator::GiveSegment(Segment &&seg)
 {
-    // Keeps the larger buffer of each kind (one segment's worth: bounded).
-    if (seg.bytes.capacity() > m_spare.bytes.capacity())
-        m_spare.bytes.swap(seg.bytes);
-    if (seg.writes.capacity() > m_spare.writes.capacity())
-        m_spare.writes.swap(seg.writes);
-    if (seg.verts.capacity() > m_spare.verts.capacity())
-        m_spare.verts.swap(seg.verts);
-    if (seg.prims.capacity() > m_spare.prims.capacity())
-        m_spare.prims.swap(seg.prims);
+    // Keeps the buffers of up to kSpareSegments segments (bounded); past that, the larger buffer of each kind in the
+    // last spare. A flush or a passthrough hands back every held segment, so the next ones start with room and do not
+    // grow (reallocate and copy) again.
+    if (seg.bytes.capacity() == 0u && seg.writes.capacity() == 0u && seg.verts.capacity() == 0u && seg.prims.capacity() == 0u)
+        return;
+    if (m_spare.size() < kSpareSegments)
+    {
+        Segment &spare = m_spare.emplace_back();
+        spare.bytes.swap(seg.bytes);
+        spare.writes.swap(seg.writes);
+        spare.verts.swap(seg.verts);
+        spare.prims.swap(seg.prims);
+        return;
+    }
+    Segment &spare = m_spare.back();
+    if (seg.bytes.capacity() > spare.bytes.capacity())
+        spare.bytes.swap(seg.bytes);
+    if (seg.writes.capacity() > spare.writes.capacity())
+        spare.writes.swap(seg.writes);
+    if (seg.verts.capacity() > spare.verts.capacity())
+        spare.verts.swap(seg.verts);
+    if (seg.prims.capacity() > spare.prims.capacity())
+        spare.prims.swap(seg.prims);
 }
 
 void Interpolator::Emit(Segment &seg, bool real)
@@ -901,8 +920,10 @@ void Interpolator::Flush()
     for (Segment &seg : m_held)
         Emit(seg, true);
     const int32_t buffer = m_held.back().buffer;
+    for (Segment &seg : m_held)
+        GiveSegment(std::move(seg));
     m_held.clear();
-    m_held.emplace_back();
+    m_held.push_back(TakeSegment());
     m_held.back().buffer = buffer;
     m_held.back().continuation = true;
     StartSegment(false);
@@ -916,6 +937,7 @@ void Interpolator::EmitHeldBefore(size_t index)
     {
         Emit(m_held[i], true);
         ++m_totals.passthrough;
+        GiveSegment(std::move(m_held[i]));
     }
     m_held.erase(m_held.begin(), m_held.begin() + static_cast<std::ptrdiff_t>(index));
 }

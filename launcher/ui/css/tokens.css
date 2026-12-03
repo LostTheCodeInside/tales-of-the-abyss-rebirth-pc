@@ -1,8 +1,9 @@
-/* Material 3 tokens of the launcher. Colours: Material Color Utilities, SchemeFidelity from the seed #70C8C0, the
-   seafoam of the PS2 cover's fonon light (the primary container is that colour), light and dark; the tertiary
-   palette is the red of Luke's hair (#C8402D), for small accents only. The face-button and success colours are
-   PlayStation's and a green, harmonized towards the seed. Every text pair the page uses meets WCAG AA (4.5:1).
-   The window's title bar uses surface and on-surface too (launcher.cpp kSurfaceLight / kSurfaceDark). */
+/* Material 3 tokens of the launcher, taken from its icon: paper surfaces (light) or the icon's night violet (dark),
+   ink-violet text, the facet teal (primary) for what you press or chose, the ring's gold (tertiary) for what is new or
+   needs a look, red (error) for errors only. Flat colours. The side rail always takes the night roles (the dark block
+   also matches .rail). The face-button and success colours are PlayStation's and a green. Every text pair the page
+   uses meets WCAG AA (4.5:1). The window's title bar uses surface and on-surface too (launcher.cpp kSurfaceLight /
+   kSurfaceDark). */
 
 :root {
   --md-ref-typeface-brand: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
@@ -10,6 +11,8 @@
   --md-ref-typeface-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
 
   /* Type scale (M3) */
+  --md-sys-typescale-display-large: 700 57px/60px var(--md-ref-typeface-brand); /* the Play title (two tight lines) */
+  --md-sys-typescale-display-medium: 700 45px/52px var(--md-ref-typeface-brand); /* every other page title */
   --md-sys-typescale-display-small: 600 36px/44px var(--md-ref-typeface-brand);
   --md-sys-typescale-headline-small: 600 24px/32px var(--md-ref-typeface-brand);
   --md-sys-typescale-title-large: 600 22px/28px var(--md-ref-typeface-brand);
@@ -50,35 +53,37 @@
   color-scheme: light;
   --md-sys-color-primary: #006a64;
   --md-sys-color-on-primary: #ffffff;
-  --md-sys-color-primary-container: #70c8c0;
-  --md-sys-color-on-primary-container: #00534e;
-  --md-sys-color-secondary: #456461;
+  --md-sys-color-primary-container: #9df2e9;
+  --md-sys-color-on-primary-container: #00201e;
+  --md-sys-color-secondary: #4a6360;
   --md-sys-color-on-secondary: #ffffff;
-  --md-sys-color-secondary-container: #c4e7e2;
-  --md-sys-color-on-secondary-container: #496865;
-  --md-sys-color-tertiary: #af2e1e;
+  --md-sys-color-secondary-container: #cce8e4;
+  --md-sys-color-on-secondary-container: #05201e;
+  --md-sys-color-tertiary: #795900;
   --md-sys-color-on-tertiary: #ffffff;
-  --md-sys-color-tertiary-container: #ffa090;
-  --md-sys-color-on-tertiary-container: #91180a;
+  --md-sys-color-tertiary-container: #ffdea3;
+  --md-sys-color-on-tertiary-container: #261900;
   --md-sys-color-error: #ba1a1a;
   --md-sys-color-on-error: #ffffff;
   --md-sys-color-error-container: #ffdad6;
-  --md-sys-color-on-error-container: #93000a;
-  --md-sys-color-surface: #f6faf8;
-  --md-sys-color-on-surface: #181c1c;
-  --md-sys-color-on-surface-variant: #3e4947;
-  --md-sys-color-surface-dim: #d7dbd9;
-  --md-sys-color-surface-bright: #f6faf8;
+  --md-sys-color-on-error-container: #410002;
+  --md-sys-color-surface: #fcf9f3;
+  --md-sys-color-on-surface: #1d1a24;
+  --md-sys-color-on-surface-variant: #4a4553;
+  --md-sys-color-surface-dim: #dddad4;
+  --md-sys-color-surface-bright: #fcf9f3;
   --md-sys-color-surface-container-lowest: #ffffff;
-  --md-sys-color-surface-container-low: #f1f4f3;
-  --md-sys-color-surface-container: #ebefed;
-  --md-sys-color-surface-container-high: #e5e9e7;
-  --md-sys-color-surface-container-highest: #dfe3e2;
-  --md-sys-color-outline: #6e7978;
-  --md-sys-color-outline-variant: #bdc9c7;
-  --md-sys-color-inverse-surface: #2d3130;
-  --md-sys-color-inverse-on-surface: #eef1f0;
-  --md-sys-color-inverse-primary: #7ed6cd;
+  --md-sys-color-surface-container-low: #f6f3ed;
+  --md-sys-color-surface-container: #f1eee8;
+  --md-sys-color-surface-container-high: #ebe8e2;
+  --md-sys-color-surface-container-highest: #e5e2dc;
+  --md-sys-color-outline: #7b7585;
+  --md-sys-color-outline-variant: #ccc5d3;
+  --md-sys-color-inverse-surface: #322f3a;
+  --md-sys-color-inverse-on-surface: #f5eff9;
+  --md-sys-color-inverse-primary: #82d5cc;
+  --md-sys-color-primary-fixed-dim: #82d5cc;
+  --toa-disc-label: var(--md-sys-color-primary-fixed-dim); /* the icon's lit facet, not the bright container */
   --md-sys-color-scrim: #000000;
   --md-sys-color-shadow: #000000;
   --toa-face-triangle: #006b5a;
@@ -88,39 +93,42 @@
   --toa-success: #006c4f;
 }
 
-:root[data-theme="dark"] {
+:root[data-theme="dark"],
+:root .rail {
   color-scheme: dark;
-  --md-sys-color-primary: #8ce4dc;
-  --md-sys-color-on-primary: #003734;
-  --md-sys-color-primary-container: #70c8c0;
-  --md-sys-color-on-primary-container: #00534e;
-  --md-sys-color-secondary: #accdc9;
-  --md-sys-color-on-secondary: #163533;
-  --md-sys-color-secondary-container: #2d4c49;
-  --md-sys-color-on-secondary-container: #9bbcb7;
-  --md-sys-color-tertiary: #ffc8be;
-  --md-sys-color-on-tertiary: #670400;
-  --md-sys-color-tertiary-container: #ffa090;
-  --md-sys-color-on-tertiary-container: #91180a;
+  --md-sys-color-primary: #82d5cc;
+  --md-sys-color-on-primary: #003733;
+  --md-sys-color-primary-container: #00504b;
+  --md-sys-color-on-primary-container: #9ef2e8;
+  --md-sys-color-secondary: #b1ccc8;
+  --md-sys-color-on-secondary: #1c3532;
+  --md-sys-color-secondary-container: #334b48;
+  --md-sys-color-on-secondary-container: #cce8e4;
+  --md-sys-color-tertiary: #d6aa54;
+  --md-sys-color-on-tertiary: #3f2e00;
+  --md-sys-color-tertiary-container: #5b4300;
+  --md-sys-color-on-tertiary-container: #ffdea3;
   --md-sys-color-error: #ffb4ab;
   --md-sys-color-on-error: #690005;
   --md-sys-color-error-container: #93000a;
   --md-sys-color-on-error-container: #ffdad6;
-  --md-sys-color-surface: #101414;
-  --md-sys-color-on-surface: #dfe3e2;
-  --md-sys-color-on-surface-variant: #bdc9c7;
-  --md-sys-color-surface-dim: #101414;
-  --md-sys-color-surface-bright: #363a39;
-  --md-sys-color-surface-container-lowest: #0b0f0e;
-  --md-sys-color-surface-container-low: #181c1c;
-  --md-sys-color-surface-container: #1c2020;
-  --md-sys-color-surface-container-high: #262b2a;
-  --md-sys-color-surface-container-highest: #313635;
-  --md-sys-color-outline: #889391;
-  --md-sys-color-outline-variant: #3e4947;
-  --md-sys-color-inverse-surface: #dfe3e2;
-  --md-sys-color-inverse-on-surface: #2d3130;
+  --md-sys-color-surface: #14121f;
+  --md-sys-color-on-surface: #e7e0f0;
+  --md-sys-color-on-surface-variant: #cbc3d6;
+  --md-sys-color-surface-dim: #14121f;
+  --md-sys-color-surface-bright: #3a3747;
+  --md-sys-color-surface-container-lowest: #0f0d19;
+  --md-sys-color-surface-container-low: #1c1a28;
+  --md-sys-color-surface-container: #201e2d;
+  --md-sys-color-surface-container-high: #2b2838;
+  --md-sys-color-surface-container-highest: #363343;
+  --md-sys-color-outline: #958ea0;
+  --md-sys-color-outline-variant: #4a4556;
+  --md-sys-color-inverse-surface: #e7e0f0;
+  --md-sys-color-inverse-on-surface: #322f3a;
   --md-sys-color-inverse-primary: #006a64;
+  --md-sys-color-primary-fixed-dim: #82d5cc;
+  --toa-disc-label: var(--md-sys-color-primary-container); /* night: unchanged */
   --md-sys-color-scrim: #000000;
   --md-sys-color-shadow: #000000;
   --toa-face-triangle: #5ddbbf;
@@ -128,4 +136,5 @@
   --toa-face-cross: #9ccaff;
   --toa-face-square: #ffabf1;
   --toa-success: #62dcae;
+  --toa-rail: #191527;
 }

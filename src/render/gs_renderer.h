@@ -12,6 +12,7 @@
 #pragma once
 
 #include "gs_memory.h"
+#include "gs_tex_upscale.h"
 #include "native_frame_timing.h"
 #include "render_device.h"
 
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -33,6 +35,7 @@ namespace toa::render
     class GSRenderer
     {
     public:
+        void setGuestTick(uint64_t tick) { m_guestTick = tick; } // the EE vsync tick of the field being drawn
         // GS features a draw used that this renderer does not reproduce exactly (counted per draw).
         enum Inexact
         {
@@ -337,7 +340,21 @@ namespace toa::render
         void setSoftwareRounding(bool on) { m_swRounding = on; }
         // PS2X_NATIVE_ANISOTROPY: the most taps (2, 4, 8, 16) of a 3D draw's bilinear filter, 0 off (the default). Needs a
         // device made with DeviceOptions::anisotropy; issue() flags the draws, gs_draw.hlsl (GS_ANISO) filters them.
-        void setAnisotropy(uint32_t limit) { m_anisotropy = limit; }
+        void setAnisotropy(uint32_t limit)
+        {
+            m_anisotropy = limit;
+            syncCopyLevels();
+        }
+        // PS2X_NATIVE_HD_TEXT / PS2X_NATIVE_TEX_FILTER=cubic (default off): sharp text and HUD edges / bicubic magnification at
+        // a scale above 1. Need a device made with DeviceOptions::anisotropy and setAnisotropy(1) at least (the GS_ANISO shaders).
+        void setTextureFilters(bool hdText, bool cubic) { m_hdText = hdText; m_cubic = cubic; }
+        // PS2X_NATIVE_HD_ICONS: at a scale above 1 the button icon textures (runtime/ps2_button_icons.h's table: the game's
+        // PS icons, the Xbox and key cap sets) are drawn from our own art at the targets' scale (gs_hd_icons.h).
+        void setHdIcons(bool on) { m_hdIcons = on; }
+        // PS2X_NATIVE_TEX_UPSCALE (default off): textures loaded into GS memory scaled 2x on a worker (gs_tex_upscale.h) and
+        // drawn through the scaled sampler (texScale 2) once there; `sync` (PS2X_NATIVE_TEX_UPSCALE_SYNC, tests): each one
+        // waited for, so a run's pictures do not depend on the worker's timing.
+        void setTexUpscale(TexUpscaleMode mode, bool sync);
         bool exact() const { return m_exact; }
 
         // A target made again starts as tall as it has been (m_heights); on by default.
@@ -391,11 +408,30 @@ namespace toa::render
             uint32_t scale = 1;                     // scale-native: texels per GS texel (m_scale for a scaled one)
             bool fromTarget = false;                // anisotropy: some texels were drawn by the GS (kept for the draws: never filtered)
             std::unique_ptr<Texture> spare;         // setScopeDefer: the other texture of a refill the kept draws read
+            // setTexUpscale: the 2x copy the worker made of this texture at `version` (dropped when it is filled again).
+            uint64_t tag = 0;          // which slot (a result for an earlier one under the same key is not taken)
+            uint64_t filled = 0;       // m_field when its texels were last filled
+            bool animated = false;     // its place in GS memory changes too often (m_upMotion): never upscaled
+            uint8_t upState = 0;       // 0: not asked at this version, 1: a job queued, 2: done or not to ask again
+            uint16_t upWrap = 0;       // the padding of `upscaled` (kTexUpscaleWrapU / V), its scale, kUpAi
+            bool upPicture = false;    // esrgan: marked as the item picture at this version (its copy goes before HD text)
+            // esrgan: the hash of the pages' bytes at the last fill (0: not known), and the version the copy is for. A load of the
+            // same bytes again (R5) keeps the copy: the slot takes the new version, upVersion stays.
+            uint64_t upHash = 0, upVersion = 0;
+            std::unique_ptr<Texture> upscaled;
+            size_t upBytes = 0;
+            // setHdIcons: our high-resolution art of a button icon texture (0: not checked at this version, 1: checked,
+            // 2: made), at hdScale texels per GS texel; drawn in place of the texture and of its upscaled copy.
+            uint8_t hdState = 0;
+            uint8_t hdScale = 0;
+            std::unique_ptr<Texture> hdIcon;
         };
 
         void flush();
         // fromTarget: CachedTexture::fromTarget of `texture`; perspective: the draw has a triangle whose Q changes.
-        void issue(const GSDrawState &state, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &draw);
+        // up / upWrap: the texture's upscaled copy (setTexUpscale), drawn instead where the draw can read it.
+        void issue(const GSDrawState &state, const Texture *texture, uint32_t texScale, bool fromTarget, bool perspective, Draw &draw,
+                   const Texture *up = nullptr, uint16_t upWrap = 0, uint64_t place = 0);
         // Targets for a draw of `state` reaching `rows` rows; false when there is none (error, or nothing to draw).
         bool bind(const GSDrawState &state, uint32_t rows);
         Target *find(uint32_t block, uint32_t bw, uint8_t psm, bool depth) const;
@@ -463,6 +499,18 @@ namespace toa::render
         // copied area and were not drawn since the copy (m_feedbackDrawn).
         bool feedbackClean(const GSPrimitiveBatch &batch, bool sprite) const;
         const Texture *texture(const GSDrawState &state);
+        // setTexUpscale: a hit on `slot` (asks the worker for its copy, or hands the copy out in m_textureUp); a slot
+        // filled (`refill`: again); the worker's results made into textures (kUpFieldUpload bytes a field at most).
+        void upscaleHit(const GSDrawState &state, CachedTexture &slot, const std::vector<uint64_t> &key, const std::bitset<512> &pages,
+                        uint32_t partCount);
+        void upscaleFilled(CachedTexture &slot, bool refill, const std::vector<uint64_t> &key, uint32_t cbp);
+        void upscaleTake();
+        void upscaleTakeTimed(); // upscaleTake without its timing
+        // esrgan (R1): note a batch's magnification on its texture's place; whether a place's median passes at this scale.
+        void noteMag(const GSDrawState &st, const Draw &d, uint64_t place);
+        bool upMagPass(uint64_t place);
+        void notePicture(const GSDrawState &st, const Texture *texture); // esrgan: remember a picture-shaped texture
+        void markPicture(float x0, float y0, float x1, float y1);         // esrgan: its sprite on the published rect
         Texture *scratchDepth(uint32_t width, uint32_t height);
         // setScopeDefer: flushes the pending primitive, then ends the open scope unless deferral is on and the device op
         // that follows touches neither of its targets (`a`, `b`; null: no target), which then goes in before its draws.
@@ -672,11 +720,110 @@ namespace toa::render
         // returned and of m_texture, whether the pending batch has a triangle whose Q changes (3D: 2D triangles have one
         // Q), and the exit line's counts: draws filtered, left out as 2D, left out for a texture made from a target.
         uint32_t m_anisotropy = 0;
+        // setTexUpscale. m_upBytes: GPU memory of the upscaled copies (kUpBudget at most); m_upField*: this field's uploads
+        // and page copies; m_upRetired: copies dropped while kept draws may read them (freed at trim()).
+        std::unique_ptr<TexUpscaler> m_upscaler;
+        bool m_upSync = false;
+        uint64_t m_upNextTag = 0;
+        size_t m_upBytes = 0, m_upPeak = 0, m_upFieldBytes = 0, m_upFieldPages = 0;
+        std::vector<TexUpscaleResult> m_upWaiting;
+        // Per place in GS memory (TBP0, TBW, PSM, size; any palette): how often its texels or palette changed. A slot is
+        // filled for new texels (a new version) and made for a new palette (another key). A change: new texels, or a new
+        // palette from the same CBP and CSA (CLUT written again: palette cycling); kUpAnimatedRefills of them within
+        // kUpAnimatedFields fields mark the place animated. Palettes from other places (a font in several colours) count
+        // apart: kUpPaletteKinds new ones within kUpAnimatedFields fields (switching between many stored palettes).
+        struct UpMotion
+        {
+            uint64_t since = 0, seen = 0, palette = 0, version = 0;
+            uint32_t cbp = 0, csa = 0, changes = 0, kinds = 0;
+            bool animated = false;
+            // esrgan (R1): the draws' magnification (screen px per texel, linear) since the texels last changed, weighted by
+            // screen area, in 1/8 octaves from 2^-4 to 2^4 (kUpMagBins); levelB: drawn by the VU1 GPU path (no CPU vertices).
+            std::array<float, 64> mag{};
+            float magWeight = 0.0f;
+            bool levelB = false;
+            // R1's measurement ends once its decision for these texels is taken (upMagPass, the ask) or after kUpMagDraws
+            // draws: the vertices are read back from the draw's span, device memory that may be write-combined (uncached
+            // reads on a discrete GPU), so every draw measured costs the GS thread (esrall-af-1202 Scale 1 fix).
+            uint32_t magDraws = 0;
+            bool magDone = false;
+            // esrgan's lazy ask (esrall-af-1202): a draw of this place would have taken its copy since the texels last changed.
+            bool wanted = false;
+        };
+        std::unordered_map<uint64_t, UpMotion> m_upMotion;
+        // Changes seen: new texels, a new palette from the same CBP / CSA (CLUT written again), one from another place;
+        // places marked animated by the first two, by the third.
+        uint64_t m_upTexelChanges = 0, m_upClutRewrites = 0, m_upOtherPalettes = 0, m_upAnimatedKinds = 0;
+        std::vector<std::unique_ptr<Texture>> m_upRetired;
+        const Texture *m_textureUp = nullptr, *m_textureKeptUp = nullptr; // texture()'s copy of the texture it returned
+        uint16_t m_textureUpWrap = 0, m_textureKeptUpWrap = 0;
+        uint64_t m_texturePlace = 0, m_textureKeptPlace = 0; // esrgan: the bound texture's place in m_upMotion (0: none)
+        uint64_t m_upAsked = 0, m_upFull = 0, m_upMade = 0, m_upStale = 0, m_upFailed = 0, m_upBudgetOut = 0, m_upAnimated = 0;
+        uint64_t m_upSkipped[3] = {}; // not asked: made from a target, size, drawn by the GS
+        // Draws of a texture with a copy: drawn with it, and with the 1x texture as anisotropic filtering, REGION modes or the
+        // other wrap than the copy's padding needed (the draws and the GS pixels of their boxes).
+        uint64_t m_upDraws = 0, m_upPx = 0, m_upAfDraws = 0, m_upAfPx = 0, m_upRegionDraws = 0, m_upRegionPx = 0, m_upWrapDraws = 0, m_upWrapPx = 0;
+        uint64_t m_upHdTextDraws = 0, m_upHdTextPx = 0; // the copy left for HD text
+        uint64_t m_upAiDraws = 0, m_upAiPx = 0, m_upPicXbrzDraws = 0, m_upPicXbrzPx = 0; // esrgan: the item picture drawn with its network / xbrz2 copy
+        // esrgan's class: draws with a network copy; loads of the same bytes again (R5); asks the magnification rule (R1) let
+        // through, kept on xbrz2, let through unmeasured (VU1 GPU draws only); network copies that replaced an xbrz2 one.
+        uint64_t m_upClassAiDraws = 0, m_upClassAiPx = 0, m_upSameUploads = 0, m_upR1Pass = 0, m_upR1Fail = 0, m_upR1LevelB = 0, m_upUpgrades = 0;
+        uint64_t m_upMagDraws = 0, m_upMagSkipped = 0; // esrgan R1: draws measured, draws not (decided, enough, animated)
+        // esrgan's lazy ask (PS2X_NATIVE_TEX_LAZY, default on): places a draw wanted a copy of, asks held back until then.
+        bool m_upLazy = true;
+        uint64_t m_upLazyWanted = 0, m_upLazyHeld = 0;
+        // PS2X_NATIVE_AF_COPY (anisotropic filtering above 1x): 3D draws filter the upscaled copy through its mip levels
+        // instead of keeping the 1x texture. 0: off (the 1x texture, as before), 1: two levels blended (default), 2: the
+        // nearest level. m_afCopyOn: on, with AF above 1x, a copy mode and a device with mip levels (the worker makes them).
+        uint32_t m_afCopy = 1;
+        bool m_afCopyOn = false, m_afCopyLogged = false;
+        uint64_t m_upAfCopyDraws = 0, m_upAfCopyPx = 0, m_upLevelsMade = 0;
+        // esrall-af-1202 round 3: GS-thread time of upscaleTake (all of it) and of each copy's texture create + upload
+        uint64_t m_upTakeUs = 0, m_upTakeMaxUs = 0, m_upTakeN = 0, m_upCreateUs = 0, m_upCreateMaxUs = 0, m_upCreateSlow = 0, m_upSlowLogged = 0;
+        // ... and whether copies are fetched and thrown away: results seen per take, why a result is not used (gone, tag, version,
+        // state, no texels, past the budget, create failed; deferred to the next field by the upload cap), asks of the same
+        // texture again within 2 fields, LRU evictions (of copies used this or the last field) and copies made again after one.
+        uint64_t m_upResults = 0, m_upRejGone = 0, m_upRejTag = 0, m_upRejVersion = 0, m_upRejState = 0, m_upDeferred = 0, m_upCreateFailed = 0;
+        uint64_t m_upReask2 = 0, m_upEvicted = 0, m_upEvictedHot = 0, m_upEvictRetaken = 0, m_upFirstField = UINT64_MAX;
+        std::unordered_map<uint64_t, uint64_t> m_upAskField;  // key hash -> field of its last ask (cleared past 8192)
+        std::unordered_set<uint64_t> m_upEvictedKeys;          // key hashes of evicted copies (cleared past 8192)
+        static uint64_t upKeyHash(const std::vector<uint64_t> &key)
+        {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (const uint64_t w : key)
+                h = (h ^ w) * 0x100000001b3ull;
+            return h;
+        }
+        void syncCopyLevels();
         bool m_textureFromTarget = false, m_textureKeptFromTarget = false, m_perspective = false;
         uint64_t m_anisoDraws = 0, m_anisoFlat = 0, m_anisoTarget = 0;
+        bool m_hdText = false, m_cubic = false;
+        // setHdIcons: the icon textures' upload hashes per set (made from the table, the key caps with the labels they
+        // were made for), what was made and drawn.
+        struct HdIconHash
+        {
+            uint64_t hash;
+            uint8_t button, set;
+        };
+        void hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
+        bool m_hdIcons = false;
+        std::vector<HdIconHash> m_hdIconHashes;
+        const void *m_hdIconTable = nullptr;
+        std::array<uint32_t, 12> m_hdIconLabels{};
+        uint64_t m_hdIconChecked = 0, m_hdIconStale = 0, m_hdIconFailed = 0, m_hdIconDraws = 0, m_hdIconPx = 0, m_hdIconRepeat = 0;
+        std::array<uint64_t, 3> m_hdIconMade{};
+        uint64_t m_hdTextDraws = 0, m_hdTextNearest = 0, m_hdTextOther = 0, m_cubicDraws = 0, m_filtersLeftOut = 0; // exit line
         uint64_t m_nextTargetId = 1;
         std::bitset<512> m_transferPages; // the destination of the transfer under way
         uint64_t m_field = 0;
+        // esrgan item picture (gs_item_picture.h): the last bound 32x32 PSMT4 clamped texture and its key, the key whose draw
+        // matched the published picture rect and the guest tick of that draw, the guest tick of the current field.
+        const Texture *m_picTex = nullptr;
+        std::vector<uint64_t> m_lastKey, m_picKey, m_markKey;
+        uint64_t m_markTick = 0, m_guestTick = 0;
+        // esrgan picture marking chain (exit line): candidates bound, picture draws, no active update for the field, rect
+        // misses, marks, candidates past the wait (xbrz2), marked at an animated place, ai jobs
+        uint64_t m_picCand = 0, m_picDraws = 0, m_picNoUpdate = 0, m_picRectMiss = 0, m_picMarks = 0, m_picWaitOut = 0, m_picAnimated = 0, m_picJobs = 0;
         std::vector<uint8_t> m_frameBytes; // readFrame's read-back, kept (about 10 MB at 3x)
         uint32_t m_debugLines = 0;
         const char *m_syncReason = ""; // why the next copy back happens (debug lines)

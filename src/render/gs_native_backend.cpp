@@ -389,6 +389,9 @@ namespace toa::render
             }
 
             void setAnisotropy(uint32_t limit) { m_renderer->setAnisotropy(limit); } // PS2X_NATIVE_ANISOTROPY
+            void setTextureFilters(bool hdText, bool cubic) { m_renderer->setTextureFilters(hdText, cubic); } // PS2X_NATIVE_HD_TEXT, _TEX_FILTER
+            void setTexUpscale(TexUpscaleMode mode, bool sync) { m_renderer->setTexUpscale(mode, sync); } // PS2X_NATIVE_TEX_UPSCALE
+            void setHdIcons(bool on) { m_renderer->setHdIcons(on); } // PS2X_NATIVE_HD_ICONS
 
             ~NativeBackend() override
             {
@@ -2024,6 +2027,8 @@ namespace toa::render
             // After each field's vsync: the trace starts with the draws that follow the vsync before the traced one, and ends at the traced vsync.
             void traceAdvance(uint64_t tick)
             {
+                if (m_renderer)
+                    m_renderer->setGuestTick(tick); // after each field's vsync: the EE tick the next draws belong to (esrgan item picture)
                 if (m_traceField == ~0ull || !m_renderer)
                     return;
                 if (m_traceArmed)
@@ -2909,6 +2914,31 @@ namespace toa::render
     {
         // The Vulkan device options the back end asks for, from the environment. One place for the start check and the back end,
         // so the check makes the device the back end would make. "say": the back end's lines about a setting it turns off.
+        // PS2X_NATIVE_HD_TEXT=1 and PS2X_NATIVE_TEX_FILTER=cubic (Vulkan, default off): sharp edges of the 2D text and HUD draws
+        // and bicubic magnification of the linear-filtered textures at a scale above 1 (gs_draw.hlsl, the GS_ANISO shaders).
+        void nativeTextureFilters(bool dx12, bool say, bool &hdText, bool &cubic)
+        {
+            hdText = cubic = false;
+            const char *text = environment("PS2X_NATIVE_HD_TEXT");
+            const char *filter = environment("PS2X_NATIVE_TEX_FILTER");
+            hdText = text && std::strcmp(text, "1") == 0;
+            cubic = filter && std::strcmp(filter, "cubic") == 0;
+            if (say && text && !hdText && std::strcmp(text, "0") != 0)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_TEXT=%s: not 0 or 1, off\n", text);
+            if (say && filter && !cubic && std::strcmp(filter, "off") != 0 && std::strcmp(filter, "0") != 0)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TEX_FILTER=%s: not off or cubic, off\n", filter);
+            const char *why = dx12 ? "Vulkan only" : nullptr;
+#ifdef TOA_RENDER_NO_ANISO_SPIRV
+            why = "not built in";
+#endif
+            if (why && (hdText || cubic))
+            {
+                if (say)
+                    std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_TEXT / PS2X_NATIVE_TEX_FILTER: %s, off\n", why);
+                hdText = cubic = false;
+            }
+        }
+
         DeviceOptions vulkanDeviceOptions(bool dx12, bool say, bool *swRoundingOut = nullptr, uint32_t *anisotropyOut = nullptr)
         {
             DeviceOptions options;
@@ -2952,7 +2982,9 @@ namespace toa::render
                     anisotropy = 0;
                 }
             }
-            options.anisotropy = anisotropy != 0;
+            bool hdText = false, cubic = false;
+            nativeTextureFilters(dx12, false, hdText, cubic);
+            options.anisotropy = anisotropy != 0 || hdText || cubic; // the texture filters' shaders (GS_ANISO)
             if (swRoundingOut)
                 *swRoundingOut = swRounding;
             if (anisotropyOut)
@@ -3038,6 +3070,45 @@ namespace toa::render
         {
             native->setAnisotropy(anisotropy);
             std::fprintf(stderr, "[gs] native anisotropy: up to %ux (PS2X_NATIVE_ANISOTROPY)\n", anisotropy);
+        }
+        bool hdText = false, cubic = false;
+        nativeTextureFilters(dx12, true, hdText, cubic);
+        if (hdText || cubic)
+        {
+            if (!anisotropy)
+                native->setAnisotropy(1); // the GS_ANISO shaders with no anisotropic taps (limit 1)
+            native->setTextureFilters(hdText, cubic);
+            std::fprintf(stderr, "[gs] native texture filters: hd text %s, cubic %s (PS2X_NATIVE_HD_TEXT, PS2X_NATIVE_TEX_FILTER)\n", hdText ? "on" : "off", cubic ? "on" : "off");
+        }
+        // PS2X_NATIVE_HD_ICONS=1 (Vulkan): the button icon textures drawn from the port's own art at a scale above 1 (gs_hd_icons.h).
+        if (const char *icons = environment("PS2X_NATIVE_HD_ICONS"))
+        {
+            const bool on = std::strcmp(icons, "1") == 0;
+            if (!on && std::strcmp(icons, "0") != 0)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_ICONS=%s: not 0 or 1, off\n", icons);
+            else if (on && dx12)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_ICONS: Vulkan only, off\n");
+            else if (on)
+            {
+                native->setHdIcons(true);
+                std::fprintf(stderr, "[gs] native hd icons: on (PS2X_NATIVE_HD_ICONS), button icons drawn from the port's own art at a scale above 1\n");
+            }
+        }
+        // PS2X_NATIVE_TEX_UPSCALE=xbrz2|hybrid2|esrgan (Vulkan, default off): textures loaded into GS memory scaled 2x on a worker
+        // (gs_tex_upscale.h; esrgan: the item picture 4x by a network, gs_tex_esrgan.h); PS2X_NATIVE_TEX_UPSCALE_SYNC=1 waits
+        // for each one (tests: pictures independent of the worker).
+        if (const char *text = environment("PS2X_NATIVE_TEX_UPSCALE"))
+        {
+            bool known = false;
+            const TexUpscaleMode mode = parseTexUpscaleMode(text, known);
+            const char *why = !known ? "not off, xbrz2, hybrid2 or esrgan" : mode != TexUpscaleMode::Off && dx12 ? "Vulkan only" : nullptr;
+            if (why)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TEX_UPSCALE=%s: %s, off\n", text, why);
+            else if (mode != TexUpscaleMode::Off)
+            {
+                const char *sync = environment("PS2X_NATIVE_TEX_UPSCALE_SYNC");
+                native->setTexUpscale(mode, sync && *sync && *sync != '0');
+            }
         }
         // h1 (finding 021 on the native renderer): PS2X_FRAME_RATE=120|144|240|unlocked, in-between images (default 60:
         // no wrapper). Not with PS2X_GS_RECORD (the recording is the game's stream).

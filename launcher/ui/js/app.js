@@ -2,10 +2,11 @@
 // Controls and Saves have their own modules.
 import { call, on, inLauncher } from './bridge.js';
 import { h, icon, clear, snackbar, dialog, paragraphs, bytes, when, duration, host, setHost } from './ui.js';
-import { renderSettings, settingsSummary } from './settings.js';
+import { renderSettings, settingsSummary, focusSetting } from './settings.js';
 import { renderControls, showControls, hideControls } from './controls.js';
 import { renderSaves, refreshSaves, savesData, wantedFormat, backupText } from './saves.js';
 import { showNotes, notesAfterUpdate } from './notes.js';
+import { updateCard, startUpdates } from './update.js';
 
 export const state = {
   init: null,
@@ -188,7 +189,7 @@ function discCard() {
     : extract.running
       ? h('span', { class: 'chip' }, icon('disc'), `Game files ${Math.min(extract.done + 1, extract.total)}/${extract.total}`)
       : disc.iso
-        ? h('span', { class: 'chip chip--error' }, icon('error'), 'Game files missing')
+        ? h('span', { class: 'chip chip--look' }, icon('warning'), 'Game files missing')
         : h('span', { class: 'chip' }, icon('disc'), 'No game files yet'));
 
   const notices = [];
@@ -202,6 +203,11 @@ function discCard() {
     notices.push(h('div', { class: 'notice notice--error' }, icon('error'),
       h('div', {}, h('div', { class: 'notice__title' }, disc.exists === false ? 'Disc image not found' : 'This disc image cannot be used'),
         disc.error || 'Choose your copy of the USA disc.'), null));
+  }
+  // Linux: no Vulkan loader (the host checks for libvulkan.so.1); the game would start in its slow fallback renderer.
+  if (disc.vulkanMissing) {
+    notices.push(h('div', { class: 'notice notice--error' }, icon('error'),
+      h('div', {}, h('div', { class: 'notice__title' }, 'Vulkan is missing'), disc.vulkanMissing), null));
   }
   if (!disc.discFolder) notices.push(gameFilesNotice(disc));
   if (disc.source === 'environment') {
@@ -262,8 +268,9 @@ function primaryAction() {
       : state.disc?.extract?.running
         ? h('div', { class: 'hero__hint' }, icon('disc', 'icon--sm'), 'Copying the game\'s files…')
         : state.disc?.iso || state.disc?.extract?.error
-          ? h('div', { class: 'hero__hint hero__hint--blocked' }, icon('error', 'icon--sm'),
-            state.disc?.extract?.error ? 'The game\'s files could not be copied: see below' : 'Choose the disc image below to play')
+          ? (state.disc?.extract?.error
+            ? h('div', { class: 'hero__hint hero__hint--blocked' }, icon('error', 'icon--sm'), 'The game\'s files could not be copied: see below')
+            : h('div', { class: 'hero__hint hero__hint--look' }, icon('warning', 'icon--sm'), 'Choose the disc image below to play'))
           : h('div', { class: 'hero__hint' }, icon('disc', 'icon--sm'), 'Choose your disc image below to play'));
 }
 
@@ -321,7 +328,10 @@ function renderPlay(section) {
           h('h1', { id: 'play-title' }, 'Tales of the Abyss'),
           primaryAction(),
           h('div', { class: 'summary', 'aria-label': 'Current settings' },
-            settingsSummary().map((text) => h('button', { class: 'chip', type: 'button', onclick: () => go('settings') }, text)))),
+            settingsSummary().map(([key, text]) => h('button', {
+              class: 'chip', type: 'button', 'data-key': key, title: 'Change in Settings',
+              onclick: () => { go('settings'); focusSetting(key); },
+            }, text)))),
         h('div', { class: `disc ${discReady() ? '' : 'is-missing'} ${state.running ? 'is-spinning' : ''}`, 'aria-hidden': 'true' },
           h('div', { class: 'disc__label' }))),
       runReport(),
@@ -343,7 +353,12 @@ async function stopGame() {
   const choice = await dialog({
     title: 'Stop the game?',
     iconName: 'stop',
-    body: paragraphs(`${host.game} is closed at once. Progress since your last save is lost.`,
+    // Windows ends toa at once (TerminateProcess); macOS and Linux send SIGTERM: toa closes as from its window (the
+    // memory cards commit) and is killed only after 16 s.
+    body: paragraphs(host.sep === '\\'
+      ? `${host.game} is closed at once. Progress since your last save is lost.`
+      : `${host.game} is asked to close, as with its window's close button; a save that is being written is finished `
+        + 'first. If it has not closed after 16 seconds, it is closed at once. Progress since your last save is lost.',
       'Use this when the game does not respond.'),
     actions: [
       { label: 'Keep playing', value: false, autofocus: true },
@@ -485,7 +500,8 @@ function renderTools(section) {
         h('div', { class: 'card appearance' },
           h('div', {}, h('div', { class: 'row__title' }, 'Appearance'),
             h('div', { class: 'row__supporting' }, 'The launcher\'s colours; the game is not affected.')),
-          themeGroup())),
+          themeGroup()),
+        updateCard()),
     h('div', { class: 'about' },
       h('p', {}, 'Runs your own copy of the USA disc. No game data is included. ',
         h('button', { class: 'button button--text button--small', type: 'button', onclick: () => open('licenses') }, 'Licenses'))));
@@ -532,7 +548,20 @@ on('gameExited', (run) => {
   rerender();
 });
 
-on('closeRequested', async ({ running, busy }) => {
+on('closeRequested', async ({ running, busy, installing }) => {
+  if (installing) {
+    // The launcher closes unless the update is already replacing files; then it stays open until that has finished.
+    const close = await dialog({
+      title: 'An update is being installed',
+      body: paragraphs('Closing now stops it; your files stay as they were and the update can be installed again later.'),
+      actions: [
+        { label: 'Keep open', value: false, autofocus: true },
+        { label: 'Stop and close', value: true, kind: 'danger' },
+      ],
+    });
+    call(close ? 'quit' : 'keepOpen').catch(() => {});
+    return;
+  }
   if (busy) {
     await dialog({
       title: 'A file operation is running',
@@ -545,7 +574,7 @@ on('closeRequested', async ({ running, busy }) => {
   if (!running) return;
   const close = await dialog({
     title: 'Close the launcher?',
-    body: paragraphs('The game keeps running, but its log stops being written to logs\\last_run.log.'),
+    body: paragraphs(`The game keeps running, but its log stops being written to logs${host.sep}last_run.log.`),
     actions: [
       { label: 'Keep open', value: false, autofocus: true },
       { label: 'Close launcher', value: true, kind: 'filled' },
@@ -594,6 +623,7 @@ async function start() {
   const init = await call('init');
   setHost(init.platform);
   logElement.setAttribute('aria-label', `${host.game} output`);
+  logElement.dataset.empty = `${host.game} writes here while it runs. The whole log is kept in logs${host.sep}last_run.log.`;
   state.init = init;
   state.settings = { ...init.settings };
   state.pad = { ...init.pad };
@@ -620,6 +650,7 @@ async function start() {
   if (location.hash.slice(1) !== page) location.hash = page;
   show(page);
   if (!testMode) notesAfterUpdate(init.version);
+  startUpdates(init, testMode);
   if (testMode) {
     await new Promise((resolve) => setTimeout(resolve, 400));
     call('ready').catch(() => {});

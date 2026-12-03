@@ -1,4 +1,5 @@
 #include "native_present.h"
+#include "gs_tex_upscale.h"
 
 #include "ps2_host_backend.h"
 #include "runtime/gs/gs_threaded_backend.h"
@@ -431,7 +432,10 @@ namespace toa::render
             return;
         }
         if (result == PresentResult::Shown)
+        {
             ps2_host_display::noteSelfPresent();
+            notePresented(ended);
+        }
         if (result == PresentResult::Shown)
             writeRow(frame.pixels.data(), frame.width, frame.height, field, issued, fieldEnd, started, ended, between);
     }
@@ -457,9 +461,20 @@ namespace toa::render
             return;
         }
         if (result == PresentResult::Shown)
+        {
             ps2_host_display::noteSelfPresent();
+            notePresented(ended);
+        }
         if (result == PresentResult::Shown)
             writeRow(nullptr, merge.width, merge.height, field, issued, fieldEnd, started, ended, between);
+    }
+
+    void NativePresenter::notePresented(std::chrono::steady_clock::time_point ended)
+    {
+        // Every shown present (not only with PS2X_FRAME_TIMES): the interval feeds the texture network's frame budget.
+        const double interval = m_lastShown.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(ended - m_lastShown).count() : 0.0;
+        m_lastShown = ended;
+        texUpscalePresented(interval);
     }
 
     void NativePresenter::writeRow(const uint8_t *pixels, uint32_t width, uint32_t height, uint64_t field,

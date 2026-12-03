@@ -28,12 +28,17 @@ namespace toa
     // toa.exe does (src/main.cpp findRoot). Empty when there is none.
     fs::path findDiscFolder(const fs::path &exeDir);
 
-    // A file toa.exe needs from the disc and the SHA-1 (lower-case hex) it has on the retail disc.
+    // A file toa.exe needs from the disc and the SHA-1 (lower-case hex) it has on the retail disc. sha1Alt, when set, is
+    // the one other digest accepted (SLUS_213.86 of an undubbed image made from the USA disc: one word differs, which
+    // the recompiled code never reads).
     struct DiscFile
     {
         const char *name;
         const char *sha1;
+        const char *sha1Alt = nullptr;
     };
+    // True when `hex` is file's retail digest or its accepted other one.
+    bool discDigestKnown(const DiscFile &file, const std::string &hex);
     // The 11 files of tools/disc.py extract (its FILES table): SLUS_213.86 is last, so a folder with it is complete.
     extern const DiscFile kRetailFiles[11];
 

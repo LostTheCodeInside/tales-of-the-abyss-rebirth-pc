@@ -69,6 +69,10 @@ namespace toa::render
             SwRounding = 1u << 20, // Gouraud colour and fog truncated like the port's software GS (float sums)
             AnisoShift = 24,       // 5 bits: anisotropic filtering, the most taps (0: not filtered; the GS_ANISO shaders only)
             AnisoAlpha = 1u << 29, // its taps weighted by their texel alpha
+            HdText = 1u << 21,     // PS2X_NATIVE_HD_TEXT: a 2D alpha-edged draw, its contour re-thresholded (GS_ANISO shaders only)
+            MagCubic = 1u << 22,   // PS2X_NATIVE_TEX_FILTER=cubic: magnified pixels Catmull-Rom (GS_ANISO shaders only)
+            AnisoCopy = 1u << 23,  // PS2X_NATIVE_AF_COPY: the anisotropic taps read an upscaled copy's mip levels (texScale > 1)
+            AnisoNearest = 1u << 30, // with AnisoCopy: the taps of the nearest level only (default: two levels blended)
         };
     }
 
@@ -181,6 +185,7 @@ namespace toa::render
         virtual ~Texture() = default;
         uint32_t width = 0, height = 0;
         Format format = Format::RGBA8;
+        uint32_t levels = 1; // mip levels (createTextureLevels; every other texture has 1)
     };
 
     struct Rect
@@ -209,8 +214,9 @@ namespace toa::render
         // PS2X_NATIVE_GS_ROUNDING (Vulkan only, finding 011): the pixel shaders with the GS's own rounding (gs_draw.hlsl
         // GS_ROUNDING), chosen when the device is made; off: the shaders as they always were.
         bool gsRounding = false;
-        // PS2X_NATIVE_ANISOTROPY (Vulkan only): the pixel shaders with the anisotropic filter (gs_draw.hlsl GS_ANISO), which
-        // filters the draws flagged with DrawFlag::AnisoShift; off: the shaders as they always were.
+        // PS2X_NATIVE_ANISOTROPY, PS2X_NATIVE_HD_TEXT, PS2X_NATIVE_TEX_FILTER (Vulkan only): the pixel shaders with the texture
+        // filters (gs_draw.hlsl GS_ANISO), which act on the draws flagged with DrawFlag::AnisoShift, HdText or MagCubic; off: the
+        // shaders as they always were.
         bool anisotropy = false;
     };
 
@@ -556,6 +562,13 @@ namespace toa::render
         // (with that work's submission). `gpuWritten`: copyTargetToTexture writes it too and readback reads it
         // (rgba may then be null: no first contents).
         virtual std::unique_ptr<Texture> createTexture(uint32_t width, uint32_t height, const void *rgba, bool gpuWritten = false) = 0;
+        // A sampled RGBA8 texture with `count` mip levels: level i is max(1, width >> i) x max(1, height >> i), its texels
+        // at levels[i]. Without level support (textureLevelsSupported() false) only count 1 is made.
+        virtual std::unique_ptr<Texture> createTextureLevels(uint32_t width, uint32_t height, uint32_t count, const void *const *levels)
+        {
+            return count == 1u ? createTexture(width, height, levels[0], false) : nullptr;
+        }
+        virtual bool textureLevelsSupported() const { return false; }
         // Level B: read-only data for the vertex shader.
         virtual std::unique_ptr<Buffer> createBuffer(const void *data, uint32_t bytes) = 0;
         // A render target (RGBA8 colour, D32F depth, or R32U for exact mode) with its first contents (4 bytes a pixel).

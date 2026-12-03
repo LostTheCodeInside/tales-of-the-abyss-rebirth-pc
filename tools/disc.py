@@ -37,6 +37,13 @@ FILES = {
     'OV_PDVD_SFD_US.OVL': '28acbd182fb42f87dfe5d9a79345a79b60bb0701',
     'OV_PDVD_SKIT_US.OVL': 'dd4d5760f7f556a18478030770e5392b47513e82',
 }
+# The one other digest accepted per file: SLUS_213.86 of an undubbed image made from the USA disc (one word differs,
+# which the recompiled code never reads).
+ALT = {'SLUS_213.86': '2084196b15f559e3ecd8a2d30694fc273cdf9fe5'}
+
+
+def known(name, digest):
+    return digest in (FILES[name], ALT.get(name))
 
 
 class DiscError(Exception):
@@ -171,9 +178,9 @@ def extract(args):
         for name in FILES:
             data = read_at(f, *found[name])
             digest = hashlib.sha1(data).hexdigest()
-            want = FILES[name]
-            print('%-22s %9d  %s%s' % (name, len(data), digest, '' if want in (None, digest) else '  DIFFERS'))
-            if want is not None and want != digest:
+            ok = FILES[name] is None or known(name, digest)
+            print('%-22s %9d  %s%s' % (name, len(data), digest, '' if ok else '  DIFFERS'))
+            if not ok:
                 bad.append(name)
             blobs[name] = data
     if bad:
@@ -193,9 +200,9 @@ def verify(args):
     if missing:
         raise DiscError('%s: missing %s; %s' % (args.outdir, ', '.join(missing), hint))
     bad = []
-    for name, want in FILES.items():
+    for name in FILES:
         with open(os.path.join(args.outdir, name), 'rb') as fh:
-            if hashlib.sha1(fh.read()).hexdigest() != want:
+            if not known(name, hashlib.sha1(fh.read()).hexdigest()):
                 bad.append(name)
     if bad:
         raise DiscError('%s: not the files of the retail USA disc (SLUS-21386, the only supported one): %s; %s'

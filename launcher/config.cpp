@@ -1,4 +1,5 @@
 #include "config.h"
+#include "update.h"
 
 #include "util.h"
 
@@ -180,6 +181,13 @@ namespace toa::config
             {"Display", "Anisotropy", "0"},
             {"Display", "NativeFXAA", "0"},        // the Native (Vulkan) renderer's own FXAA / anisotropic filter: off by default (Display.FXAA, on by default, is PCSX2 GS's)
             {"Display", "NativeAnisotropy", "0"},
+            {"Display", "NativeHdText", "0"},       // Native (Vulkan): sharp text edges, off by default
+            {"Display", "NativeTexFilter", "off"},  // Native (Vulkan): off | cubic (bicubic magnification), off by default
+            {"Display", "NativeTexUpscale", "off"}, // Native (Vulkan): off | xbrz2 | hybrid2 (textures scaled 2x) | esrgan (almost every texture, by a network; the launcher bakes them ahead), off by default
+            {"Display", "PrebakeBackground", "1"},   // esrgan, Windows: the bake goes on after the launcher closes (toa.exe --prebake-textures --background, a tray icon)
+            {"Display", "NativeTexCacheMB", "2048"}, // esrgan: the texture cache's size cap in MB (toa.exe sets PS2X_NATIVE_TEX_CACHE_MB from it; the environment wins)
+            {"Display", "PrebakeWhilePlaying", "1"}, // esrgan: the game bakes missing textures with spare GPU time (toa.exe: on unless "0")
+            {"Display", "NativeHdIcons", "1"},      // Native (Vulkan): button icons from the port's own HD art above 1x; on by default (btn-hd-1130; toa.exe: on unless "0")
             {"Display", "NativePresentSharp", "1"}, // Native (Vulkan): the window present shrinks the picture with Lanczos-3; on by default (sharp-default-1128, macOS too; toa.exe: on unless "0")
             {"Display", "FpsCounter", "0"},
             {"Display", "Renderer", "native-vk"}, // the default (renderer-default-1128); pcsx2 / builtin only when toa.ini says so
@@ -194,6 +202,9 @@ namespace toa::config
             {"Launcher", "Resume", "0"},
             {"Launcher", "State", "quick.state"},
             {"Launcher", "FastLoadDefaultOn", "0"}, // 1: the one-time FastLoad=0 -> 1 migration ran (launcher.cpp)
+            {"Launcher", "CheckUpdates", "1"},      // 1: ask GitHub for a newer release when the launcher opens (update.h)
+            {"Launcher", "SkipUpdate", ""},         // a release tag the player chose to skip (the pop-up's "Skip this version")
+            {"Launcher", "PrebakePaused", "0"},     // 1: the player paused the AI texture bake (launcher.cpp); it stays paused
         };
         return list;
     }
@@ -301,11 +312,23 @@ namespace toa::config
                 return oneOf(value, {"0", "1", "2"});
             if (key == "Anisotropy" || key == "NativeAnisotropy")
                 return oneOf(value, {"0", "2", "4", "8", "16"});
+            if (key == "NativeTexFilter")
+                return oneOf(value, {"off", "cubic"});
+            if (key == "NativeTexUpscale")
+                return oneOf(value, {"off", "xbrz2", "hybrid2", "esrgan"});
+            if (key == "NativeTexCacheMB") // a whole number of MB, 1024..65536 (the page offers whole GB, 1..64)
+            {
+                if (value.empty() || value.size() > 5 || value[0] == '0' || value.find_first_not_of("0123456789") != std::string::npos)
+                    return false;
+                const int mb = std::stoi(std::string(value));
+                return mb >= 1024 && mb <= 65536;
+            }
             if (key == "Renderer")
                 return oneOf(value, {"pcsx2", "native-vk", "builtin"});
             if (key == "Mode")
                 return oneOf(value, {"windowed", "borderless", "exclusive"});
-            if (key == "FXAA" || key == "NativeFXAA" || key == "NativePresentSharp" || key == "FpsCounter" || key == "Fullscreen")
+            if (key == "FXAA" || key == "NativeFXAA" || key == "NativeHdText" || key == "NativeHdIcons" || key == "NativePresentSharp" || key == "FpsCounter" || key == "Fullscreen" ||
+                key == "PrebakeBackground" || key == "PrebakeWhilePlaying")
                 return oneOf(value, {"0", "1"});
             return false;
         }
@@ -322,10 +345,16 @@ namespace toa::config
         {
             if (key == "Theme")
                 return oneOf(value, {"system", "light", "dark"});
-            if (key == "Resume" || key == "FastLoadDefaultOn")
+            if (key == "Resume" || key == "FastLoadDefaultOn" || key == "CheckUpdates" || key == "PrebakePaused")
                 return oneOf(value, {"0", "1"});
             if (key == "State")
                 return validStateName(value);
+            if (key == "SkipUpdate")
+#ifndef _WIN32
+                return value.empty(); // the macOS and Linux launchers have no updater (update_common.cpp is not in their builds)
+#else
+                return value.empty() || update::validTag(std::string(value));
+#endif
         }
         return false;
     }

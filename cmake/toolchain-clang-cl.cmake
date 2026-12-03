@@ -34,8 +34,10 @@ set(_toa_compile_flags
     "/imsvc${TOA_XWIN_ROOT}/sdk/include/um"
     "/imsvc${TOA_XWIN_ROOT}/sdk/include/shared"
     "/imsvc${TOA_XWIN_ROOT}/sdk/include/winrt")
+# /pdbaltpath: the program names its .pdb by file name only, not by the build machine's folder.
 set(_toa_link_flags
     /manifest:no
+    "/pdbaltpath:%_PDB%"
     "/libpath:${TOA_XWIN_ROOT}/crt/lib/x86_64"
     "/libpath:${TOA_XWIN_ROOT}/sdk/lib/um/x86_64"
     "/libpath:${TOA_XWIN_ROOT}/sdk/lib/ucrt/x86_64")

@@ -1,0 +1,26 @@
+Tales of the Abyss: Rebirth PC {VERSION} (Linux x86-64, experimental)
+
+A native Linux port of Tales of the Abyss (PlayStation 2, USA release SLUS-21386).
+
+Bring your own disc: this package holds no game data. You need your own disc image of the USA release.
+
+To play
+  1. Unpack this archive into a folder you can write to (for example your home folder):
+       tar -xzf TalesOfTheAbyss-{VERSION}-linux-x86_64.tar.gz
+     Keep everything together: the game keeps its settings, saves and disc files in this folder.
+  2. Run toa_launcher, choose your disc image, press Play.
+  Needs x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later), X11 or Wayland
+  (through XWayland), a Vulkan driver and WebKitGTK 4.1. The packages for Ubuntu/Debian, Fedora and Arch are
+  listed in PLAYING.md.
+
+Experimental: so far tested only in software rendering, not yet on Linux graphics cards or with sound.
+Not on Linux: AI texture upscaling (xBRZ and Hybrid work), the PCSX2 renderer and the built-in updater. To update,
+download the new archive and copy toa.ini and your savedata folder into the new folder.
+
+Settings, keys and saves: PLAYING.md. Changes: CHANGELOG.md.
+
+Source code (GPL-3.0-or-later, see LICENSE): {SOURCE}
+Licences of the third-party code: licenses/.
+
+This is a fan project, not made, endorsed or supported by the game's developer or publisher. The original game,
+its data, names and trademarks belong to their owners.
