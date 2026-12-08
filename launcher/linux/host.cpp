@@ -14,7 +14,9 @@
 #include "../disc.h"
 #include "../json.h"
 #include "../memcard.h"
+#include "../quiver.h"
 #include "../saves.h"
+#include "../texpack.h"
 #include "../util.h"
 #include "display_auto.h"
 
@@ -68,7 +70,9 @@ namespace
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE",
                                           "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE",
-                                          "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY"};
+                                          "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY", "PS2X_PCSX2_TEXTURES",
+                                          "PS2X_PCSX2_TEXTURE_PRECACHE", "PS2X_PCSX2_TEXTURE_DUMP",
+                                          "PS2X_NATIVE_TEXTURE_PACK"};
 
 
     struct Game
@@ -186,6 +190,14 @@ namespace
                 return old;
         }
         return cache;
+    }
+
+    // The PCSX2 GS texture pack folder toa reads by default (gs_pcsx2_backend.cpp): a fixed path, never one from toa.ini.
+    fs::path texPackDir()
+    {
+        const std::string dataDir = environmentValue("PS2X_DATA_DIR");
+        const fs::path base = dataDir.empty() ? g.exeDir : pathFromUtf8(dataDir);
+        return base / "textures" / "SLUS-21386" / "replacements";
     }
 
     std::string lowerPath(const fs::path &path)
@@ -600,6 +612,8 @@ namespace
         Value init = Value::object();
         init.set("version", kVersion).set("platform", std::string("linux")).set("webview", webkitVersion());
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
+        if (toa::quiver::manages(exeDirectory())) // Quiver writes its marker beside the program, not into a data root
+            init.set("updatesBy", std::string("quiver"));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
         init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
         init.set("rejected", std::move(rejected)).set("iniError", ini.error);
@@ -1144,8 +1158,24 @@ namespace
         reply(id, discStatusChecked(config::load(iniPath()), args["retry"].boolean()));
     }
 
+    // texpack-ui-1208: an import, its recovery or a discard is writing the textures folder (they all hold g.busy, so
+    // one at a time). Play is refused meanwhile, and the page's "interrupted" state leaves it out.
+    std::atomic<bool> g_texWriting{false};
+    struct TexWriting
+    {
+        TexWriting() { g_texWriting = true; }
+        ~TexWriting() { g_texWriting = false; }
+        TexWriting(const TexWriting &) = delete;
+        TexWriting &operator=(const TexWriting &) = delete;
+    };
+
     void cmdPlay(double id, const Value &args)
     {
+        if (g_texWriting)
+        {
+            fail(id, "A texture pack is being imported. Play when it has finished.");
+            return;
+        }
         std::string error;
         const config::Loaded ini = config::load(iniPath());
         const Value disc = discStatus(ini);
@@ -1463,6 +1493,11 @@ namespace
             path = g.exeDir / what;
         else if (what == "shaders")
             path = shaderCache();
+        else if (what == "textures") // made when missing (below), so a player has the folder to put a pack in
+        {
+            path = texPackDir();
+            texpack::forgetCount(); // the player may change the pack by hand now: the next count walks again
+        }
         else if (what == "licenses")
         {
             const fs::path disc = discFolder();
@@ -1478,6 +1513,20 @@ namespace
         {
             path = iniPath();
             file = true;
+        }
+        else if (what == "releases")
+        {
+            GError *problem = nullptr;
+            if (!g_app_info_launch_default_for_uri(toa::quiver::kReleasePage, nullptr, &problem))
+            {
+                fail(id, std::string("The release page could not be opened") +
+                             (problem ? std::string(": ") + problem->message : std::string(".")));
+                if (problem)
+                    g_error_free(problem);
+                return;
+            }
+            reply(id, Value::object());
+            return;
         }
         else
         {
@@ -1523,6 +1572,258 @@ namespace
             const uint64_t bytes = folderSize(shaderCache(), &files);
             return Value::object().set("bytes", bytes).set("files", files).set("path", utf8(shaderCache()));
         }, false);
+    }
+
+    // A GS built without libpng says so in its replacement loader's message ("... built without libpng"): such a build
+    // loads DDS replacements only. "unknown" when libpcsx2gs.so is missing or unreadable.
+    std::string scanPngSupport(const fs::path &library)
+    {
+        static const std::string marker = "built without libpng";
+        FILE *file = std::fopen(library.c_str(), "rb");
+        if (!file)
+            return "unknown";
+        std::vector<char> buffer(1u << 20);
+        std::string carry;
+        bool found = false, readError = false;
+        for (;;)
+        {
+            const size_t got = std::fread(buffer.data(), 1, buffer.size(), file);
+            if (got == 0)
+            {
+                readError = std::ferror(file) != 0;
+                break;
+            }
+            std::string chunk = carry;
+            chunk.append(buffer.data(), got);
+            if (chunk.find(marker) != std::string::npos)
+            {
+                found = true;
+                break;
+            }
+            carry = chunk.substr(chunk.size() > marker.size() ? chunk.size() - marker.size() : 0);
+        }
+        std::fclose(file);
+        return found ? "no" : readError ? "unknown" : "yes";
+    }
+
+    // The page asks on every redraw: the library is read again only when its size or modification time changed.
+    std::string pcsx2PngSupport()
+    {
+        static std::mutex lock;
+        static bool known = false;
+        static off_t size = 0;
+        static struct timespec mtime = {};
+        static std::string answer;
+        const fs::path library = g.exeDir / "libpcsx2gs.so";
+        struct stat info = {};
+        if (::stat(library.c_str(), &info) != 0)
+            return "unknown";
+        std::lock_guard<std::mutex> guard(lock);
+        if (!known || info.st_size != size || info.st_mtim.tv_sec != mtime.tv_sec || info.st_mtim.tv_nsec != mtime.tv_nsec)
+        {
+            answer = scanPngSupport(library);
+            size = info.st_size;
+            mtime = info.st_mtim;
+            known = answer != "unknown"; // a read error is tried again next time
+        }
+        return answer;
+    }
+
+    // texpack-ui-1208: how many replacement pictures (.png / .dds, any depth, as PCSX2 reads them) the pack folder holds.
+    // texpack::countFiles caches the walk (the page asks on every redraw); an import or Open folder forgets it.
+    void cmdTexPackInfo(double id, const Value &)
+    {
+        runJob(id, [](std::string &) -> Value
+        {
+            const texpack::Count count = texpack::countFiles(texPackDir());
+            // Read the flag before and after: an import starting or ending meanwhile owns .import-tmp, not a crash.
+            const bool writingBefore = g_texWriting;
+            const bool staging = texpack::interrupted(texPackDir().parent_path());
+            const bool interrupted = staging && !writingBefore && !g_texWriting;
+            return Value::object()
+                .set("files", count.files)
+                .set("capped", count.capped)
+                .set("path", utf8(texPackDir()))
+                .set("png", pcsx2PngSupport())
+                .set("interrupted", interrupted);
+        }, false);
+    }
+
+    // texpack-ui-1208 import: the page asks for a zip or a folder; the picked path and its checked plan stay here, so
+    // the page never names a path. texpack.cpp copies through a staging folder into replacements.
+    std::mutex g_texImportLock;
+    std::shared_ptr<texpack::Plan> g_texImport;
+    std::shared_ptr<texpack::Progress> g_texProgress; // the running import's, under g_texImportLock
+
+    fs::path texRootDir() { return texPackDir().parent_path(); }
+
+    std::optional<fs::path> pickTexturePack(bool zip)
+    {
+        GtkFileChooserNative *dialog = gtk_file_chooser_native_new(
+            zip ? "Import Texture Pack: choose a .zip file" : "Import Texture Pack: choose the pack's folder", g.window,
+            zip ? GTK_FILE_CHOOSER_ACTION_OPEN : GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "_Open", "_Cancel");
+        GtkFileChooser *chooser = GTK_FILE_CHOOSER(dialog);
+        if (zip)
+        {
+            GtkFileFilter *filter = gtk_file_filter_new();
+            gtk_file_filter_set_name(filter, "Zip files (.zip)");
+            gtk_file_filter_add_pattern(filter, "*.[zZ][iI][pP]");
+            gtk_file_chooser_add_filter(chooser, filter);
+        }
+        std::optional<fs::path> result;
+        if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT)
+            if (gchar *file = gtk_file_chooser_get_filename(chooser))
+            {
+                result = fs::path(file);
+                g_free(file);
+            }
+        g_object_unref(dialog);
+        return result;
+    }
+
+    void cmdTexImportPick(double id, const Value &args)
+    {
+        const bool zip = args["kind"].string() == "zip";
+        onMain([id, zip]
+        {
+            const auto path = pickTexturePack(zip);
+            if (!path)
+            {
+                reply(id, Value::object().set("cancelled", true));
+                return;
+            }
+            const fs::path source = *path;
+            runJob(id, [source, zip](std::string &error) -> Value
+            {
+                auto plan = std::make_shared<texpack::Plan>();
+                if (!texpack::scan(source, zip, texRootDir(), *plan, error))
+                    return Value();
+                {
+                    std::lock_guard<std::mutex> lock(g_texImportLock);
+                    g_texImport = plan;
+                }
+                return Value::object().set("name", plan->name).set("files", static_cast<uint64_t>(plan->entries.size()))
+                    .set("bytes", plan->bytes).set("skipped", static_cast<uint64_t>(plan->skipped))
+                    .set("replace", static_cast<uint64_t>(plan->replace)).set("zip", zip);
+            }, false);
+        });
+    }
+
+    void cmdTexImportRun(double id, const Value &)
+    {
+        if (gameRunning() || otherGameProcess())
+        {
+            fail(id, "Close the game first: it reads the texture pack.");
+            return;
+        }
+        runJob(id, [](std::string &error) -> Value
+        {
+            std::shared_ptr<texpack::Plan> plan;
+            auto progress = std::make_shared<texpack::Progress>();
+            {
+                std::lock_guard<std::mutex> lock(g_texImportLock);
+                plan = std::move(g_texImport);
+                if (plan)
+                    g_texProgress = progress;
+            }
+            if (!plan)
+            {
+                error = "Choose the texture pack again.";
+                return Value();
+            }
+            texpack::Result result;
+            bool ok;
+            {
+                TexWriting writing;
+                ok = texpack::run(*plan, texRootDir(), result, error, progress.get());
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_texImportLock);
+                g_texProgress.reset();
+            }
+            texpack::forgetCount();
+            if (!ok)
+                return Value();
+            return Value::object().set("copied", static_cast<uint64_t>(result.copied))
+                .set("replaced", static_cast<uint64_t>(result.replaced));
+        });
+    }
+
+    // How far the running import is (the page polls it while texImportRun waits); busy false when none runs.
+    void cmdTexImportProgress(double id, const Value &)
+    {
+        std::shared_ptr<texpack::Progress> progress;
+        {
+            std::lock_guard<std::mutex> lock(g_texImportLock);
+            progress = g_texProgress;
+        }
+        Value out = Value::object().set("busy", progress != nullptr);
+        if (progress)
+            out.set("files", progress->files.load()).set("filesTotal", progress->filesTotal.load())
+                .set("placing", progress->placing.load())
+                .set("bytes", progress->bytes.load()).set("bytesTotal", progress->bytesTotal.load());
+        reply(id, out);
+    }
+
+    // Drops a picked plan, or stops a running import while it copies (once its renames start it finishes or rolls
+    // back by itself).
+    void cmdTexImportCancel(double id, const Value &)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_texImportLock);
+            g_texImport.reset();
+            if (g_texProgress)
+                g_texProgress->cancel = true;
+        }
+        reply(id, Value::object());
+    }
+
+    // At start, before any import can run: undoes an import a crash or a killed launcher left between its renames, and
+    // deletes the staging folder (it can hold gigabytes). Holds g.busy, so an import or discard the page starts meanwhile
+    // fails with "Another file operation is still running." (the page shows it; trying again later works).
+    void startTexImportRecover()
+    {
+        std::error_code ec;
+        if (!fs::exists(fs::symlink_status(texRootDir() / ".import-tmp", ec)) || g.busy.exchange(true))
+            return;
+        std::thread([]
+        {
+            std::string note;
+            {
+                TexWriting writing;
+                texpack::recover(texRootDir(), note);
+            }
+            if (!note.empty())
+                std::fprintf(stderr, "toa_launcher: %s\n", note.c_str());
+            g.busy = false;
+        }).detach();
+    }
+
+    // The row's "Discard the interrupted import", for when recover() cannot finish: texpack::discard puts back what it
+    // can, keeps old files that cannot go back in textures/SLUS-21386/import-leftovers, then deletes .import-tmp.
+    void cmdTexImportDiscard(double id, const Value &)
+    {
+        if (gameRunning() || otherGameProcess())
+        {
+            fail(id, "Close the game first: it reads the texture pack.");
+            return;
+        }
+        runJob(id, [](std::string &error) -> Value
+        {
+            std::string message;
+            bool ok;
+            {
+                TexWriting writing;
+                ok = texpack::discard(texRootDir(), message);
+            }
+            texpack::forgetCount();
+            if (!ok)
+            {
+                error = message;
+                return Value();
+            }
+            return Value::object().set("message", message);
+        });
     }
 
     void cmdClearCache(double id, const Value &)
@@ -1639,7 +1940,7 @@ namespace
         {"disc", cmdDisc},         {"play", cmdPlay},                 {"stop", cmdStop},             {"saves", cmdSaves},
         {"backup", cmdBackup},     {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
         {"open", cmdOpen},         {"thumb", cmdThumb},               {"swapSystem", cmdSwapSystem}, {"shortcut", cmdShortcut},
-        {"cacheInfo", cmdCacheInfo}, {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
+        {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard}, {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
         {"ready", cmdReady},
     };
 
@@ -2079,6 +2380,7 @@ int main(int argc, char *argv[])
             return 0;
         }
     }
+    startTexImportRecover(); // after the lock: only one launcher touches the textures folder
     const int status = g_application_run(G_APPLICATION(g_app), argc, argv);
     if (g.game.reader.joinable())
     {

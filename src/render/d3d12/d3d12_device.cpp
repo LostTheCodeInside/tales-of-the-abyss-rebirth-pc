@@ -190,6 +190,15 @@ namespace toa::render
             bool gsMemoryOp(const GsMemoryOp &op) override;
             const std::string &error() const override { return m_error; }
             DeviceCounters counters() const override { return m_counters; }
+            uint64_t localMemoryUsedMB() const override
+            {
+                ComPtr<IDXGIAdapter3> adapter;
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (!m_adapter || FAILED(m_adapter.As(&adapter)) ||
+                    FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+                    return 0u;
+                return (info.CurrentUsage + (1u << 19)) >> 20;
+            }
             WaitSiteCounters waitSites() const override { return m_sites; }
             bool presentSupported() const override { return m_presentEnabled; }
             bool attachPresent(const PresentWindow &window) override;

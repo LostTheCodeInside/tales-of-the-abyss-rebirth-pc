@@ -11,7 +11,7 @@
 // Files are swapped inside the game folder: the old file is kept as <name>.old (a hard link, or a copy) and the new
 // one is renamed over it, so no file is missing meanwhile; the launcher goes last; a step that fails puts every file
 // back. The .old files and the update folder go at the next start. Settings, saves, states, the shader cache, the
-// disc files and logs are never touched. Every network step has timeouts and a size limit, and uses HTTPS only.
+// disc files, logs and texture packs (textures/) are never touched. Every network step has timeouts and a size limit, and uses HTTPS only.
 #include "update_impl.h"
 #include <algorithm>
 #include <cctype>
@@ -39,11 +39,14 @@ namespace update
         // folders the release does not own (kFileDirs: anything else the player keeps there is never touched)
         const char *const kTopFiles[] = {"toa.exe",      "toa_launcher.exe", "SDL3.dll",  "pcsx2gs.dll",
                                          "CHANGELOG.md", "LICENSE",          "PLAYING.md", "README.txt",
-                                         "models/realesr-animevideov3.toaesr"};
+                                         "recomplauncher.json", "models/realesr-animevideov3.toaesr"};
         const char *const kFileDirs[] = {"models"}; // the folders of kTopFiles' deeper names: plain folders only
         // the folders a release owns: whatever is in them comes from the release
         const char *const kTrees[] = {"launcher-ui", "resources", "licenses"};
         constexpr const char *kLauncher = "toa_launcher.exe";
+        // the player's own folders: a package entry in one is refused even if a later list names it (texture packs and
+        // their dumps live in textures/SLUS-21386/; compared without case, as Windows names are)
+        const char *const kUserDirs[] = {"textures"};
 
         std::vector<std::string> split(const std::string &rel)
         {
@@ -676,6 +679,10 @@ namespace update
         if (std::any_of(std::begin(kTopFiles), std::end(kTopFiles), [&](const char *t) { return rel == t; }))
             return true;
         const std::vector<std::string> parts = split(rel);
+        std::string first = parts.empty() ? std::string() : parts[0];
+        std::transform(first.begin(), first.end(), first.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        if (std::any_of(std::begin(kUserDirs), std::end(kUserDirs), [&](const char *t) { return first == t; }))
+            return false;
         if (parts.size() == 1)
             return false;
         return std::any_of(std::begin(kTrees), std::end(kTrees), [&](const char *t) { return parts[0] == t; });

@@ -14,7 +14,16 @@ struct Constants
 };
 [[vk::push_constant]] ConstantBuffer<Constants> pc : register(b0);
 [[vk::binding(0, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<unorm float4> picture : register(u0);
+#ifdef SHARP_F16
+// -DSHARP_F16=1 (PS2X_NATIVE_PRESENT_SHARP_FAST): the pass of a picture shrunk on one axis and magnified on the other writes an
+// unclamped float16 picture; the present's linear blit then magnifies it and clamps, so the overshoot is clamped after the linear
+// step, as in the two-pass order.
+[[vk::binding(2, 0)]] [[vk::image_format("rgba16f")]] RWTexture2D<float4> outimg : register(u2);
+#define SHARP_STORE(v) (v)
+#else
 [[vk::binding(2, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<unorm float4> outimg : register(u2);
+#define SHARP_STORE(v) saturate(v)
+#endif
 
 static const int kMaxTaps = 36;      // per axis: Lanczos-3 up to 6x smaller (2 * 3 * 6 taps); a smaller window cuts the outer lobes
 static const float kPi = 3.14159265f;
@@ -106,5 +115,5 @@ float weight(Axis a, int i)
             total += w;
         }
     }
-    outimg[int2(id.xy)] = saturate(sum / max(total, 1e-6f));
+    outimg[int2(id.xy)] = SHARP_STORE(sum / max(total, 1e-6f));
 }

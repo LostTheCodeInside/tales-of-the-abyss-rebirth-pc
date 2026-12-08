@@ -12,6 +12,7 @@
 #pragma once
 
 #include "gs_memory.h"
+#include "gs_tex_pack.h"
 #include "gs_tex_upscale.h"
 #include "native_frame_timing.h"
 #include "render_device.h"
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <memory>
 #include <string>
@@ -425,6 +427,14 @@ namespace toa::render
             uint8_t hdState = 0;
             uint8_t hdScale = 0;
             std::unique_ptr<Texture> hdIcon;
+            // texpack-native (PS2X_NATIVE_TEXTURE_PACK): the pack's replacement of this texture at `packVersion` (0: not
+            // looked up at this version, 1: a load queued, 2: made or none), at packScale texels per GS texel. Drawn only in
+            // state 2: after new texels the replacement is kept unbound until the lookup finds the same name again (packPath).
+            uint8_t packState = 0;
+            const std::string *packPath = nullptr; // the pack file packTex (or the queued load) is from (owned by m_pack)
+            uint8_t packScale = 0;
+            uint64_t packTag = 0;
+            std::shared_ptr<Texture> packTex; // shared with m_packGpu (and other slots with the same replacement)
         };
 
         void flush();
@@ -807,6 +817,49 @@ namespace toa::render
         };
         void hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
         bool m_hdIcons = false;
+        bool m_packAfMips = true; // pack draws under AF read one level, no taps (PS2X_NATIVE_TEXTURE_PACK_AF=taps: AF taps)
+        // texpack-native-1208: PCSX2-format replacement packs (PS2X_NATIVE_TEXTURE_PACK=<folder>, unset or 0 = off; main.cpp sets it
+        // from toa.ini Display.TexturePack when the PCSX2 GS's pack folder holds replacements/). The key is
+        // PCSX2's name (gs_tex_pack_key.h), the load runs on its own worker (gs_tex_pack.h); a replacement is drawn through the
+        // HD icon path (scaled sampler at packScale). Budget m_packBudget of GPU memory, LRU by CachedTexture::used.
+        void packCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
+        void packTake();
+        bool packStaleReady(const GSTex0Reg &t, uint64_t clamp, const std::bitset<512> &pages);
+        void packDrop(CachedTexture &slot);
+        void packRelease(CachedTexture &slot);
+        std::unique_ptr<texpack::Index> m_pack;
+        std::unique_ptr<texpack::Worker> m_packWorker;
+        std::vector<uint8_t> m_packTemp;
+        uint64_t m_packNextTag = 0;
+        size_t m_packBytesNow = 0, m_packBudget = 0, m_packFieldBytes = 0; // m_packBytesNow: m_packGpu's textures
+        // The GPU copies of the replacements by (pack file, game texture size), shared by every slot that finds that name: a
+        // slot made again (battle textures come and go) binds the copy at once, with no worker job and no upload. LRU within
+        // m_packBudget; an entry out takes its slots' binds with it.
+        struct PackGpu
+        {
+            std::shared_ptr<Texture> tex;
+            uint8_t scale = 1;
+            size_t bytes = 0;
+            uint64_t used = 0;
+        };
+        std::map<std::tuple<const std::string *, uint32_t, uint32_t>, PackGpu> m_packGpu;
+        std::vector<std::shared_ptr<Texture>> m_packRetired; // released this field: kept draws may still read them
+        uint64_t m_packShared = 0;                           // lookups bound from m_packGpu
+        uint64_t m_packHashed = 0, m_packHashMicros = 0, m_packMisses = 0, m_packHits = 0, m_packMade = 0, m_packFailed = 0, m_packEvicted = 0,
+                 m_packStale = 0, m_packFiltered = 0, m_packIneligible = 0, m_packDraws = 0, m_packAfDraws = 0, m_packRegionSkipped = 0, m_packQueueFull = 0,
+                 m_packFieldCapped = 0;
+        // Stale class: the CPU copy of a texture's pages is older than the GPU's (a draw wrote them last). Hashed from the CPU copy
+        // when the CPU wrote every hashed bit since (GSMemory::validWords); else the texture keeps its own texels until they
+        // change (no read-back: a GPU wait). m_packStaleDropped: such lookups of a slot that had a replacement drawn before.
+        uint32_t m_packLogged = 0;
+        uint64_t m_packKept = 0, m_packStaleWritten = 0, m_packStaleDropped = 0;
+        size_t m_packBytesPeak = 0, m_packMaxFieldBytes = 0;
+        uint64_t m_packUploadBytes = 0, m_packTakeMicros = 0, m_packFieldHashUs = 0, m_packFieldTakeUs = 0,
+                 m_packMaxHashUs = 0, m_packMaxTakeUs = 0;
+        bool m_vramLog = false, m_packNoBind = false, m_packCappedNow = false; // m_packCappedNow: the field's upload cap is reached
+        uint64_t m_vramPeakMB = 0;
+        std::vector<texpack::Result> m_packWaiting;              // results over the field's upload cap: next field
+        void packLine(bool final);
         std::vector<HdIconHash> m_hdIconHashes;
         const void *m_hdIconTable = nullptr;
         std::array<uint32_t, 12> m_hdIconLabels{};

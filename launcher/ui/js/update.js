@@ -40,7 +40,7 @@ function progressLine(progress) {
 // quiet: the check when the launcher opens - no snackbar when there is nothing new or GitHub can't be reached, and
 // no pop-up for the version the player chose to skip.
 export async function checkForUpdate({ quiet = false } = {}) {
-  if (update.phase === 'checking' || update.phase === 'installing') return;
+  if (byQuiver() || update.phase === 'checking' || update.phase === 'installing') return;
   update.phase = 'checking';
   update.error = '';
   repaint();
@@ -92,6 +92,7 @@ async function offerUpdate(answer) {
 // ---- Installing ----------------------------------------------------------------------------------------------
 
 async function install(answer) {
+  if (byQuiver()) return;
   if (state.running) {
     snackbar('Close the game first. Your files are unchanged.');
     return;
@@ -171,13 +172,27 @@ on('updateProgress', (progress) => {
 
 // ---- The Tools page's card -----------------------------------------------------------------------------------
 
+// A copy the Quiver launcher installed (it writes .quiver-version beside the program): Quiver replaces the files on an
+// update, so this launcher neither checks nor installs (two updaters would fight over the same files).
+function byQuiver() {
+  return state.init.updatesBy === 'quiver';
+}
+
+function releasePageButton() {
+  return h('button', { class: 'button button--outlined', type: 'button', onclick: () => call('open', { what: 'releases' }).catch(() => {}) },
+    icon('open'), 'Release page');
+}
+
 function cardStatus() {
   const answer = update.checked;
   const current = state.init.version;
+  if (byQuiver()) {
+    return { title: `Version ${current}`, text: 'Updates are managed by Quiver. New versions are on the release page.',
+      action: releasePageButton() };
+  }
   if (state.init.updatesReady === false) {
     return { title: `Version ${current}`, text: 'Updates aren\'t set up in this build. New versions are on the release page.',
-      action: h('button', { class: 'button button--outlined', type: 'button', onclick: () => call('open', { what: 'releases' }).catch(() => {}) },
-        icon('open'), 'Release page') };
+      action: releasePageButton() };
   }
   switch (update.phase) {
     case 'checking':
@@ -208,9 +223,10 @@ function cardStatus() {
 }
 
 // updatesReady: true = the updater is there; false = a build without the release key; absent = a host without the
-// updater (the macOS app): no card at all.
+// updater (Linux, macOS): no card at all, unless Quiver keeps the copy up to date (updatesBy, any host): then the card
+// says so, without the switch.
 export function updateCard() {
-  if (state.init.updatesReady === undefined) return null;
+  if (state.init.updatesReady === undefined && !byQuiver()) return null;
   const status = cardStatus();
   const key = 'Launcher.CheckUpdates';
   return h('div', { class: 'card list update-card', id: 'update-card' },
@@ -220,7 +236,7 @@ export function updateCard() {
         h('div', { class: 'row__supporting' }, status.text),
         status.bar ?? null),
       h('div', { class: 'row__control' }, status.action ?? null)),
-    h('div', { class: 'row' },
+    byQuiver() ? null : h('div', { class: 'row' },
       h('div', {},
         h('div', { class: 'row__title', id: `label-${key}` }, 'Check for updates when the launcher opens'),
         h('div', { class: 'row__supporting' }, 'Asks GitHub for a newer release. Nothing is installed without your OK.')),
@@ -241,7 +257,7 @@ const railPhase = { download: 'Downloading', check: 'Checking the files', replac
 // marker), while it installs, once it is installed and when the install failed. Nothing without the updater.
 function railContent() {
   const answer = update.checked;
-  if (state.init.updatesReady !== true || !answer?.newer) return null;
+  if (byQuiver() || state.init.updatesReady !== true || !answer?.newer) return null;
   const line = (text, muted = false) => h('span', { class: `rail-update__line${muted ? ' rail-update__line--muted' : ''}` }, text);
   const title = (text) => h('span', { class: 'rail-update__title', id: 'rail-update-title' }, text);
   const action = (label, onclick, extra = '', aria = null) => h('button', { class: `button rail-update__action${extra}`, type: 'button',
@@ -292,5 +308,5 @@ export function startUpdates(init, testMode) {
     update.phase = 'installing';
     return;
   }
-  if (!testMode && init.updatesReady === true && state.settings['Launcher.CheckUpdates'] !== '0') checkForUpdate({ quiet: true });
+  if (!testMode && !byQuiver() && init.updatesReady === true && state.settings['Launcher.CheckUpdates'] !== '0') checkForUpdate({ quiet: true });
 }

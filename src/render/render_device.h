@@ -651,6 +651,9 @@ namespace toa::render
         virtual const std::string &error() const = 0;
         virtual DeviceCounters counters() const { return {}; }
         virtual WaitSiteCounters waitSites() const { return {}; }
+        // The GPU memory this process uses on the device's own (local) memory, MB; 0 = unknown. A driver query, not cheap
+        // enough for every frame: the FPS bar asks it at most once a second.
+        virtual uint64_t localMemoryUsedMB() const { return 0u; }
 
         // Presenting on a window (DeviceOptions::present). attachPresent makes the surface (false: none, see error());
         // present draws a frame and queues it for the display, waiting at most for an earlier present still in flight;

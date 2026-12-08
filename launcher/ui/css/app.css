@@ -992,6 +992,21 @@ button { font: inherit; }
 }
 .list > .ai-panel { border-top: none; }
 .ai-panel > * + * { border-top: 1px solid var(--md-sys-color-outline-variant); }
+/* Texture pack (texpack-ui-1208): Import is the row's action; the switches sit smaller in the panel under it. Lines with
+   nothing to say (Linux PNG note, last import) take no room. */
+.texpack-png:empty, .texpack-note:empty { display: none; }
+.texpack-note { color: var(--md-sys-color-primary); }
+.texpack-progress:not([hidden]) { display: flex; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.texpack-progress .button { margin-inline-start: -4px; }
+/* An interrupted import recovery could not finish: where the old textures are, and the way out. Error colour, as imports
+   are refused until it is cleared. */
+.texpack-interrupted:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: var(--md-sys-color-error); }
+.texpack-interrupted > span { display: inline-flex; align-items: center; gap: 6px; }
+.texpack-interrupted .button { margin-inline-start: -4px; }
+.texpack-options > .row { min-height: 48px; padding-top: 6px; padding-bottom: 6px; }
+.texpack-options .row__title { font: var(--md-sys-typescale-label-large); }
+.texpack-options .row__supporting { font: var(--md-sys-typescale-body-small); }
+.texpack-use { display: flex; align-items: center; gap: 8px; }
 
 /* The active rail item wears the stone's cut corners (components.css "Cut corners"). */
 .rail__item[aria-current="page"] .rail__indicator {

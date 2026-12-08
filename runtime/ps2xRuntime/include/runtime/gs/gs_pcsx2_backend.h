@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -45,6 +46,18 @@ public:
     static bool HostUiVisible();
     // Any thread: fields presented so far (the F3 counter's "Screen").
     static uint64_t Presents();
+    // Any thread: the GPU memory PCSX2's GS device uses (MB) as of its last query; 0 = no source (older library, no
+    // budget query). Each call asks the library to query again on its GS thread, at most once a second.
+    static uint64_t VramMB();
+    // Any thread, every platform: the folder toa runs from (Windows: GetModuleFileNameW; Linux: /proc/self/exe; else the
+    // current folder).
+    static std::filesystem::path ExeFolder();
+    // Any thread, every platform (texpack-native-1208): the texture pack folder, the one lookup for both renderers (the
+    // PCSX2 GS's texture_dir, the native renderer's PS2X_NATIVE_TEXTURE_PACK, the dump folder): PS2X_PCSX2_TEXTURE_DIR, else
+    // textures/SLUS-21386 in PS2X_DATA_DIR (unset: the exe folder), else the first of the exe folder and up to three folders
+    // above it holding textures/SLUS-21386/replacements (a build folder's bin/ in the repository); with none, the data
+    // folder's. fromEnv: it came from PS2X_PCSX2_TEXTURE_DIR. The caller checks <folder>/replacements.
+    static std::filesystem::path TexturePackFolder(bool *fromEnv = nullptr);
 
     GSPcsx2Backend();
     ~GSPcsx2Backend() override;

@@ -18,6 +18,7 @@ export const state = {
   startedAt: 0,
   lastRun: null,
   page: 'play',
+  texImporting: false, // settings.js: a texture pack import runs (Play is off)
 };
 
 const PAGES = ['play', 'settings', 'controls', 'saves', 'tools'];
@@ -261,10 +262,10 @@ function primaryAction() {
   const ready = discReady();
   return h('div', { class: 'hero__go' },
     h('button', {
-      class: 'button button--filled button--hero', type: 'button', disabled: !ready,
+      class: 'button button--filled button--hero', type: 'button', disabled: !ready || state.texImporting,
       onclick: () => play(false, ''),
     }, icon('play'), 'Play'),
-    ready ? null
+    ready ? (state.texImporting ? h('div', { class: 'hero__hint' }, icon('download', 'icon--sm'), 'Importing a texture pack…') : null)
       : state.disc?.extract?.running
         ? h('div', { class: 'hero__hint' }, icon('disc', 'icon--sm'), 'Copying the game\'s files…')
         : state.disc?.iso || state.disc?.extract?.error

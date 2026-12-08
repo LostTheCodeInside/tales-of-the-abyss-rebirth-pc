@@ -53,6 +53,13 @@ All but the last are also in the launcher's Settings page.
 | `[Display] Renderer` | Display > Renderer | `native-vk` (default): the port's own Vulkan renderer, which also draws the in-between frames above 60 fps; `pcsx2`: PCSX2's GS renderer. Without a usable Vulkan device the game starts with PCSX2's GS |
 | `[Game] SaveFormat` | none | one file per save in `savedata\` (default) or `card` (keep the memory card file) |
 
+## Texture packs
+
+Settings > Textures and text > Import Texture Pack copies a pack in PCSX2's format (a `.zip` or a folder) into
+`textures/SLUS-21386/replacements/` next to the game; packs made for PCSX2 can also be copied there by hand. The
+Native renderer (Windows, Linux) and Renderer `pcsx2` (Windows) show them; the Native renderer shows a pack at most
+at the chosen resolution. HD packs cost GPU time. The macOS launcher has no import yet.
+
 ## Saves
 
 Saves are written next to the game (`savedata\`, or a memory card file with `SaveFormat = card`). The launcher's
@@ -60,12 +67,12 @@ Saves page backs them up.
 
 ## Updating from 0.1.0
 
-The 0.1.0 launcher cannot update itself, so move to 0.2.0 by hand once:
+The 0.1.0 launcher cannot update itself, so move to a newer version by hand once:
 
-1. Unzip 0.2.0 into a new folder.
+1. Unzip the new version into a new folder.
 2. Copy `toa.ini` and `savedata\` from the old folder into the new one.
 3. Copy `disc\` as well, or let the new launcher set up the game's files again from your disc image.
-4. Keep the old folder until 0.2.0 starts and your saves load.
+4. Keep the old folder until the new version starts and your saves load.
 
 From 0.2.0 on, the launcher on Windows checks for new versions and installs them itself (Tools > Updates). On Linux
 and macOS, download the new archive and move your files the same way.

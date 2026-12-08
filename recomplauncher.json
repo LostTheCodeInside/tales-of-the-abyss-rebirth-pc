@@ -1,0 +1,6 @@
+{
+  "format": 1,
+  "start": {
+    "program": ["toa_launcher.exe", "toa_launcher", "Tales of the Abyss.app"]
+  }
+}

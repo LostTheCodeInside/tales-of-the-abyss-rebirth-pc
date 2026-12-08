@@ -9,13 +9,17 @@
 #include "GS/Renderers/Common/GSRenderer.h"
 #if defined(_WIN32)
 #include "GS/Renderers/DX11/GSDevice11.h"
+#include <dxgi1_4.h>
 #define PCSX2GS_EXPORT extern "C" __declspec(dllexport)
 #else
+#include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include <X11/Xlib.h>
 #define PCSX2GS_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -237,6 +241,62 @@ namespace
 #endif
     }
 
+    // The port's FPS bar VRAM field (pcsx2gs_vram_mb): the GPU memory this process uses on the GS device's own memory,
+    // queried here on the GS thread while the port keeps asking (bar on), at most once a second. 0 = no source.
+    std::atomic<int64_t> g_vramAskedNs{0};
+    std::atomic<uint64_t> g_vramMb{0};
+    int64_t g_vramQueriedNs = 0;
+
+    int64_t SteadyNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    uint64_t QueryVramMb()
+    {
+        if (!g_gs_device)
+            return 0u;
+#if defined(_WIN32)
+        if (g_gs_device->GetRenderAPI() != RenderAPI::D3D11)
+            return 0u;
+        ID3D11Device1 *device = GSDevice11::GetInstance()->GetD3DDevice();
+        wil::com_ptr_nothrow<IDXGIDevice> dxgi;
+        wil::com_ptr_nothrow<IDXGIAdapter> adapter;
+        wil::com_ptr_nothrow<IDXGIAdapter3> adapter3;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(dxgi.put()))) || FAILED(dxgi->GetAdapter(adapter.put())) ||
+            FAILED(adapter->QueryInterface(IID_PPV_ARGS(adapter3.put()))) ||
+            FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+            return 0u;
+        return (info.CurrentUsage + (1u << 19)) >> 20;
+#else
+        if (g_gs_device->GetRenderAPI() != RenderAPI::Vulkan)
+            return 0u;
+        const GSDeviceVK *device = GSDeviceVK::GetInstance();
+        if (!device->GetOptionalExtensions().vk_ext_memory_budget || !device->GetAllocator())
+            return 0u;
+        // With the extension VMA's heap usage is the driver's (this process's use of each heap).
+        const VkPhysicalDeviceMemoryProperties *props = nullptr;
+        vmaGetMemoryProperties(device->GetAllocator(), &props);
+        VmaBudget budgets[VK_MAX_MEMORY_HEAPS] = {};
+        vmaGetHeapBudgets(device->GetAllocator(), budgets);
+        uint64_t bytes = 0u;
+        for (u32 i = 0; props && i < std::min<u32>(props->memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++i)
+            if (props->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                bytes += budgets[i].usage;
+        return (bytes + (1u << 19)) >> 20;
+#endif
+    }
+
+    void UpdateVram()
+    {
+        const int64_t now = SteadyNs();
+        if (now - g_vramAskedNs.load(std::memory_order_relaxed) > 2000000000 || now - g_vramQueriedNs < 1000000000)
+            return;
+        g_vramQueriedNs = now;
+        g_vramMb.store(QueryVramMb(), std::memory_order_relaxed);
+    }
+
     void Vsync(const Pcsx2GsPrivRegs *regs)
     {
         if (!g_open || !regs)
@@ -250,6 +310,7 @@ namespace
         // As PCSX2's MTGS: CSR.FIELD (bit 13) picks the field.
         GSvsync((regs->csr & 0x2000u) ? 0u : 1u, true);
         WritePresentStats();
+        UpdateVram();
     }
 
     void Reset()
@@ -378,6 +439,14 @@ PCSX2GS_EXPORT void pcsx2gs_set_fatal_handler(void (*handler)(const char *messag
 PCSX2GS_EXPORT void pcsx2gs_set_fatal_progress(uint64_t (*progress)())
 {
     pcsx2gs::robust::g_fatal_progress.store(progress);
+}
+
+// The FPS bar's VRAM field: the last queried GPU memory use (MB, 0 = none yet or no source). Any thread; each call
+// keeps the GS thread querying (once a second) for two more seconds. Exported on its own so that the API table stays.
+PCSX2GS_EXPORT uint64_t pcsx2gs_vram_mb()
+{
+    g_vramAskedNs.store(SteadyNs(), std::memory_order_relaxed);
+    return g_vramMb.load(std::memory_order_relaxed);
 }
 
 // The aspect ratio while the game runs (0 = 4:3, 1 = 16:9, 2 = fill the window), read at every present: the port uses

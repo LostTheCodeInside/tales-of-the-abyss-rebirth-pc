@@ -189,6 +189,9 @@ namespace toa::config
             {"Display", "PrebakeWhilePlaying", "1"}, // esrgan: the game bakes missing textures with spare GPU time (toa.exe: on unless "0")
             {"Display", "NativeHdIcons", "1"},      // Native (Vulkan): button icons from the port's own HD art above 1x; on by default (btn-hd-1130; toa.exe: on unless "0")
             {"Display", "NativePresentSharp", "1"}, // Native (Vulkan): the window present shrinks the picture with Lanczos-3; on by default (sharp-default-1128, macOS too; toa.exe: on unless "0")
+            {"Display", "TexturePack", "1"},        // PCSX2 GS: HD texture packs from textures/SLUS-21386/replacements; on by default (toa.exe sets PS2X_PCSX2_TEXTURES from it; the environment wins)
+            {"Display", "TexturePrecache", "0"},    // PCSX2 GS: load the whole pack at start (PS2X_PCSX2_TEXTURE_PRECACHE)
+            {"Display", "TextureDump", "0"},        // PCSX2 GS: write each texture to textures/SLUS-21386/dumps, for pack makers (PS2X_PCSX2_TEXTURE_DUMP)
             {"Display", "FpsCounter", "0"},
             {"Display", "Renderer", "native-vk"}, // the default (renderer-default-1128); pcsx2 / builtin only when toa.ini says so
             {"Display", "Fullscreen", "0"}, // old key: still read by toa.exe as borderless when Mode is absent; the page writes Mode
@@ -328,7 +331,7 @@ namespace toa::config
             if (key == "Mode")
                 return oneOf(value, {"windowed", "borderless", "exclusive"});
             if (key == "FXAA" || key == "NativeFXAA" || key == "NativeHdText" || key == "NativeHdIcons" || key == "NativePresentSharp" || key == "FpsCounter" || key == "Fullscreen" ||
-                key == "PrebakeBackground" || key == "PrebakeWhilePlaying")
+                key == "PrebakeBackground" || key == "PrebakeWhilePlaying" || key == "TexturePack" || key == "TexturePrecache" || key == "TextureDump")
                 return oneOf(value, {"0", "1"});
             return false;
         }

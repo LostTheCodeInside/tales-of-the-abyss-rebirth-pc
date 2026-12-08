@@ -26,6 +26,7 @@ target_sources(toa_launcher_mac PRIVATE "${toa_launcher_icns}")
 set_source_files_properties("${toa_launcher_icns}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 set_target_properties(toa_launcher_mac PROPERTIES MACOSX_BUNDLE_ICON_FILE "${toa_launcher_icns_name}")
 
+set_property(TARGET toa_launcher_mac APPEND PROPERTY LINK_DEPENDS ${TOA_LAUNCHER_UI_FILES})
 add_custom_command(TARGET toa_launcher_mac POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E rm -rf "$<TARGET_BUNDLE_CONTENT_DIR:toa_launcher_mac>/Resources/launcher-ui"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/../ui"

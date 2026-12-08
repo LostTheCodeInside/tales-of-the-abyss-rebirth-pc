@@ -6,7 +6,7 @@ if(CMAKE_HOST_APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4 CACHE STRING "Minimum macOS version")
 endif()
 # VERSION: the one version of the port (toa_launcher.exe's resources and manifest, the launcher pages, the macOS bundle).
-project(TalesOfTheAbyssPC VERSION 0.2.0 LANGUAGES C CXX)
+project(TalesOfTheAbyssPC VERSION 0.3.0 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJC) # SDL3 Cocoa video (.m) calls enable_language(OBJC) in a function scope; must be global
     enable_language(OBJCXX) # the launcher's host (launcher/macos/host.mm)

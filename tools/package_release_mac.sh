@@ -3,6 +3,7 @@
 #   Tales of the Abyss.app   the launcher (launcher-ui inside)       toa                 the game
 #   libSDL3.0.dylib          SDL3, found by toa through @rpath       libMoltenVK.dylib   Vulkan on Metal (toa loads it first)
 #   LICENSE  licenses/  CHANGELOG.md  PLAYING.md  README.txt
+#   recomplauncher.json      tells launchers that install from GitHub releases (Quiver) to start the app
 # The game keeps toa.ini, memcards and the disc files next to toa, so toa and its libraries stay beside the app, not in it.
 # Every Mach-O is arm64, links nothing from Homebrew, and gets an ad-hoc signature (inner files first, then the app);
 # a Developer ID signature and notarization are a separate step. No disc data, no models (no AI upscaling on macOS).
@@ -36,7 +37,12 @@ sdl=$build/bin/libSDL3.0.dylib
 [[ -f $sdl ]] || sdl=$(find "$build" -name libSDL3.0.dylib -type f -o -name libSDL3.0.dylib -type l | head -1)
 [[ -n $sdl && -e $sdl ]] || die "no libSDL3.0.dylib under $build"
 if [[ -z $app ]]; then
-    app=$(find build-launcher "$build" -maxdepth 4 -name "Tales of the Abyss.app" -type d 2>/dev/null | head -1)
+    # only the .app of the given build: another build dir may hold an older launcher
+    apps=$(find "$build" -maxdepth 4 -name "Tales of the Abyss.app" -type d -prune 2>/dev/null)
+    [[ -n $apps ]] || die "no Tales of the Abyss.app under $build (build toa_launcher_mac there, or pass --app)"
+    [[ $(wc -l <<<"$apps") -eq 1 ]] || die "more than one Tales of the Abyss.app under $build, pass --app:
+$apps"
+    app=$apps
 fi
 [[ -n $app && -d $app ]] || die "no Tales of the Abyss.app (--app)"
 if [[ -z $mvk ]]; then
@@ -73,6 +79,7 @@ for l in licenses/*; do
     cp "$l" "$stage/licenses/"
 done
 cp LICENSE "$stage/LICENSE"
+cp recomplauncher.json "$stage/recomplauncher.json"
 cp "$mvklic" "$stage/licenses/MoltenVK-APACHE-2.0.txt"
 cp "$docs/CHANGELOG.md" "$docs/PLAYING.md" "$stage/"
 cp "$docs/CHANGELOG.md" "$stage/Tales of the Abyss.app/Contents/Resources/launcher-ui/CHANGELOG.md"

@@ -353,13 +353,24 @@ namespace toa
         }
         if (name.back() == '.' || name.back() == ' ')
             return false;
-        // Device names (NUL, COM1.txt, ...) open a device instead of a file.
+        // Device names (NUL, COM1.txt, CONIN$, superscript COM1-3, "NUL .png", ...) open a device instead of a file: the stem
+        // before the first dot, trailing spaces trimmed, compared without case.
         std::string stem(name.substr(0, name.find('.')));
+        while (!stem.empty() && stem.back() == ' ')
+            stem.pop_back();
         for (char &ch : stem)
             ch = static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
-        return !(stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
-                 (stem.size() == 4u && (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0) && stem[3] >= '0' &&
-                  stem[3] <= '9'));
+        if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$" ||
+            stem == "CLOCK$")
+            return false;
+        if (stem.rfind("COM", 0) == 0 || stem.rfind("LPT", 0) == 0)
+        {
+            const std::string digit = stem.substr(3);
+            if ((digit.size() == 1u && digit[0] >= '0' && digit[0] <= '9') || digit == "\xC2\xB9" || digit == "\xC2\xB2" ||
+                digit == "\xC2\xB3")
+                return false;
+        }
+        return true;
     }
 
     std::optional<fs::path> childPath(const fs::path &directory, std::string_view name)

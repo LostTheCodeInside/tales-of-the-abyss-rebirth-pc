@@ -158,6 +158,8 @@ target_include_directories(pcsx2_gs INTERFACE
 add_library(pcsx2gs_api INTERFACE)
 target_include_directories(pcsx2gs_api INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_library(pcsx2_gs_host STATIC compat/HostStubs.cpp compat/Pcsx2ConfigGS.cpp)
+# ps2_fps_bar.h: the FPS bar layout shared with the other renderers (header-only).
+target_include_directories(pcsx2_gs_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime/ps2xRuntime/include")
 target_link_libraries(pcsx2_gs_host PRIVATE pcsx2_flags)
 target_link_libraries(pcsx2_gs_host PUBLIC pcsx2gs_api) # the menu types (pcsx2gs_host.h)
 if(WIN32)

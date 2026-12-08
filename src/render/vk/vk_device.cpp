@@ -71,7 +71,14 @@
 #endif
 #ifndef TOA_RENDER_NO_SHARP_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_PRESENT_SHARP is compiled out
 #include "gs_sharp_cs_spirv.h"
+// PS2X_NATIVE_PRESENT_SHARP_FAST's shader (gs_sharp.hlsl with -DSHARP_F16): a prebuilt shader dir without it (macOS) leaves the
+// float16 path out (today's passes)
+#if __has_include("gs_sharp_f16_cs_spirv.h")
+#include "gs_sharp_f16_cs_spirv.h"
+#define TOA_RENDER_SHARP_FAST 1
 #endif
+#endif
+#include "../present_sharp_path.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -83,6 +90,10 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#endif
+#include "vk_pipeline_cache.h" // pipecache-1208: PS2X_NATIVE_PIPELINE_CACHE
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> // _NSGetExecutablePath (the pipeline cache's default folder)
 #endif
 
 #include <algorithm>
@@ -148,6 +159,9 @@ namespace toa::render
     X(vkCreateGraphicsPipelines) \
     X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) \
+    X(vkCreatePipelineCache) \
+    X(vkDestroyPipelineCache) \
+    X(vkGetPipelineCacheData) \
     X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) \
@@ -521,6 +535,23 @@ namespace toa::render
             bool gsMemoryOp(const GsMemoryOp &op) override;
             const std::string &error() const override { return m_error; }
             DeviceCounters counters() const override { return m_counters; }
+            uint64_t localMemoryUsedMB() const override
+            {
+                // VK_EXT_memory_budget (a physical-device query: supported is enough): heapUsage of the device-local heaps is
+                // this process's use there.
+                if (!m_getMemoryProperties2)
+                    return 0u;
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+                VkPhysicalDeviceMemoryProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+                props.pNext = &budget;
+                m_getMemoryProperties2(m_physical, &props);
+                uint64_t bytes = 0u;
+                const uint32_t heaps = std::min<uint32_t>(props.memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
+                for (uint32_t i = 0; i < heaps; ++i)
+                    if (props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                        bytes += budget.heapUsage[i];
+                return (bytes + (1u << 19)) >> 20;
+            }
             WaitSiteCounters waitSites() const override
             {
                 WaitSiteCounters w = m_sites;
@@ -700,6 +731,7 @@ namespace toa::render
 #endif
             VkInstance m_instance = VK_NULL_HANDLE;
             VkPhysicalDevice m_physical = VK_NULL_HANDLE;
+            PFN_vkGetPhysicalDeviceMemoryProperties2 m_getMemoryProperties2 = nullptr; // set when VK_EXT_memory_budget is there
             VkDevice m_device = VK_NULL_HANDLE;
             VkQueue m_queue = VK_NULL_HANDLE;
             VkQueue m_presentQueue = VK_NULL_HANDLE; // PS2X_FRAME_RATE_WARP_SHOWTHREAD: the presenter's own queue (a second one of the family), else m_queue
@@ -768,7 +800,8 @@ namespace toa::render
             bool fxaaScratch(uint32_t width, uint32_t height, VkTexture *&scratch); // scratch null: not built in (the plain merge)
             void fxaaBind(VkDescriptorSet set, VkTexture &scratch, VkTexture &image);
             void fxaaPass(VkDescriptorSet set, VkTexture &scratch, uint32_t width, uint32_t height); // in m_cmd, after the merge
-            // PS2X_NATIVE_PRESENT_SHARP=1 (gs_sharp.hlsl, default off): a window present that shrinks the picture on an axis resamples
+            // PS2X_NATIVE_PRESENT_SHARP=1 (gs_sharp.hlsl; on by default with the native renderer, main.cpp): a window present that
+            // shrinks the picture on an axis resamples
             // it with Lanczos-3 (cs_sharp, one pass per axis that changes, into the slot's `sharp` image at the fit rectangle's size,
             // then a 1:1 blit) instead of the blit's one linear tap. Made on the first use; the layout is the merge's, two sets per
             // present slot (a pass each).
@@ -777,6 +810,11 @@ namespace toa::render
                 std::once_flag once;
                 VkShaderModule module = VK_NULL_HANDLE;
                 VkPipeline pipe = VK_NULL_HANDLE;
+                // PS2X_NATIVE_PRESENT_SHARP_FAST: gs_sharp.hlsl with -DSHARP_F16 (the float16 picture at the shrunk size for the blit
+                // to magnify); half: the float16 path is ready; fusedTest: PS2X_NATIVE_TEST_SHARP_FUSED=1
+                VkShaderModule moduleHalf = VK_NULL_HANDLE;
+                VkPipeline pipeHalf = VK_NULL_HANDLE;
+                bool half = false, fusedTest = false;
                 VkDescriptorPool pool = VK_NULL_HANDLE;
                 VkDescriptorSet sets[2 * kMaxSlots] = {};
             };
@@ -852,6 +890,18 @@ namespace toa::render
             bool m_gsRounding = false; // DeviceOptions::gsRounding
             bool m_anisotropy = false; // DeviceOptions::anisotropy
             std::unordered_map<uint32_t, VkPipeline> m_pipelines;
+            // pipecache-1208 (PS2X_NATIVE_PIPELINE_CACHE, on by default): the cache every vkCreate*Pipelines gets (null when off),
+            // its file, and the draw pipelines' creation stats (the knob set to 0 or 1: one line at the end).
+            VkPipelineCache m_pipeCache = VK_NULL_HANDLE;
+            std::unique_ptr<vkpc::Store> m_pipeStore;
+            bool m_pipeStats = false, m_pipeSaltOn = false;
+            uint32_t m_pipeSalt = 0; // PS2X_NATIVE_TEST_PIPE_SALT (test only): a specialization entry no shader reads
+            std::chrono::steady_clock::time_point m_pipeEpoch{};
+            double m_pipeInitMs = 0.0; // ms from the cache open to the device objects made (the start's compute pipelines)
+            uint64_t m_pipeMade = 0, m_pipeNs = 0, m_pipeMaxNs = 0, m_pipeFirstMs = 0, m_pipeLateMade = 0, m_pipeLateNs = 0;
+            void openPipelineCache();
+            void closePipelineCache(); // device idle
+            bool pipelineCacheData(std::vector<uint8_t> &out);
             std::unique_ptr<VkTexture> m_dummy;
             // writeTarget's 1x copy, blitted up to the target's scale (by format: R32U, RGBA8), made on first use.
             std::unique_ptr<VkTexture> m_scratchR32, m_scratchRgba8;
@@ -899,8 +949,9 @@ namespace toa::render
                 // PS2X_NATIVE_PRESENT_REDUCE=1: the halving chain of the present's downscale (made when the picture is more than 2x the window).
                 std::unique_ptr<VkTexture> reduce[3];
                 // PS2X_NATIVE_PRESENT_SHARP=1: the picture at the fit rectangle's size (cs_sharp), blitted 1:1; sharpRow: after the
-                // first pass when both axes change (the rectangle's width, the picture's height).
-                std::unique_ptr<VkTexture> sharp, sharpRow;
+                // first pass when both axes change (the rectangle's width, the picture's height); sharpHalf: PS2X_NATIVE_PRESENT_SHARP_FAST's
+                // float16 picture (shrunk on one axis, the other left for the blit to magnify).
+                std::unique_ptr<VkTexture> sharp, sharpRow, sharpHalf;
             };
             bool m_presentEnabled = false;
 #ifdef _WIN32
@@ -1084,6 +1135,7 @@ namespace toa::render
                 vk.vkDeviceWaitIdle(m_device);
                 m_immediate = true;
                 detachPresent();
+                closePipelineCache();
             }
             m_dummy.reset();
             m_scratchR32.reset();
@@ -1184,6 +1236,10 @@ namespace toa::render
                     vk.vkDestroyPipeline(m_device, m_sharp.pipe, nullptr);
                 if (m_sharp.module)
                     vk.vkDestroyShaderModule(m_device, m_sharp.module, nullptr);
+                if (m_sharp.pipeHalf)
+                    vk.vkDestroyPipeline(m_device, m_sharp.pipeHalf, nullptr);
+                if (m_sharp.moduleHalf)
+                    vk.vkDestroyShaderModule(m_device, m_sharp.moduleHalf, nullptr);
                 if (m_sharp.pool)
                     vk.vkDestroyDescriptorPool(m_device, m_sharp.pool, nullptr);
                 if (m_mergePipeline)
@@ -1424,6 +1480,15 @@ namespace toa::render
             query.pNext = hasInterlockExtension ? &interlock : nullptr;
             vk.vkGetPhysicalDeviceFeatures2(m_physical, &query);
             m_exactSupported = hasInterlockExtension && interlock.fragmentShaderPixelInterlock && query.features.fragmentStoresAndAtomics;
+            // PS2X_NATIVE_TEST_NO_INTERLOCK=1 (test only): the device acts as one without fragment shader interlock, so a GPU
+            // that has it can prove the start-up fallback (gs_native_backend.cpp vulkanDeviceUsable).
+            if (const char *noInterlock = std::getenv("PS2X_NATIVE_TEST_NO_INTERLOCK"); noInterlock && *noInterlock == '1')
+                m_exactSupported = false;
+            // The FPS bar's VRAM field (localMemoryUsedMB): only with VK_EXT_memory_budget; nothing is enabled for it.
+            if (std::any_of(extensions.begin(), extensions.end(), [](const VkExtensionProperties &e)
+                            { return std::strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0; }))
+                m_getMemoryProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+                    vk.vkGetInstanceProcAddr(m_instance, "vkGetPhysicalDeviceMemoryProperties2"));
 
             VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT enableInterlock{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
             enableInterlock.fragmentShaderPixelInterlock = VK_TRUE;
@@ -1523,7 +1588,165 @@ namespace toa::render
             r = vmaCreateAllocator(&aci, &m_allocator);
             if (r != VK_SUCCESS)
                 return fail("vmaCreateAllocator", r);
-            return createObjects();
+            openPipelineCache();
+            const bool made = createObjects();
+            m_pipeInitMs = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - m_pipeEpoch).count()) / 1e3;
+            return made;
+        }
+
+        // pipecache-1208: the build id = every SPIR-V module this exe can hand the driver (and the file format).
+        static uint64_t pipelineCacheBuildId()
+        {
+#define TOA_PC_BLOB(a) {static_cast<const void *>(a), sizeof(a)}
+            return vkpc::buildId({
+                TOA_PC_BLOB(kGsDrawPsExactSpirv), TOA_PC_BLOB(kGsDrawPsSpirv), TOA_PC_BLOB(kGsDrawVsSpirv), TOA_PC_BLOB(kGsDrawVsVu1Spirv),
+#ifndef TOA_RENDER_NO_GSROUND_SPIRV
+                TOA_PC_BLOB(kGsDrawPsExactGsRoundSpirv), TOA_PC_BLOB(kGsDrawPsGsRoundSpirv),
+#endif
+#ifndef TOA_RENDER_NO_ANISO_SPIRV
+                TOA_PC_BLOB(kGsDrawPsAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactGsRoundAnisoSpirv),
+                TOA_PC_BLOB(kGsDrawPsGsRoundAnisoSpirv),
+#endif
+                TOA_PC_BLOB(kGsMemoryDecodeSpirv), TOA_PC_BLOB(kGsMemoryLoadSpirv), TOA_PC_BLOB(kGsMemoryMergeSpirv),
+                TOA_PC_BLOB(kGsMemoryStoreSpirv), TOA_PC_BLOB(kGsOverlayPsSpirv), TOA_PC_BLOB(kGsOverlayVsSpirv), TOA_PC_BLOB(kGsPresentCsSpirv),
+#ifndef TOA_RENDER_NO_WARP_SPIRV
+                TOA_PC_BLOB(kGsWarpLumaSpirv), TOA_PC_BLOB(kGsWarpFlow1Spirv), TOA_PC_BLOB(kGsWarpFlow2Spirv), TOA_PC_BLOB(kGsWarpFlowfiltSpirv),
+                TOA_PC_BLOB(kGsWarpWarpSpirv),
+#ifndef TOA_RENDER_NO_WARP_NEAR_SPIRV
+                TOA_PC_BLOB(kGsWarpNearSpirv),
+#endif
+#endif
+                TOA_PC_BLOB(kGsTexelsCsSpirv),
+#ifndef TOA_RENDER_NO_TEXELS_MEAN_SPIRV
+                TOA_PC_BLOB(kGsTexelsMeanCsSpirv),
+#endif
+#ifndef TOA_RENDER_NO_FXAA_SPIRV
+                TOA_PC_BLOB(kGsFxaaCsSpirv),
+#endif
+#ifndef TOA_RENDER_NO_SHARP_SPIRV
+                TOA_PC_BLOB(kGsSharpCsSpirv),
+#ifdef TOA_RENDER_SHARP_FAST
+                TOA_PC_BLOB(kGsSharpF16CsSpirv),
+#endif
+#endif
+            });
+#undef TOA_PC_BLOB
+        }
+
+        // The player's data folder: PS2X_DATA_DIR, else the executable's folder (as the PCSX2 GS shader cache and texcache).
+        static std::filesystem::path pipelineCacheDataDir()
+        {
+            if (const char *d = std::getenv("PS2X_DATA_DIR"); d && *d)
+                return std::filesystem::path(d);
+            std::error_code ec;
+#if defined(_WIN32)
+            std::wstring path(32768, L'\0');
+            const DWORD n = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+            if (n && n < path.size())
+                return std::filesystem::path(path.substr(0, n)).parent_path();
+#elif defined(__APPLE__)
+            uint32_t size = 0;
+            _NSGetExecutablePath(nullptr, &size);
+            std::string path(size, '\0');
+            if (size && _NSGetExecutablePath(path.data(), &size) == 0)
+                return std::filesystem::weakly_canonical(std::filesystem::path(path.c_str()), ec).parent_path();
+#else
+            const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", ec);
+            if (!ec)
+                return self.parent_path();
+#endif
+            return std::filesystem::current_path(ec);
+        }
+
+        void VulkanDevice::openPipelineCache()
+        {
+            // PS2X_NATIVE_PIPELINE_CACHE: on by default (unset or 1); =0 off (no cache handle: every pipeline is made as before
+            // pipecache-1208). Set at all (0 or 1): the stats line at the end.
+            const char *knob = std::getenv("PS2X_NATIVE_PIPELINE_CACHE");
+            m_pipeStats = knob && *knob;
+            m_pipeEpoch = std::chrono::steady_clock::now();
+            if (const char *salt = std::getenv("PS2X_NATIVE_TEST_PIPE_SALT"); salt && *salt)
+            {
+                m_pipeSaltOn = true;
+                m_pipeSalt = uint32_t(std::strtoul(salt, nullptr, 10));
+                std::fprintf(stderr, "[gs] native pipeline cache: test salt %u on every draw pipeline\n", m_pipeSalt);
+            }
+            if (knob && knob[0] == '0' && knob[1] == '\0')
+                return;
+            VkPhysicalDeviceProperties props;
+            vk.vkGetPhysicalDeviceProperties(m_physical, &props);
+            vkpc::Identity id;
+            id.vendorID = props.vendorID;
+            id.deviceID = props.deviceID;
+            std::memcpy(id.uuid.data(), props.pipelineCacheUUID, VK_UUID_SIZE);
+            id.buildId = pipelineCacheBuildId();
+            // PS2X_NATIVE_PIPELINE_CACHE_FILE (test only): another file, so a test keeps the player's data folder as it is
+            const char *file = std::getenv("PS2X_NATIVE_PIPELINE_CACHE_FILE");
+            m_pipeStore = std::make_unique<vkpc::Store>(
+                file && *file ? std::filesystem::path(file) : pipelineCacheDataDir() / "shadercache" / "native-vk.bin", id);
+            const std::vector<uint8_t> data = m_pipeStore->load();
+            VkPipelineCacheCreateInfo ci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            ci.initialDataSize = data.size();
+            ci.pInitialData = data.empty() ? nullptr : data.data();
+            VkResult r = vk.vkCreatePipelineCache(m_device, &ci, nullptr, &m_pipeCache);
+            if (r != VK_SUCCESS && !data.empty())
+            {
+                std::fprintf(stderr, "[gs] native pipeline cache: the driver refused the file (%d): starting empty\n", int(r));
+                ci.initialDataSize = 0;
+                ci.pInitialData = nullptr;
+                r = vk.vkCreatePipelineCache(m_device, &ci, nullptr, &m_pipeCache);
+            }
+            if (r != VK_SUCCESS)
+            {
+                std::fprintf(stderr, "[gs] native pipeline cache: vkCreatePipelineCache failed (%d): off\n", int(r));
+                m_pipeCache = VK_NULL_HANDLE;
+                m_pipeStore.reset();
+                return;
+            }
+            std::fprintf(stderr, "[gs] native pipeline cache: on (build %016llx; PS2X_NATIVE_PIPELINE_CACHE=0 turns it off)\n",
+                         static_cast<unsigned long long>(id.buildId));
+        }
+
+        bool VulkanDevice::pipelineCacheData(std::vector<uint8_t> &out)
+        {
+            for (int tries = 0; tries < 4; ++tries) // the cache grows between the two calls (another thread made a pipeline)
+            {
+                size_t size = 0;
+                if (vk.vkGetPipelineCacheData(m_device, m_pipeCache, &size, nullptr) != VK_SUCCESS)
+                    return false;
+                out.resize(size + 65536u);
+                size = out.size();
+                const VkResult r = vk.vkGetPipelineCacheData(m_device, m_pipeCache, &size, out.data());
+                if (r == VK_SUCCESS)
+                {
+                    out.resize(size);
+                    return true;
+                }
+                if (r != VK_INCOMPLETE)
+                    return false;
+            }
+            return false;
+        }
+
+        void VulkanDevice::closePipelineCache()
+        {
+            if (m_pipeStore && m_pipeCache)
+                m_pipeStore->finish([this](std::vector<uint8_t> &out) { return pipelineCacheData(out); });
+            if (m_pipeStats)
+                std::fprintf(stderr,
+                             "[gs] native pipeline cache stats: cache=%s load=%s loaded=%llu saved=%llu saves=%u draw_pipelines=%llu "
+                             "make_ms=%.3f max_ms=%.3f first_at_ms=%llu late=%llu late_ms=%.3f init_ms=%.3f salt=%s\n",
+                             m_pipeStore ? "on" : "off", m_pipeStore ? vkpc::loadText(m_pipeStore->loadResult()) : "-",
+                             static_cast<unsigned long long>(m_pipeStore ? m_pipeStore->loadedBytes() : 0u),
+                             static_cast<unsigned long long>(m_pipeStore ? m_pipeStore->savedBytes() : 0u),
+                             m_pipeStore ? m_pipeStore->saves() : 0u, static_cast<unsigned long long>(m_pipeMade), double(m_pipeNs) / 1e6,
+                             double(m_pipeMaxNs) / 1e6, static_cast<unsigned long long>(m_pipeFirstMs),
+                             static_cast<unsigned long long>(m_pipeLateMade), double(m_pipeLateNs) / 1e6, m_pipeInitMs, m_pipeSaltOn ? "on" : "off");
+            m_pipeStats = false;
+            if (m_pipeCache)
+                vk.vkDestroyPipelineCache(m_device, m_pipeCache, nullptr);
+            m_pipeCache = VK_NULL_HANDLE;
+            m_pipeStore.reset();
         }
 
         bool VulkanDevice::pickDevice(const DeviceOptions &options)
@@ -1605,6 +1828,24 @@ namespace toa::render
             const bool blit = !noBlit || *noBlit == '0';
             m_blitR32 = blit && blits(VK_FORMAT_R32_UINT);
             m_blitRgba8 = blit && blits(VK_FORMAT_R8G8B8A8_UNORM);
+            // texpack-native: with PS2X_NATIVE_TEXTURE_PACK set, the device's BC1 / BC3 / BC7 support (sampled + linear filter,
+            // optimal tiling) and the textureCompressionBC feature, as a log line (the pack decodes BCn on the CPU either way).
+            if (const char *pack = std::getenv("PS2X_NATIVE_TEXTURE_PACK"); pack && *pack && std::strcmp(pack, "0") != 0)
+            {
+                const auto bc = [&](VkFormat format)
+                {
+                    VkFormatProperties fp{};
+                    vk.vkGetPhysicalDeviceFormatProperties(m_physical, format, &fp);
+                    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+                    return (fp.optimalTilingFeatures & need) == need ? "yes" : "no";
+                };
+                VkPhysicalDeviceFeatures features{};
+                vk.vkGetPhysicalDeviceFeatures(m_physical, &features);
+                std::fprintf(stderr, "[gs] native texture pack: device BC formats (sampled, linear filter): BC1 %s, BC3 %s, BC7 %s; "
+                                     "textureCompressionBC %s (the pack decodes BCn to RGBA8 on its worker either way)\n",
+                             bc(VK_FORMAT_BC1_RGBA_UNORM_BLOCK), bc(VK_FORMAT_BC3_UNORM_BLOCK), bc(VK_FORMAT_BC7_UNORM_BLOCK),
+                             features.textureCompressionBC ? "yes" : "no");
+            }
             VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
             pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             pci.queueFamilyIndex = m_queueFamily;
@@ -1755,14 +1996,14 @@ namespace toa::render
                 cpi.stage.module = m_texelsModule;
                 cpi.stage.pName = "cs_texels";
                 cpi.layout = m_texelsLayout;
-                if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpi, nullptr, &m_texelsPipeline)) != VK_SUCCESS)
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &cpi, nullptr, &m_texelsPipeline)) != VK_SUCCESS)
                     return fail("vkCreateComputePipelines (texels)", r);
 #ifndef TOA_RENDER_NO_TEXELS_MEAN_SPIRV
                 // TargetTexels::mean: one that cannot be made leaves it unsupported (PS2X_NATIVE_BLOOM_1X stays off at even scales).
                 if ((r = module(kGsTexelsMeanCsSpirv, sizeof(kGsTexelsMeanCsSpirv), m_texelsMeanModule)) == VK_SUCCESS)
                 {
                     cpi.stage.module = m_texelsMeanModule;
-                    if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &cpi, nullptr, &m_texelsMeanPipeline)) != VK_SUCCESS)
+                    if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &cpi, nullptr, &m_texelsMeanPipeline)) != VK_SUCCESS)
                         m_texelsMeanPipeline = VK_NULL_HANDLE;
                 }
                 else
@@ -1807,7 +2048,7 @@ namespace toa::render
                 mci.stage.module = m_mergeModule;
                 mci.stage.pName = "cs_merge";
                 mci.layout = m_mergeLayout;
-                if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &mci, nullptr, &m_mergePipeline)) != VK_SUCCESS)
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &mci, nullptr, &m_mergePipeline)) != VK_SUCCESS)
                     return fail("vkCreateComputePipelines (merge)", r);
 
                 // gsMemoryOp: GS memory (storage buffer, binding 0) and the image (storage image, binding 1). Without
@@ -1847,7 +2088,7 @@ namespace toa::render
                     gci.stage.module = m_gsMemoryModules[i];
                     gci.stage.pName = passes[i].entry;
                     gci.layout = m_gsMemoryLayout;
-                    if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &gci, nullptr, &m_gsMemoryPipelines[i])) != VK_SUCCESS)
+                    if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &gci, nullptr, &m_gsMemoryPipelines[i])) != VK_SUCCESS)
                         return fail("vkCreateComputePipelines (GS memory)", r);
                 }
                 if (!makeGsMemoryPool(m_gsMemoryPool))
@@ -3141,9 +3382,14 @@ namespace toa::render
             gpi.layout = m_pipelineLayout;
             VkPipeline p = VK_NULL_HANDLE;
             VkResult r;
+            const VkSpecializationMapEntry saltEntry{0x7A17u, 0u, sizeof(uint32_t)}; // pipecache-1208 test salt: no shader has id 0x7A17
+            const VkSpecializationInfo salt{1u, &saltEntry, sizeof(uint32_t), &m_pipeSalt};
+            if (m_pipeSaltOn)
+                stages[0].pSpecializationInfo = stages[1].pSpecializationInfo = &salt;
+            const auto made0 = std::chrono::steady_clock::now();
             {
                 ClassScope makeScope_(m_cls, NativeDeviceClasses::PipelineMake); // R0c
-                r = vk.vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpi, nullptr, &p);
+                r = vk.vkCreateGraphicsPipelines(m_device, m_pipeCache, 1, &gpi, nullptr, &p);
             }
             if (r != VK_SUCCESS)
             {
@@ -3151,6 +3397,20 @@ namespace toa::render
                 return VK_NULL_HANDLE;
             }
             m_pipelines.emplace(packed, p);
+            if (m_pipeStats)
+            {
+                const auto made1 = std::chrono::steady_clock::now();
+                const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(made1 - made0).count());
+                const uint64_t at = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(made0 - m_pipeEpoch).count());
+                if (m_pipeMade++ == 0)
+                    m_pipeFirstMs = at;
+                m_pipeNs += ns;
+                m_pipeMaxNs = std::max(m_pipeMaxNs, ns);
+                if (at > m_pipeFirstMs + 5000u) // made over 5 s after the first: a pipeline made mid-play
+                    ++m_pipeLateMade, m_pipeLateNs += ns;
+            }
+            if (m_pipeStore)
+                m_pipeStore->noteNew([this](std::vector<uint8_t> &out) { return pipelineCacheData(out); });
             return p;
         }
 
@@ -5133,7 +5393,7 @@ namespace toa::render
                 ci.stage.module = m_fxaa.module;
                 ci.stage.pName = "cs_fxaa";
                 ci.layout = m_mergeLayout;
-                if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &m_fxaa.pipe)) != VK_SUCCESS)
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &ci, nullptr, &m_fxaa.pipe)) != VK_SUCCESS)
                 {
                     m_fxaa.pipe = VK_NULL_HANDLE;
                     return ignored("vkCreateComputePipelines", r);
@@ -5178,6 +5438,30 @@ namespace toa::render
 
         // ---- PS2X_NATIVE_PRESENT_SHARP (gs_sharp.hlsl) ----
 
+        // PS2X_NATIVE_PRESENT_SHARP_FAST (sharp-cheap-1206, on by default; =0 turns it off): a picture shrunk on one axis and magnified
+        // on the other (the height and the width with Aspect=stretch at 3x on 1080p, 2x on 720p) goes through one Lanczos-3 pass along
+        // the shrunk axis into an unclamped float16 picture, and the present's linear blit magnifies the other axis and clamps
+        // (ps2x_present_sharp::halfPath: not when the shrink is under 1.1x, and not without the float16 formats: today's passes);
+        // every other case keeps today's passes. Shader not built in (an older macOS prebuilt dir): off. Read once.
+        static bool sharpFastOn()
+        {
+#ifdef TOA_RENDER_SHARP_FAST
+            static const bool on = []
+            {
+                const char *v = std::getenv("PS2X_NATIVE_PRESENT_SHARP_FAST");
+#ifdef __APPLE__
+                // off by default on Apple (12-07): on MoltenVK it is max 5 off today's passes (1 elsewhere) and slower; =1 turns it on
+                return v && v[0] == '1' && !v[1];
+#else
+                return !(v && v[0] == '0' && !v[1]);
+#endif
+            }();
+            return on;
+#else
+            return false;
+#endif
+        }
+
         bool VulkanDevice::sharpReady()
         {
             static const bool on = [] { const char *v = std::getenv("PS2X_NATIVE_PRESENT_SHARP"); return v && *v == '1'; }();
@@ -5209,7 +5493,7 @@ namespace toa::render
                 ci.stage.module = m_sharp.module;
                 ci.stage.pName = "cs_sharp";
                 ci.layout = m_mergeLayout;
-                if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &m_sharp.pipe)) != VK_SUCCESS)
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &ci, nullptr, &m_sharp.pipe)) != VK_SUCCESS)
                 {
                     m_sharp.pipe = VK_NULL_HANDLE;
                     return ignored("vkCreateComputePipelines", r);
@@ -5235,6 +5519,63 @@ namespace toa::render
                     std::fill(m_sharp.sets, m_sharp.sets + 2 * kMaxSlots, VkDescriptorSet{VK_NULL_HANDLE});
                     return ignored("vkAllocateDescriptorSets", r);
                 }
+#ifdef TOA_RENDER_SHARP_FAST
+                if (!sharpFastOn())
+                    std::fprintf(stderr, "[gs] native: PS2X_NATIVE_PRESENT_SHARP_FAST=0: today's two passes for a picture shrunk on one axis and magnified on the other\n");
+                else
+                {
+                    // a module or pipeline that cannot be made: the float16 path falls back to today's passes
+                    const auto make = [&](const void *code, size_t bytes, const char *entry, VkShaderModule &module, VkPipeline &pipe)
+                    {
+                        std::vector<uint32_t> w((bytes + 3) / 4);
+                        std::memcpy(w.data(), code, bytes);
+                        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                        mi.codeSize = bytes;
+                        mi.pCode = w.data();
+                        VkResult made = vk.vkCreateShaderModule(m_device, &mi, nullptr, &module);
+                        if (made != VK_SUCCESS)
+                        {
+                            module = VK_NULL_HANDLE;
+                            return made;
+                        }
+                        VkComputePipelineCreateInfo pci = ci;
+                        pci.stage.module = module;
+                        pci.stage.pName = entry;
+                        if ((made = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &pci, nullptr, &pipe)) != VK_SUCCESS)
+                            pipe = VK_NULL_HANDLE;
+                        return made;
+                    };
+                    // The float16 picture: R16G16B16A16_SFLOAT as a storage image, a blit source and linearly filtered, and the
+                    // swapchain's format as a blit target. PS2X_NATIVE_TEST_SHARP_NO_F16=1 (test only) acts as if one were missing.
+                    // Missing: a picture shrunk on one axis and magnified on the other keeps today's two passes.
+                    VkFormatProperties hp{}, sp{};
+                    vk.vkGetPhysicalDeviceFormatProperties(m_physical, VK_FORMAT_R16G16B16A16_SFLOAT, &hp);
+                    vk.vkGetPhysicalDeviceFormatProperties(m_physical, m_swapFormat, &sp);
+                    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+                    const char *const noHalf = std::getenv("PS2X_NATIVE_TEST_SHARP_NO_F16");
+                    const char *missing = noHalf && noHalf[0] == '1' && !noHalf[1]                     ? "PS2X_NATIVE_TEST_SHARP_NO_F16=1"
+                                          : (hp.optimalTilingFeatures & need) != need                 ? "R16G16B16A16_SFLOAT as a storage image, blit source or linear filter"
+                                          : !(sp.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ? "the swapchain format as a blit target"
+                                                                                                        : nullptr;
+                    if (!missing && (r = make(kGsSharpF16CsSpirv, sizeof(kGsSharpF16CsSpirv), "cs_sharp", m_sharp.moduleHalf, m_sharp.pipeHalf)) != VK_SUCCESS)
+                        missing = "the float16 pipeline";
+                    m_sharp.half = !missing;
+                    if (missing)
+                        std::fprintf(stderr, "[gs] native: PS2X_NATIVE_PRESENT_SHARP_FAST: no %s, a picture shrunk on one axis and magnified on the other keeps today's two passes\n",
+                                     missing);
+                    else
+                        std::fprintf(stderr, "[gs] native: PS2X_NATIVE_PRESENT_SHARP_FAST (on; =0 turns it off): a picture shrunk on one axis (1.1x or more) and magnified on "
+                                             "the other goes through one Lanczos-3 pass into a float16 picture, then the linear blit\n");
+                    // PS2X_NATIVE_TEST_SHARP_FUSED=1 (test only, cost data): such a picture goes instead through one cs_sharp pass over
+                    // both axes at the rectangle's size (Lanczos-3 x the linear tap pair, rgba8)
+                    const char *const fusedEnv = std::getenv("PS2X_NATIVE_TEST_SHARP_FUSED");
+                    m_sharp.fusedTest = fusedEnv && fusedEnv[0] == '1' && !fusedEnv[1];
+                    if (m_sharp.fusedTest)
+                        std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TEST_SHARP_FUSED=1: one cs_sharp pass over both axes instead (test)\n");
+                }
+#else
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_PRESENT_SHARP_FAST: not built in (no gs_sharp_f16 shader), today's two passes\n");
+#endif
                 std::fprintf(stderr, "[gs] native: PS2X_NATIVE_PRESENT_SHARP=1: the window present shrinks the picture with Lanczos-3\n");
             });
             return m_sharp.pipe && m_sharp.sets[0];
@@ -5327,7 +5668,7 @@ namespace toa::render
                 ci.stage.module = m_warp.modules[i];
                 ci.stage.pName = codes[i].entry;
                 ci.layout = m_warp.layout;
-                if ((r = vk.vkCreateComputePipelines(m_device, VK_NULL_HANDLE, 1, &ci, nullptr, &m_warp.pipes[i])) != VK_SUCCESS)
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &ci, nullptr, &m_warp.pipes[i])) != VK_SUCCESS)
                     return fail("vkCreateComputePipelines (warp)", r);
             }
             if (nearWanted)
@@ -5763,21 +6104,33 @@ namespace toa::render
                 VkTexture *from = &source;
                 uint32_t rw = width, rh = height;
                 const uint32_t dw = static_cast<uint32_t>(x1 - x0), dh = static_cast<uint32_t>(y1 - y0);
-                // PS2X_NATIVE_PRESENT_SHARP=1 (default off): shrunk on an axis -> Lanczos-3 at the rectangle's size (cs_sharp, a pass per
-                // axis that changes: the width first, then the height), then the blit below is 1:1. The picture (the slot's image or the
-                // warp's ring) is a storage image whenever the merge pipeline exists.
+                // PS2X_NATIVE_PRESENT_SHARP=1 (on by default with the native renderer, main.cpp): shrunk on an axis -> Lanczos-3 at the
+                // rectangle's size (cs_sharp, a pass per axis that changes: the width first, then the height), then the blit below is
+                // 1:1. The picture (the slot's image or the warp's ring) is a storage image whenever the merge pipeline exists.
+                // PS2X_NATIVE_PRESENT_SHARP_FAST (on by default, =0 off): shrunk on one axis (1.1x or more) and magnified on the other ->
+                // one pass along the shrunk axis into an unclamped float16 picture (m_sharp.half), and the blit below magnifies the
+                // other axis with the same 2-tap linear filter cs_sharp computes for it otherwise and clamps after it, as the two
+                // passes do. PS2X_NATIVE_TEST_SHARP_FUSED=1 (test only): such a picture through one cs_sharp pass over both axes at
+                // the rectangle's size instead.
                 bool sharpDone = false;
                 if (m_linearBlit && (width > dw || height > dh) && sharpReady())
                 {
-                    const bool both = width != dw && height != dh;
-                    const auto image = [&](std::unique_ptr<VkTexture> &t, uint32_t w, uint32_t h)
+                    const bool fast = sharpFastOn();
+                    const bool magnify = fast && (width < dw || height < dh); // shrunk on one axis, magnified on the other
+                    const bool fused = magnify && m_sharp.fusedTest;          // PS2X_NATIVE_TEST_SHARP_FUSED=1 (test only)
+                    const bool half = magnify && !fused && m_sharp.half && ps2x_present_sharp::halfPath(width, height, dw, dh);
+                    const uint32_t ow = half && width < dw ? width : dw, oh = half && height < dh ? height : dh; // cs_sharp's output size
+                    // shrunk and magnified on today's two passes (under 1.1x, or no float16): today's pipeline, byte for byte
+                    const VkPipeline sharpPipe = half ? m_sharp.pipeHalf : m_sharp.pipe;
+                    const bool both = !half && !fused && width != dw && height != dh;
+                    const auto image = [&](std::unique_ptr<VkTexture> &t, uint32_t w, uint32_t h, VkFormat format)
                     {
                         if (!t || t->width != w || t->height != h)
-                            t = createImage(w, h, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+                            t = createImage(w, h, format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
                         return t.get();
                     };
-                    VkTexture *const out = image(slot.sharp, dw, dh);
-                    VkTexture *const row = both ? image(slot.sharpRow, dw, height) : nullptr;
+                    VkTexture *const out = half ? image(slot.sharpHalf, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT) : image(slot.sharp, dw, dh, VK_FORMAT_R8G8B8A8_UNORM);
+                    VkTexture *const row = both ? image(slot.sharpRow, dw, height, VK_FORMAT_R8G8B8A8_UNORM) : nullptr;
                     if (out && (row || !both))
                     {
                         const size_t base = 2 * static_cast<size_t>(&slot - m_slots);
@@ -5795,7 +6148,7 @@ namespace toa::render
                             barrier(slot.cmd, in, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
                             to.layout = VK_IMAGE_LAYOUT_UNDEFINED; // its last contents are not needed
                             barrier(slot.cmd, to, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-                            vk.vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_sharp.pipe);
+                            vk.vkCmdBindPipeline(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sharpPipe);
                             vk.vkCmdBindDescriptorSets(slot.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
                             const int32_t size[4] = {int32_t(iw), int32_t(ih), int32_t(ow), int32_t(oh)};
                             vk.vkCmdPushConstants(slot.cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
@@ -5807,19 +6160,28 @@ namespace toa::render
                             pass(m_sharp.sets[base + 1], *row, *out, dw, height, dw, dh);
                         }
                         else
-                            pass(m_sharp.sets[base], source, *out, width, height, dw, dh);
+                            pass(m_sharp.sets[base], source, *out, width, height, ow, oh);
                         barrier(slot.cmd, *out, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                         from = out;
-                        rw = dw;
-                        rh = dh;
+                        rw = ow;
+                        rh = oh;
                         sharpDone = true;
                         // a line per new size pair (a window resize), at most 8
                         static std::atomic<uint64_t> said{0};
                         static std::atomic<int> lines{0};
                         const uint64_t key = (uint64_t(width) << 48) | (uint64_t(height) << 32) | (uint64_t(dw) << 16) | uint64_t(dh);
                         if (said.exchange(key) != key && lines.fetch_add(1) < 8)
-                            std::fprintf(stderr, "[gs] native present: Lanczos-3 of %ux%u into %ux%u%s (PS2X_NATIVE_PRESENT_SHARP)\n", width, height, dw, dh,
-                                         both ? ", two passes" : "");
+                        {
+                            if (half)
+                                std::fprintf(stderr, "[gs] native present: Lanczos-3 of %ux%u into a float16 %ux%u, then the blit to %ux%u (PS2X_NATIVE_PRESENT_SHARP_FAST)\n",
+                                             width, height, ow, oh, dw, dh);
+                            else if (fused)
+                                std::fprintf(stderr, "[gs] native present: Lanczos-3 x linear of %ux%u into %ux%u, one pass (PS2X_NATIVE_TEST_SHARP_FUSED)\n",
+                                             width, height, dw, dh);
+                            else
+                                std::fprintf(stderr, "[gs] native present: Lanczos-3 of %ux%u into %ux%u%s (PS2X_NATIVE_PRESENT_SHARP)\n", width, height, dw, dh,
+                                             both ? ", two passes" : "");
+                        }
                     }
                 }
                 for (uint32_t level = 0; !sharpDone && reduceOn && m_linearBlit && level < 3 && (rw > 2u * dw || rh > 2u * dh); ++level)
@@ -6331,7 +6693,7 @@ namespace toa::render
                 gpi.pColorBlendState = &cb;
                 gpi.pDynamicState = &dy;
                 gpi.layout = m_overlayLayout;
-                if ((r = vk.vkCreateGraphicsPipelines(m_device, VK_NULL_HANDLE, 1, &gpi, nullptr, &m_overlayPipeline)) != VK_SUCCESS)
+                if ((r = vk.vkCreateGraphicsPipelines(m_device, m_pipeCache, 1, &gpi, nullptr, &m_overlayPipeline)) != VK_SUCCESS)
                 {
                     m_overlayPipeline = VK_NULL_HANDLE;
                     return fail("vkCreateGraphicsPipelines (overlay)", r), overlayFail(nullptr, keep), false;

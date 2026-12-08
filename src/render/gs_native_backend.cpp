@@ -143,6 +143,31 @@ namespace toa::render
             return c;
         }
 
+        // The game's flicker filter: both read circuits show the same frame buffer one line apart (DBY, or DISPLAY's DY by one
+        // VDIV) and PMODE blends them 50/50, which softened interlace flicker on a TV and shows here as a vertical double image
+        // (3 px at Scale 3). Like PCSX2 GS (PCRTCAntiBlur, on by default) circuit 2 reads circuit 1's lines, so the blend of two
+        // equal pictures is the picture; turning circuit 2 off instead would blend with BGCOLOR and darken it. Circuits that
+        // show different buffers or places are left alone. PS2X_NATIVE_ANTIBLUR=0 keeps the two lines (test A/B only).
+        void removeFlickerFilter(Circuit (&c)[2])
+        {
+            static const bool on = []
+            {
+                const char *v = environment("PS2X_NATIVE_ANTIBLUR");
+                const bool off = v && *v == '0';
+                std::fprintf(stderr, "[gs] native anti-blur: %s\n", off ? "off (PS2X_NATIVE_ANTIBLUR=0)" : "on");
+                return !off;
+            }();
+            if (!on || !c[0].enabled || !c[1].enabled || c[0].fbp != c[1].fbp || c[0].fbw != c[1].fbw || c[0].psm != c[1].psm ||
+                c[0].dbx != c[1].dbx || c[0].dx != c[1].dx)
+                return;
+            const bool lineApart = (c[0].dy == c[1].dy && (c[0].dby + 1u == c[1].dby || c[1].dby + 1u == c[0].dby)) ||
+                                   (c[0].dby == c[1].dby && (c[0].dy - c[1].dy == c[0].vdiv || c[1].dy - c[0].dy == c[0].vdiv));
+            if (!lineApart)
+                return;
+            c[1].dby = c[0].dby;
+            c[1].dy = c[0].dy;
+        }
+
         // A displayed pixel as RGBA8 (the CRTC's view of the frame buffer formats).
         uint32_t displayPixel(uint8_t psm, uint32_t raw)
         {
@@ -1138,8 +1163,9 @@ namespace toa::render
                 const auto started = std::chrono::steady_clock::now();
                 const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
                 const bool halfHeight = (request.smode2 & 3u) == 3u;
-                const Circuit circuits[2] = {decodeCircuit((request.pmode & 1u) != 0u, request.dispfb1, request.display1, halfHeight),
+                Circuit circuits[2] = {decodeCircuit((request.pmode & 1u) != 0u, request.dispfb1, request.display1, halfHeight),
                                              decodeCircuit((request.pmode & 2u) != 0u, request.dispfb2, request.display2, halfHeight)};
+                removeFlickerFilter(circuits);
                 if (!circuits[0].enabled && !circuits[1].enabled)
                     return false; // nothing shown: presentFrame's empty frame
                 int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN, hstep = INT32_MAX, vstep = INT32_MAX;
@@ -1598,8 +1624,9 @@ namespace toa::render
                 const bool mmod = ((request.pmode >> 5) & 1u) != 0u, slbg = ((request.pmode >> 7) & 1u) != 0u;
                 const uint32_t alp = static_cast<uint32_t>((request.pmode >> 8) & 0xFFu);
                 const bool halfHeight = (request.smode2 & 3u) == 3u;
-                const Circuit circuits[2] = {decodeCircuit((request.pmode & 1u) != 0u, request.dispfb1, request.display1, halfHeight),
+                Circuit circuits[2] = {decodeCircuit((request.pmode & 1u) != 0u, request.dispfb1, request.display1, halfHeight),
                                              decodeCircuit((request.pmode & 2u) != 0u, request.dispfb2, request.display2, halfHeight)};
+                removeFlickerFilter(circuits);
                 const Circuit &c1 = circuits[0], &c2 = circuits[1];
                 if (!c1.enabled && !c2.enabled)
                     return result;
@@ -3003,7 +3030,21 @@ namespace toa::render
             options.present = true;
         try
         {
-            return createVulkanDevice(options, error) != nullptr;
+            const std::unique_ptr<Device> device = createVulkanDevice(options, error);
+            if (!device)
+                return false;
+            // Exact mode needs fragment shader interlock (VK_EXT_fragment_shader_interlock). Without it the renderer runs its
+            // fixed-function path, which reads every target used as a texture back to the CPU and waits for it: a few frames per
+            // second at the automatic scale (PC, 12-06: 2.9 presents/s at Scale 3). Such a device counts as not usable here, so
+            // the start-up takes the fallback renderer. A renderer named in the environment is still taken as given.
+            if (!device->exactSupported())
+            {
+                const char *test = std::getenv("PS2X_NATIVE_TEST_NO_INTERLOCK");
+                error = test && *test == '1' ? "no fragment shader interlock (PS2X_NATIVE_TEST_NO_INTERLOCK=1, test)"
+                                             : "no fragment shader interlock (VK_EXT_fragment_shader_interlock), which its exact mode needs";
+                return false;
+            }
+            return true;
         }
         catch (const std::exception &e)
         {

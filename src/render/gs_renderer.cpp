@@ -1,7 +1,9 @@
 #include "gs_renderer.h"
+#include "gs_tex_pack_key.h"
 #include "gs_item_picture.h"
 #include "gs_hd_icons.h"
 #include "runtime/gs/gs_levelb.h"
+#include "runtime/gs/gs_state_padding.h"
 #include "runtime/ps2_button_icons.h"
 
 #include <algorithm>
@@ -14,6 +16,44 @@
 
 namespace toa::render
 {
+    // texpack-native-1208 S2: PS2X_NATIVE_TEXTURE_DUMP=<file> (test only) writes the PCSX2 dump name of every texture a draw
+    // binds, once per name: "<name> <flags> tbp0 tbw psm tw th clamp field". Flags: ok (CPU copy of GS memory valid and the
+    // texture is not made from a target: the textures a pack can replace), target (made from a target), gpu (a page a draw
+    // was the last to write). No name where the CPU copy is stale (m_cpuStale). The textures and the pictures stay as they are.
+    namespace
+    {
+        struct TexDump
+        {
+            std::FILE *file = nullptr;
+            std::unordered_set<uint64_t> seen;   // bound states already looked at
+            std::unordered_set<std::string> names;
+            std::unordered_set<uint64_t> staleSeen; // places already logged as stale
+            std::vector<uint8_t> temp;
+            uint64_t looked = 0, stale = 0, written = 0;
+            bool fetchStale = false; // PS2X_NATIVE_TEXTURE_DUMP_FETCH=1: read stale pages back (fetch()) and name them too
+        };
+        TexDump *texDump()
+        {
+            static TexDump *d = [] {
+                const char *path = std::getenv("PS2X_NATIVE_TEXTURE_DUMP");
+                if (!path || !*path)
+                    return static_cast<TexDump *>(nullptr);
+                TexDump *t = new TexDump;
+                const char *fetch = std::getenv("PS2X_NATIVE_TEXTURE_DUMP_FETCH");
+                t->fetchStale = fetch && fetch[0] == '1';
+                t->file = std::fopen(path, "w");
+                std::fprintf(stderr, "[gs] native texture dump names to %s (PS2X_NATIVE_TEXTURE_DUMP)%s\n", path, t->file ? "" : ": cannot open, off");
+                if (!t->file)
+                {
+                    delete t;
+                    return static_cast<TexDump *>(nullptr);
+                }
+                return t;
+            }();
+            return d;
+        }
+    }
+
     namespace
     {
         // A blend coefficient of Cs or Cd in the GS formula ((A - B) * C >> 7) + D: one + f * factor.
@@ -216,6 +256,58 @@ namespace toa::render
         : m_device(device), m_memory(memory), m_scale(std::max<uint32_t>(scale, 1u))
     {
         m_mirrorVersion.fill(UINT64_MAX); // the GPU's copy unknown (a device may hold an earlier renderer's)
+        // PS2X_NATIVE_AF_COPY read here too: pack replacements use it without the tex upscaler (setTexUpscale reads it again).
+        if (const char *afCopy = std::getenv("PS2X_NATIVE_AF_COPY"); afCopy && *afCopy)
+            m_afCopy = afCopy[0] == '0' ? 0u : std::strcmp(afCopy, "nearest") == 0 ? 2u : 1u;
+        // texpack-native-1208: PS2X_NATIVE_TEXTURE_PACK=<folder> (a folder holding replacements/, or SLUS-21386/replacements,
+        // or the files); PS2X_NATIVE_TEXTURE_PACK_VRAM_MB (default 1024) caps the replacements' GPU memory.
+        if (const char *pack = std::getenv("PS2X_NATIVE_TEXTURE_PACK"); pack && *pack && std::strcmp(pack, "0") != 0)
+        {
+            m_pack = std::make_unique<texpack::Index>();
+            m_pack->scan(pack);
+            const char *vram = std::getenv("PS2X_NATIVE_TEXTURE_PACK_VRAM_MB");
+            const long mb = vram && *vram ? std::strtol(vram, nullptr, 10) : 1024;
+            m_packBudget = static_cast<size_t>(std::clamp(mb, 16l, 16384l)) << 20u;
+            std::fprintf(stderr, "[gs] native texture pack: %s: %zu replacements (%u DDS, %u PNG), %u names not PCSX2's, %u zip "
+                                 "(not read), %u other files; GPU budget %zu MB\n",
+                         m_pack->root().c_str(), m_pack->size(), m_pack->dds(), m_pack->png(), m_pack->badNames(), m_pack->zips(), m_pack->other(),
+                         m_packBudget >> 20u);
+            // PS2X_NATIVE_TEXTURE_PACK_TEST (test only, to split the pack's cost): nobind = every step but the draw keeps its own
+            // texture; scale1 = replacements made at the game texture's size (1 texel per GS texel).
+            uint32_t maxSide = 4096u;
+            if (const char *test = std::getenv("PS2X_NATIVE_TEXTURE_PACK_TEST"); test && *test)
+            {
+                const std::string t = test;
+                m_packNoBind = t == "nobind";
+                if (t == "scale1")
+                    maxSide = 1u;
+                std::fprintf(stderr, "[gs] native texture pack: PS2X_NATIVE_TEXTURE_PACK_TEST=%s: TEST, %s\n", test,
+                             m_packNoBind ? "replacements made but never drawn" : maxSide == 1u ? "replacements made at 1x" : "unknown value, ignored");
+            }
+            // Under AF (default): one read at the mip level the footprint picks, no taps (PC 12-08: the taps cost +27..50 % of
+            // a real frame on a GTX 1650, the mips read +6..23 %). PS2X_NATIVE_TEXTURE_PACK_AF=taps: the nearest level with at
+            // most AF / scale taps. PS2X_NATIVE_AF_COPY=0: level 0 without AF.
+            const char *packAf = std::getenv("PS2X_NATIVE_TEXTURE_PACK_AF");
+            m_packAfMips = !(packAf && std::strcmp(packAf, "taps") == 0);
+            std::fprintf(stderr, "[gs] native texture pack: under anisotropic filtering %s\n",
+                         m_afCopy == 0u ? "level 0, no filter (PS2X_NATIVE_AF_COPY=0)"
+                         : m_packAfMips ? "one read at the footprint's mip level, no taps"
+                                        : "the nearest mip level, at most AF / scale taps (PS2X_NATIVE_TEXTURE_PACK_AF=taps)");
+            // Replacement scale at most the renderer's (default; PS2X_NATIVE_TEXTURE_PACK_SCALE_CAP=0 turns it off, test only).
+            const char *cap = std::getenv("PS2X_NATIVE_TEXTURE_PACK_SCALE_CAP");
+            const bool capOn = !(cap && *cap == '0');
+            std::fprintf(stderr, "[gs] native texture pack: replacement scale cap %s\n", capOn ? (std::to_string(m_scale) + "x (the renderer's scale)").c_str()
+                                                                                          : "off (PS2X_NATIVE_TEXTURE_PACK_SCALE_CAP=0: TEST)");
+            if (m_pack->size())
+                m_packWorker = std::make_unique<texpack::Worker>(static_cast<size_t>(512) << 20u, maxSide, capOn ? m_scale : 15u,
+                                                                 m_device.textureLevelsSupported()); // levels: the AF copy path
+            else
+                m_pack.reset();
+        }
+        // PS2X_NATIVE_VRAM_LOG=1 (measurement only): device-local memory use (VK_EXT_memory_budget) every 30 fields, a line
+        // with the peak every 300.
+        if (const char *v = std::getenv("PS2X_NATIVE_VRAM_LOG"); v && *v == '1')
+            m_vramLog = true;
         const char *rt = std::getenv("PS2X_NATIVE_RT_SCALE");
         m_rtScale = rt && *rt && *rt != '0' && m_scale > 1;
         if (m_rtScale)
@@ -517,6 +609,251 @@ namespace toa::render
         {
             m_textureUp = slot.hdIcon.get();
             m_textureUpWrap = static_cast<uint8_t>(kUpHdIcon | (slot.hdScale << 2u));
+        }
+    }
+
+    void GSRenderer::packRelease(CachedTexture &slot)
+    {
+        if (slot.packTex)
+            m_packRetired.push_back(std::move(slot.packTex)); // kept draws may still read it (m_packGpu may keep it too)
+        slot.packScale = 0;
+        slot.packPath = nullptr;
+    }
+
+    void GSRenderer::packDrop(CachedTexture &slot)
+    {
+        if (slot.packState == 1u && m_packWorker)
+            m_packWorker->cancel(slot.packTag);
+        packRelease(slot);
+        slot.packState = 0;
+    }
+
+    // True when GS memory's CPU copy of the texture's pages is current: no page stale, or every hashed bit CPU-written
+    // since the GPU's last store. Never a read-back (a GPU wait): a texture that is neither keeps its own texels.
+    bool GSRenderer::packStaleReady(const GSTex0Reg &t, uint64_t clamp, const std::bitset<512> &pages)
+    {
+        if ((pages & m_cpuStale).none())
+            return true;
+        if (texpack::cpuCurrent(m_memory.validWords(), pages & m_cpuStale, t, clamp))
+        {
+            ++m_packStaleWritten;
+            return true;
+        }
+        return false;
+    }
+
+    void GSRenderer::packCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount)
+    {
+        const GSTex0Reg &t = st.context.tex0;
+        const texpack::Region region = texpack::makeRegion(t, st.context.clamp);
+        const bool regionDraw = region.width() != 0 || region.height() != 0; // PCSX2 names it with -r<W>x<H>: not in v1
+        if (slot.packState == 0u)
+        {
+            bool kept = false; // packTex (from before new texels) is the replacement the lookup finds again
+            const uint32_t w0 = 1u << (t.tw & 15u), h0 = 1u << (t.th & 15u);
+            if (slot.hdIcon || partCount || st.textureWidth != w0 || st.textureHeight != h0)
+            {
+                slot.packState = 2u;
+                ++m_packIneligible;
+            }
+            else if (regionDraw)
+                ++m_packRegionSkipped; // a draw without a region may look it up
+            else if (!m_pack->mayHave(texpack::nameBits(t, st.texa), 0u, 0u))
+            {
+                slot.packState = 2u;
+                ++m_packFiltered;
+            }
+            else if (!packStaleReady(t, st.context.clamp, pages))
+            {
+                // Stale and not CPU-written: its own texels until they change (then looked up again), never a replacement
+                // for texels the CPU copy does not hold.
+                slot.packState = 2u;
+                ++m_packStale;
+                if (slot.packTex)
+                    ++m_packStaleDropped; // a replacement was drawn at the texture's earlier texels
+            }
+            else
+            {
+                const auto from = std::chrono::steady_clock::now();
+                const texpack::Key k = texpack::makeKey(m_memory, t, st.texa, st.context.clamp, m_packTemp);
+                const uint64_t hashUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
+                m_packHashMicros += hashUs;
+                m_packFieldHashUs += hashUs;
+                ++m_packHashed;
+                const std::string *path = k.valid ? m_pack->find(texpack::NameKey{k.tex, k.palette ? k.clut : 0u, 0u, 0u, k.bits}) : nullptr;
+                if (!path)
+                {
+                    slot.packState = 2u;
+                    ++m_packMisses;
+                }
+                else
+                {
+                    ++m_packHits;
+                    if (slot.packTex && slot.packPath == path)
+                    {
+                        kept = true; // same texels as far as the pack is concerned: no new load
+                        slot.packState = 2u;
+                        ++m_packKept;
+                    }
+                    else if (const auto gpu = m_packGpu.find({path, w0, h0}); gpu != m_packGpu.end())
+                    {
+                        packRelease(slot); // made already, for another slot or an earlier one: bound at once
+                        slot.packTex = gpu->second.tex;
+                        slot.packScale = gpu->second.scale;
+                        slot.packPath = path;
+                        slot.packState = 2u;
+                        gpu->second.used = m_field;
+                        kept = true; // bound: the release below is for misses and stale texels only
+                        ++m_packShared;
+                    }
+                    else
+                    {
+                        packRelease(slot);
+                        slot.packTag = ++m_packNextTag;
+                        slot.packPath = path;
+                        if (m_packWorker->submit(texpack::Job{slot.packTag, *path, w0, h0}))
+                            slot.packState = 1u;
+                        else
+                            ++m_packQueueFull; // asked again at a later hit
+                    }
+                }
+            }
+            if (slot.packState == 2u && !kept && slot.packTex)
+                packRelease(slot); // no replacement at these texels
+        }
+        if (slot.packTex && slot.packState == 2u && !slot.hdIcon && !regionDraw && !m_packNoBind)
+        {
+            m_textureUp = slot.packTex.get();
+            m_textureUpWrap = static_cast<uint8_t>(kUpHdIcon | (slot.packScale << 2u));
+            ++m_packDraws;
+        }
+    }
+
+    void GSRenderer::packLine(bool final)
+    {
+        const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::fprintf(stderr, "[gs] native texture pack: %s %llu, %llu hashed in %llu us, %llu hits, %llu misses, %llu filtered, %llu region left out, "
+                             "%llu not replaceable, %llu kept at new texels, %llu stale but CPU-written, %llu stale kept their own texels (%llu had a replacement before); %llu made, "
+                             "%llu from the GPU cache, %llu failed, %llu evicted, %llu queue full, %llu fields at the upload cap; %zu MB on the GPU (peak %zu MB); worker %llu decodes, %llu cache hits, "
+                             "%llu us; %llu binds (%llu under AF through their mips); uploads %llu KB, take %llu us; per field max: hash %llu us, take %llu us, upload %llu KB\n",
+                     final ? "end at field" : "field", u(m_field), u(m_packHashed), u(m_packHashMicros), u(m_packHits), u(m_packMisses),
+                     u(m_packFiltered), u(m_packRegionSkipped), u(m_packIneligible), u(m_packKept), u(m_packStaleWritten), u(m_packStale), u(m_packStaleDropped),
+                     u(m_packMade), u(m_packShared), u(m_packFailed), u(m_packEvicted), u(m_packQueueFull),
+                     u(m_packFieldCapped), m_packBytesNow >> 20u, m_packBytesPeak >> 20u, u(m_packWorker->decodes()), u(m_packWorker->cacheHits()),
+                     u(m_packWorker->workMicros()), u(m_packDraws), u(m_packAfDraws), u(m_packUploadBytes >> 10u), u(m_packTakeMicros), u(m_packMaxHashUs),
+                     u(m_packMaxTakeUs), u(static_cast<uint64_t>(m_packMaxFieldBytes) >> 10u));
+    }
+
+    void GSRenderer::packTake()
+    {
+        constexpr size_t kFieldCap = static_cast<size_t>(4) << 20u; // GPU uploads per field (a larger one still goes alone)
+        std::vector<texpack::Result> results = m_packWorker->take();
+        results.insert(results.begin(), std::make_move_iterator(m_packWaiting.begin()), std::make_move_iterator(m_packWaiting.end()));
+        m_packWaiting.clear();
+        // The slots waiting for a load, by tag (one pass; m_textures' nodes stay put while this runs).
+        std::unordered_map<uint64_t, CachedTexture *> queued;
+        for (auto &kv : m_textures)
+            if (kv.second.packState == 1u)
+                queued.emplace(kv.second.packTag, &kv.second);
+        for (texpack::Result &r : results)
+        {
+            const auto q = queued.find(r.tag);
+            CachedTexture *slot = q == queued.end() ? nullptr : q->second;
+            if (!slot)
+                continue; // filled again or gone since
+            const size_t bytes = r.rgba ? r.rgba->size() : static_cast<size_t>(r.w) * r.h * 4u; // with its levels
+            const auto key = std::make_tuple(slot->packPath, r.ok && r.scale ? r.w / r.scale : 0u, r.ok && r.scale ? r.h / r.scale : 0u);
+            if (const auto gpu = m_packGpu.find(key); r.ok && gpu != m_packGpu.end())
+            {
+                slot->packTex = gpu->second.tex; // another slot's result made it first
+                slot->packScale = gpu->second.scale;
+                slot->packState = 2u;
+                gpu->second.used = m_field;
+                ++m_packShared;
+                continue;
+            }
+            if (!r.ok || bytes > m_packBudget)
+            {
+                if (m_packLogged < 20u)
+                {
+                    ++m_packLogged;
+                    std::fprintf(stderr, "[gs] native texture pack: %s: %s\n", r.path.c_str(), r.ok ? "larger than the GPU budget" : r.error.c_str());
+                }
+                slot->packState = 2u;
+                ++m_packFailed;
+                continue;
+            }
+            if (m_packFieldBytes && m_packFieldBytes + bytes > kFieldCap)
+            {
+                if (!m_packCappedNow)
+                    ++m_packFieldCapped; // fields whose upload cap held results back
+                m_packCappedNow = true;  // no more tries this field
+                m_packWaiting.push_back(std::move(r));
+                continue;
+            }
+            if (m_packBytesNow + bytes > m_packBudget) // least recently used replacements out (an entry's use: its slots' latest)
+            {
+                std::unordered_map<const Texture *, uint64_t> lastUse;
+                for (auto &kv : m_textures)
+                    if (kv.second.packTex)
+                    {
+                        uint64_t &u = lastUse[kv.second.packTex.get()];
+                        u = std::max(u, kv.second.used);
+                    }
+                while (m_packBytesNow + bytes > m_packBudget && !m_packGpu.empty())
+                {
+                    auto oldest = m_packGpu.end();
+                    uint64_t oldestUse = 0;
+                    for (auto it = m_packGpu.begin(); it != m_packGpu.end(); ++it)
+                    {
+                        const auto lu = lastUse.find(it->second.tex.get());
+                        const uint64_t use = std::max(it->second.used, lu == lastUse.end() ? 0u : lu->second);
+                        if (oldest == m_packGpu.end() || use < oldestUse)
+                            oldest = it, oldestUse = use;
+                    }
+                    for (auto &kv : m_textures)
+                        if (kv.second.packTex == oldest->second.tex)
+                        {
+                            packRelease(kv.second);
+                            kv.second.packState = 2u; // not again at this version
+                        }
+                    m_packBytesNow -= oldest->second.bytes;
+                    m_packRetired.push_back(std::move(oldest->second.tex));
+                    m_packGpu.erase(oldest);
+                    ++m_packEvicted;
+                }
+            }
+            std::shared_ptr<Texture> texture;
+            if (r.levels > 1u)
+            {
+                const void *level[8];
+                const uint32_t count = std::min(r.levels, 8u);
+                size_t at = 0;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    level[i] = r.rgba->data() + at;
+                    at += static_cast<size_t>(std::max(r.w >> i, 1u)) * std::max(r.h >> i, 1u) * 4u;
+                }
+                if (at <= r.rgba->size())
+                    texture = m_device.createTextureLevels(r.w, r.h, count, level);
+            }
+            if (!texture)
+                texture = m_device.createTexture(r.w, r.h, r.rgba->data(), false);
+            if (!texture)
+            {
+                slot->packState = 2u;
+                ++m_packFailed;
+                continue;
+            }
+            m_packGpu[key] = PackGpu{texture, static_cast<uint8_t>(r.scale), bytes, m_field};
+            slot->packTex = std::move(texture);
+            slot->packScale = static_cast<uint8_t>(r.scale);
+            slot->packState = 2u;
+            m_packBytesNow += bytes;
+            m_packBytesPeak = std::max(m_packBytesPeak, m_packBytesNow);
+            m_packFieldBytes += bytes;
+            m_packUploadBytes += bytes;
+            ++m_packMade;
         }
     }
 
@@ -849,6 +1186,8 @@ namespace toa::render
     GSRenderer::~GSRenderer()
     {
         close(EndOther);
+        if (m_pack)
+            packLine(true);
         if (m_hdText || m_cubic)
             std::fprintf(stderr, "[gs] native hd text %s, cubic %s at %ux: %llu text draws (%llu nearest; %llu 2D draws of other formats not flagged), %llu cubic draws, %llu left out (target, REGION, scaled texture)\n",
                          m_hdText ? "on" : "off", m_cubic ? "on" : "off", m_scale, static_cast<unsigned long long>(m_hdTextDraws),
@@ -2539,8 +2878,18 @@ namespace toa::render
         // A new draw when the state changes, or when the CLUT buffer changed under an indexed texture. Its texture is
         // resolved now: later CLUT loads (a TEX0 with CLD) must not reach batches submitted before them.
         const bool clutChanged = m_clutVersion != m_memory.clutVersion() && st.prim.tme && isIndexedPsm(c.tex0.psm);
-        const bool same = m_haveState && m_color && !clutChanged && m_color->height >= m_yOffset + rows &&
-                          std::memcmp(&m_state, &st, sizeof(GSDrawState)) == 0;
+        // The kept state's padding bytes are zero, and so are a batch's from the frontend: one memcmp decides. A batch with
+        // other bytes there (a recording made before the frontend zeroed them, a copy made member by member) is compared
+        // again with them zeroed (gs_state_padding.h).
+        const auto sameAsKept = [&]
+        {
+            if (std::memcmp(&m_state, &st, sizeof(GSDrawState)) == 0)
+                return true;
+            GSDrawState key = st;
+            gsZeroStatePadding(key);
+            return std::memcmp(&m_state, &key, sizeof(GSDrawState)) == 0;
+        };
+        const bool same = m_haveState && m_color && !clutChanged && m_color->height >= m_yOffset + rows && sameAsKept();
         // bloom-native: the primitives of a bloom pass are told apart by their geometry too, so a draw holds one shape (the
         // state test runs once per state: m_bloomKey is the kept state's).
         const bool bloomKey = m_bloom1x && (same ? m_bloomKey : st.prim.tme && bloomPass(st));
@@ -2560,7 +2909,7 @@ namespace toa::render
             const uint32_t againRow = m_color ? m_color->height : 0u;
             if (m_growKeep && m_mirror && m_scale > 1u && m_haveState && m_color && !clutChanged && !bloomKey && !m_feedback &&
                 m_yOffset == 0u && againRow < rows && m_box[3] >= static_cast<int32_t>(againRow) && !usesDepth(c) &&
-                std::memcmp(&m_state, &st, sizeof(GSDrawState)) == 0)
+                sameAsKept())
             {
                 const bool direct = m_vertexDirect && m_scopeDefer;
                 const GpuVertex *v = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
@@ -2574,7 +2923,8 @@ namespace toa::render
             if (!bind(st, rows))
                 return;
             prepareTexture(st);
-            std::memcpy(&m_state, &st, sizeof(GSDrawState)); // with its padding, for the comparison above
+            std::memcpy(&m_state, &st, sizeof(GSDrawState));
+            gsZeroStatePadding(m_state); // for the comparison above
             m_haveState = true;
             m_clutVersion = m_memory.clutVersion();
             m_bloomKey = bloomKey;
@@ -3140,6 +3490,12 @@ namespace toa::render
         m_textureUp = nullptr;
         m_textureUpWrap = 0u;
         m_texturePlace = 0u;
+        if (m_packWorker && (m_packWorker->ready() || (!m_packWaiting.empty() && !m_packCappedNow)))
+        {
+            const auto from = std::chrono::steady_clock::now();
+            packTake();
+            m_packFieldTakeUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
+        }
         if (m_upscaler && (m_upscaler->ready() || !m_upWaiting.empty()))
             upscaleTake();
         // prepareTexture's sources (n4-b b7: up to kTexelSources, in GS memory order).
@@ -3170,6 +3526,54 @@ namespace toa::render
         m_stats.clutHashHits = m_memory.clutHashHits();
         if (t.psm == GS_PSM_CT24 || t.psm == GS_PSM_CT16 || t.psm == GS_PSM_CT16S || isIndexedPsm(t.psm))
             key.push_back(st.texa.ta0 | (st.texa.ta1 << 8) | (st.texa.aem ? 0x10000u : 0u));
+        if (TexDump *dump = texDump())
+        {
+            const uint64_t clamp = st.context.clamp & 0xFFFFFFFFFFFull;
+            uint64_t h = 1469598103934665603ull;
+            for (uint64_t v : {static_cast<uint64_t>(t.tbp0), static_cast<uint64_t>(t.tbw), static_cast<uint64_t>(t.psm), static_cast<uint64_t>(t.tw),
+                               static_cast<uint64_t>(t.th), static_cast<uint64_t>(t.cpsm), static_cast<uint64_t>(t.csm), static_cast<uint64_t>(t.csa),
+                               static_cast<uint64_t>(t.cbp), m_memory.clutVersion(),
+                               static_cast<uint64_t>(st.texa.ta0 | (st.texa.ta1 << 8) | (st.texa.aem ? 0x10000u : 0u)), clamp, version,
+                               static_cast<uint64_t>(partCount)})
+                h = (h ^ v) * 1099511628211ull;
+            if (dump->seen.insert(h).second)
+            {
+                ++dump->looked;
+                bool fetched = false, written = false;
+                if (!partCount && (pages & m_cpuStale).any() && texpack::cpuCurrent(m_memory.validWords(), pages & m_cpuStale, t, st.context.clamp))
+                    written = true; // every hashed bit is CPU-written since the GPU's last store: named from the CPU copy
+                else if (dump->fetchStale && !partCount && (pages & m_cpuStale).any())
+                    fetched = fetch(pages, FetchTexture);
+                if ((pages & m_cpuStale).any() && !written)
+                {
+                    ++dump->stale;
+                    // once per place and format (render-to-texture pages are stale again every field)
+                    if (dump->staleSeen.insert(static_cast<uint64_t>(t.tbp0) | static_cast<uint64_t>(t.psm) << 16 | static_cast<uint64_t>(t.tw) << 24 |
+                                               static_cast<uint64_t>(t.th) << 28 | static_cast<uint64_t>(t.tbw) << 32).second)
+                    std::fprintf(dump->file, "- stale %x %u %x %u %u %llx %llu\n", t.tbp0, t.tbw, t.psm, t.tw, t.th, static_cast<unsigned long long>(clamp),
+                                 static_cast<unsigned long long>(m_field));
+                }
+                else
+                {
+                    bool gpu = false;
+                    for (uint32_t page = 0; page < 512u && !gpu; ++page)
+                        gpu = pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu;
+                    const texpack::Key k = texpack::makeKey(m_memory, t, st.texa, st.context.clamp, dump->temp);
+                    if (k.valid)
+                    {
+                        const std::string name = texpack::dumpName(k);
+                        if (dump->names.insert(name).second)
+                        {
+                            ++dump->written;
+                            std::fprintf(dump->file, "%s %s%s%s %x %u %x %u %u %llx %llu\n", name.c_str(), partCount ? "target" : gpu ? "gpu" : "ok",
+                                         k.expanded ? ",expanded" : "", fetched ? ",fetched" : written ? ",written" : "", t.tbp0, t.tbw, t.psm, t.tw, t.th, static_cast<unsigned long long>(clamp),
+                                         static_cast<unsigned long long>(m_field));
+                            std::fflush(dump->file);
+                        }
+                    }
+                }
+            }
+        }
         if (partCount && !m_texelSources)
             key.push_back(source->id); // made from the target on the GPU
         else if (partCount)
@@ -3277,6 +3681,8 @@ namespace toa::render
                 upscaleHit(st, found->second, key, pages, partCount);
             if (m_hdIcons)
                 hdIconCheck(st, found->second, pages, partCount);
+            if (m_pack)
+                packCheck(st, found->second, pages, partCount);
             return found->second.texture.get();
         }
         // Stats::copyWhy: no texture yet / the source drew since / another area / GS memory newer.
@@ -3465,9 +3871,17 @@ namespace toa::render
             upscaleFilled(slot, known, key, t.cbp);
         if (slot.hdIcon)
             m_upRetired.push_back(std::move(slot.hdIcon)); // kept draws may still read it
+        if (m_pack)
+        {
+            if (slot.packState == 1u && m_packWorker)
+                m_packWorker->cancel(slot.packTag); // its result would be for the old texels' lookup
+            slot.packState = 0u; // new texels: looked up again; packTex stays (unbound) in case the name is the same
+        }
         slot.hdState = 0u;
         if (m_hdIcons)
             hdIconCheck(st, slot, pages, partCount);
+        if (m_pack)
+            packCheck(st, slot, pages, partCount);
         if (g_drawTrace.on)
             traceTextureInfo(st, parts, partCount, wms, wmt, slot.scale, false, gpu, decode && !gpu, bandCount, slot.storage, whole);
         return texture;
@@ -3698,6 +4112,8 @@ namespace toa::render
         m_targets.clear();
         m_heights.clear();
         m_textures.clear();
+        m_packGpu.clear(); // the replacements go with their slots
+        m_packBytesNow = 0;
         m_textureBytes = 0;
         m_upBytes = 0;
         m_upWaiting.clear(); // results for slots that are gone
@@ -3818,7 +4234,29 @@ namespace toa::render
         m_texture = nullptr;
         m_textureKeptUp = nullptr;
         m_upRetired.clear(); // the scope is closed: no kept draw reads them
+        m_packRetired.clear();
         m_upFieldBytes = m_upFieldPages = 0;
+        m_packMaxFieldBytes = std::max(m_packMaxFieldBytes, m_packFieldBytes);
+        m_packFieldBytes = 0;
+        if (m_pack)
+        {
+            // Per-field maxima (CPU on the GS thread: hash, packTake; bytes uploaded).
+            m_packMaxHashUs = std::max(m_packMaxHashUs, m_packFieldHashUs);
+            m_packMaxTakeUs = std::max(m_packMaxTakeUs, m_packFieldTakeUs);
+            m_packTakeMicros += m_packFieldTakeUs;
+            m_packFieldHashUs = m_packFieldTakeUs = 0;
+        }
+        if (m_vramLog && m_field % 30u == 0u)
+        {
+            const uint64_t mb = m_device.localMemoryUsedMB();
+            m_vramPeakMB = std::max(m_vramPeakMB, mb);
+            if (m_field % 300u == 0u)
+                std::fprintf(stderr, "[gs] native vram: field %llu, device-local use %llu MB now, peak %llu MB (sampled every 30 fields)\n",
+                             static_cast<unsigned long long>(m_field), static_cast<unsigned long long>(mb), static_cast<unsigned long long>(m_vramPeakMB));
+        }
+        m_packCappedNow = false;
+        if (m_pack && m_field % 300u == 0u) // the game is often killed, not closed: a cumulative line every 300 fields
+            packLine(false);
         // Places not filled for kUpMotionFields fields are forgotten (an animated one is marked again if it changes again).
         if (m_field % kUpAnimatedFields == 0u)
             for (auto it = m_upMotion.begin(); it != m_upMotion.end();)
@@ -3833,7 +4271,9 @@ namespace toa::render
             if (c.used + kTextureFields < m_field || sourceGone)
             {
                 m_textureBytes -= c.bytes;
-                m_upBytes -= c.upBytes;
+                m_upBytes -= c.upBytes; // its replacement (if any) stays in m_packGpu
+                if (c.packState == 1u && m_packWorker)
+                    m_packWorker->cancel(c.packTag);
                 if (c.upState == 1u)
                     m_upscaler->cancel(c.tag);
                 it = m_textures.erase(it);
@@ -3856,6 +4296,8 @@ namespace toa::render
                 m_upBytes -= it->second.upBytes;
                 if (it->second.upState == 1u)
                     m_upscaler->cancel(it->second.tag);
+                if (it->second.packState == 1u && m_packWorker)
+                    m_packWorker->cancel(it->second.packTag);
                 m_textures.erase(it);
             }
         }
@@ -3954,6 +4396,7 @@ namespace toa::render
             flags |= DrawFlag::Fge;
         bool upDrawn = false;
         bool afCopyDraw = false; // PS2X_NATIVE_AF_COPY: the copy's levels take the anisotropic taps
+        bool packLevels = false; // a pack replacement's own mips: the nearest level only (one set of taps)
         // The draws the HD text block below flags (before its target / scaled / REGION checks), for tex-upscale's 1x choice.
         const auto hdTextDraw = [&]() {
             const bool tested = (c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u;
@@ -3992,6 +4435,11 @@ namespace toa::render
                 upDrawn = true;
                 ++m_hdIconDraws;
                 m_hdIconPx += px;
+                // A pack replacement with mip levels: a 3D draw under anisotropic filtering reads them (the AF copy path),
+                // not level 0 texel by texel (HD icons have one level: unchanged). Default one read at the footprint's level;
+                // PACK_AF=taps: the nearest level's taps (two levels blended doubled them: Mac 1208f GPU p99 50 ms in grand).
+                if (up->levels > 1u && m_afCopy != 0u && m_anisotropy > 1u) // 1: AF off (HD text / cubic only use GS_ANISO)
+                    afCopyDraw = packLevels = true;
             }
         }
         else if (st.prim.tme && up && texScale <= 1u)
@@ -4080,9 +4528,13 @@ namespace toa::render
                     ++m_anisoFlat;
                 else
                 {
-                    flags |= (m_anisotropy << DrawFlag::AnisoShift) | (c.tex0.tcc && (tested || blended) ? DrawFlag::AnisoAlpha : 0u);
+                    // A pack replacement at k x: at most AF / k taps (2 at least). The same screen footprint spans k x the
+                    // texels of the game's texture, so the full limit would take up to k x the taps of the 1x draw (Mac 1208f).
+                    const uint32_t taps = !packLevels ? m_anisotropy : m_packAfMips ? 1u : std::max(2u, m_anisotropy / std::max(texScale, 1u));
+                    flags |= (taps << DrawFlag::AnisoShift) | (c.tex0.tcc && (tested || blended) ? DrawFlag::AnisoAlpha : 0u);
                     if (afCopyDraw)
-                        flags |= DrawFlag::AnisoCopy | (m_afCopy == 2u ? DrawFlag::AnisoNearest : 0u);
+                        flags |= DrawFlag::AnisoCopy | (m_afCopy == 2u || packLevels ? DrawFlag::AnisoNearest : 0u);
+                    m_packAfDraws += packLevels ? 1u : 0u;
                     ++m_anisoDraws;
                 }
             }

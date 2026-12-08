@@ -399,7 +399,8 @@ float4 sampleAnisoScaled(float3 stq, float2 uv, int2 size, uint wms, uint wmt, i
     uint w0, h0, levels;
     tex.GetDimensions(0, w0, h0, levels);
     const float last = float(max(levels, 1u) - 1u);
-    const float lambda = clamp(0.5 * log2(max(h - e, 1.0)), 0.0, last);
+    // Limit 1: no taps along the long axis, so the level follows it (as a plain trilinear read: no aliasing on a far floor).
+    const float lambda = clamp(0.5 * log2(max(limit == 1u ? h + e : h - e, 1.0)), 0.0, last);
     if ((pc.flags & kAnisoNearest) != 0u)
         return anisoLevel(uv, size, wms, wmt, s, int(lambda + 0.5), h, e, dir, limit);
     const int l = int(lambda);
@@ -496,9 +497,10 @@ float4 sampleTexture(float3 stq)
     if (pc.texScale > 1u)
     {
 #ifdef GS_ANISO
-        // PS2X_NATIVE_AF_COPY: a bilinear 3D draw's anisotropic taps in the copy's levels (per draw: uniform control flow)
+        // PS2X_NATIVE_AF_COPY: a bilinear 3D draw's anisotropic taps in the copy's levels (per draw: uniform control flow).
+        // Limit 1 (pack replacements, the default): no taps, one bilinear read at the footprint's level.
         const uint copyLimit = (pc.flags >> 24) & 31u;
-        if ((pc.flags & (kAnisoCopy | kLinear)) == (kAnisoCopy | kLinear) && copyLimit > 1u)
+        if ((pc.flags & (kAnisoCopy | kLinear)) == (kAnisoCopy | kLinear) && copyLimit != 0u)
             return sampleAnisoScaled(stq, uv, size, wms, wmt, int(pc.texScale), copyLimit);
 #endif
         return sampleScaled(uv, size, wms, wmt, int(pc.texScale));

@@ -122,6 +122,8 @@ namespace toa::render
         void captureWrites(const std::bitset<512> &pages);
         const std::bitset<512> &maskedPages() const { return m_maskDirty; } // captured pages with recorded bits
         const uint32_t *writtenMask(uint32_t page) const { return m_mask.data() + static_cast<size_t>(page & 511u) * 2048u; }
+        // texpack-native: the bits write() wrote since the GPU's last store, per 32-bit word (null before the first capture).
+        const uint32_t *validWords() const { return m_valid.empty() ? nullptr : m_valid.data(); }
         void clearWritten(const std::bitset<512> &pages);   // the masks of `pages` to zero (merged)
         void releaseWrites(const std::bitset<512> &pages);  // clearWritten and no more capture (the CPU copy is whole)
         // CLUT loads without a read-back (n4-2): of a captured page the bits write() wrote since the GPU last stored

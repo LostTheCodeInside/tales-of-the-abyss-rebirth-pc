@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0 - 2026-12-09
+
+### Added
+- Texture packs: Settings > Textures and text imports a pack in PCSX2's format (a .zip or a folder), and the game
+  shows its pictures in place of the originals. It works with the Native and PCSX2 renderers on Windows and with
+  the Native renderer on Linux. HD packs cost GPU time. On the Native renderer a pack is shown at most at your
+  chosen resolution.
+- Works with the Quiver launcher; a copy installed through Quiver leaves updates to Quiver.
+- The Native renderer keeps its own shader cache, so it no longer rebuilds its shaders after the graphics driver's
+  cache is cleared.
+
+### Changed
+- The FPS display (F3) is now a small bar in the bottom-left corner that also shows frame time, memory use and,
+  where available, GPU time and video memory.
+- The Native renderer does less work per frame in battles, towns and on the world map.
+- Sharp scaling uses less GPU time when the picture is stretched to the screen.
+
+### Fixed
+- The picture on the Native renderer is no longer slightly blurred vertically.
+- On graphics cards that cannot run the Native renderer well (many AMD Radeon cards), the game now starts with
+  another renderer instead of running very slowly.
+
 ## 0.2.0 - 2026-12-03
 
 ### Added

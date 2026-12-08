@@ -1,6 +1,7 @@
 // Host/VM functions PCSX2's GS calls, provided by the port instead of the rest of PCSX2 (docs/GS_PCSX2.md, phase 1).
 // Most are empty: no OSD, no dumps, no video capture, no texture replacement yet. PCSX2 is GPL-3; so is this file.
 #include "pcsx2gs_host.h"
+#include "ps2_fps_bar.h"
 
 #include "Config.h"
 #include "Counters.h"
@@ -624,8 +625,18 @@ void ImGuiManager::RenderOSD()
         box(top, 24.0f, 20.0f, IM_COL32(channel(0), channel(8), channel(16), alpha),
             IM_COL32(255, 255, 255, static_cast<int>(255 * topAlpha)));
     }
+    // The FPS bar: the shared layout's rectangles (ps2_fps_bar.h), the same pixels as in the other renderers.
     if (!bottom.empty())
-        box(bottom, 16.0f, height - size - 20.0f, IM_COL32(0, 0, 0, 153), IM_COL32(255, 255, 255, 255));
+        ps2_fps_bar::layout(bottom.c_str(), static_cast<int>(ImGui::GetIO().DisplaySize.x), static_cast<int>(height),
+                            [&](int x0, int y0, int x1, int y1, ps2_fps_bar::Kind kind)
+                            {
+                                const uint32_t rgb = kind == ps2_fps_bar::Kind::Box ? ps2_fps_bar::kBoxRgb
+                                                     : kind == ps2_fps_bar::Kind::Border ? ps2_fps_bar::kBorderRgb
+                                                                                         : ps2_fps_bar::kTextRgb;
+                                list->AddRectFilled(ImVec2(static_cast<float>(x0), static_cast<float>(y0)),
+                                                    ImVec2(static_cast<float>(x1), static_cast<float>(y1)),
+                                                    IM_COL32(rgb >> 16u, (rgb >> 8u) & 0xFFu, rgb & 0xFFu, 255));
+                            });
 }
 
 void FullscreenUI::Render()

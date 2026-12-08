@@ -1,8 +1,8 @@
 // The Settings page: toa.ini [Display], [Game] and [Audio]. Every change is written at once (app.js setSetting); toa.exe
 // reads the file when it starts.
-import { state, setSetting, rerender } from './app.js';
+import { state, setSetting, rerender, open } from './app.js';
 import { call, on } from './bridge.js';
-import { h, icon, clear, host, snackbar } from './ui.js';
+import { h, icon, clear, host, snackbar, dialog, paragraphs, plural } from './ui.js';
 import { createModel, applyLine, applyStatus, describe } from './prebake.js';
 
 const SCALE_HINTS = { 1: 'PS2 resolution', 2: '≈ 720p', 3: '≈ 1080p', 4: '≈ 1440p', 5: '≈ 1800p', 6: '≈ 4K', 7: '≈ 2520p', 8: '≈ 5K' };
@@ -42,6 +42,7 @@ const OVERRIDES = {
   'Display.NativeFXAA': 'PS2X_NATIVE_FXAA', 'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
   'Display.NativeTexFilter': 'PS2X_NATIVE_TEX_FILTER', 'Display.NativeTexUpscale': 'PS2X_NATIVE_TEX_UPSCALE', 'Display.NativeTexCacheMB': 'PS2X_NATIVE_TEX_CACHE_MB',
   'Display.NativePresentSharp': 'PS2X_NATIVE_PRESENT_SHARP',
+  'Display.TexturePack': 'PS2X_PCSX2_TEXTURES', 'Display.TexturePrecache': 'PS2X_PCSX2_TEXTURE_PRECACHE', 'Display.TextureDump': 'PS2X_PCSX2_TEXTURE_DUMP',
   'Display.Renderer': 'PS2X_GS_RENDERER', 'Audio.Mute': 'PS2X_AUDIO_MUTE',
   'Game.SkipIntro': 'PS2X_SKIP_INTRO', 'Input.ButtonIcons': 'PS2X_BUTTON_ICONS', 'Audio.Interp': 'PS2X_SPU2_INTERP', 'Audio.AdxResample': 'PS2X_ADX_RESAMPLE',
 };
@@ -147,7 +148,9 @@ export function settingsSummary() {
   chips.push(['Display.FrameRate', rate === 'auto' ? `Auto ${monitorInfo()?.frameRate ?? 60} fps` : `${rate === '120' ? 120 : 60} fps`]);
   chips.push(['Display.Aspect', aspect], ['Display.Mode', mode]);
   const tex = renderer === 'native-vk' ? (TEX_UPSCALE.find(([value]) => value === s['Display.NativeTexUpscale'])?.[0] ?? 'off') : 'off';
-  chips.push(['Display.NativeTexUpscale', tex === 'off' ? 'Original textures' : `${TEX_UPSCALE.find(([value]) => value === tex)[1]} textures`]);
+  if (texPackShown()) loadTexPack();
+  if (texPackShown() && s['Display.TexturePack'] !== '0' && texPack?.files > 0) chips.push(['Display.TexturePack', 'Texture pack']);
+  else chips.push(['Display.NativeTexUpscale', tex === 'off' ? 'Original textures' : `${TEX_UPSCALE.find(([value]) => value === tex)[1]} textures`]);
   // PCSX2 GS only by toa.ini: its vertical sync setting belongs to it
   if (renderer === 'pcsx2') {
     const vsync = VSYNC.find(([value]) => value === s['Display.Vsync'])?.[1] ?? 'Fast';
@@ -170,8 +173,10 @@ export function focusSetting(key, tries = 30) {
   target.focus({ preventScroll: true });
 }
 
+// The Native renderer reads its texture pack setting from PS2X_NATIVE_TEXTURE_PACK, PCSX2 GS from PS2X_PCSX2_TEXTURES.
+const overrideName = (key) => (key === 'Display.TexturePack' && isNative() ? 'PS2X_NATIVE_TEXTURE_PACK' : OVERRIDES[key]);
 function overrideNote(...keys) {
-  const variable = keys.map((key) => OVERRIDES[key]).find((name) => name && state.init.overrides?.includes(name));
+  const variable = keys.map(overrideName).find((name) => name && state.init.overrides?.includes(name));
   if (!variable) return null;
   return h('div', { class: 'override' }, `${variable} is set in your environment and wins over this setting.`);
 }
@@ -515,6 +520,243 @@ function warnText(mb) {
   return mb * 2 ** 20 > texInfo.texBytes + texInfo.texFree ? `This drive has less free space than ${gb(mb * 2 ** 20)}: the cache stops growing when the drive is full.` : '';
 }
 
+// Texture packs (texpack-ui-1208): PCSX2 GS and the Native renderer read replacement pictures from
+// textures/SLUS-21386/replacements beside the game (toa.ini Display.TexturePack; PCSX2 GS only: TexturePrecache /
+// TextureDump). The Mac launcher has no import yet. texPackInfo counts the .png / .dds files there (Linux: and
+// whether this GS reads PNG at all); read when the row or the Play chips are drawn, at most every 5 s.
+const texPackShown = () => (isPcsx2() || isNative()) && host.platform !== 'macos';
+let texPack = null, texPackAt = 0, texPackBusy = false;
+function loadTexPack() {
+  if (texPackBusy || Date.now() - texPackAt < 5000) return;
+  texPackBusy = true;
+  call('texPackInfo', {}, 0).then((info) => {
+    const changed = !texPack || texPack.files !== info.files || texPack.png !== info.png;
+    texPack = info;
+    showTexInterrupted();
+    if (!changed) return;
+    const count = document.getElementById('texpack-count'), png = document.getElementById('texpack-png');
+    if (count) count.textContent = texPackCountText();
+    if (png) png.textContent = texPackPngText();
+    if (state.page === 'play') rerender('play');
+  }).catch(() => {}).finally(() => { texPackAt = Date.now(); texPackBusy = false; });
+}
+const texPath = (leaf) => ['textures', 'SLUS-21386', leaf].join(host.sep);
+function texPackCountText() {
+  if (!texPack) return 'Reading the pack folder…';
+  if (!texPack.files) return `No pack files yet in ${texPath('replacements')}.`;
+  const n = texPack.files.toLocaleString('en-US');
+  return `${texPack.capped ? 'At least ' : ''}${n} ${texPack.files === 1 ? 'file' : 'files'} in ${texPath('replacements')}.`;
+}
+function texPackPngText() {
+  if (host.platform !== 'linux') return '';
+  if (texPack?.png === 'no') return 'This build reads .dds pack files only: it has no PNG support.';
+  if (texPack?.png === 'unknown') return 'A Linux build without PNG support reads .dds pack files only.';
+  return '';
+}
+// Import Texture Pack: the launcher picks the .zip or folder and checks it (texImportPick keeps the plan on its side, so the
+// page never sends a path), one confirm when files would be replaced, then texImportRun copies through a staging folder.
+// While it copies the page polls texImportProgress for the "N of M files" line; Cancel stops it before anything in
+// replacements changes. Once the launcher moves the files in (placing) the import finishes or is undone by itself, so
+// Cancel goes away. Play stays off while it runs (state.texImporting; the launcher refuses Play then as well).
+let texImporting = false, texImportNote = '', texImportRunning = false, texImportCancelled = false, texImportCount = null;
+function setTexImportRunning(running) {
+  texImportRunning = running;
+  state.texImporting = running;
+  showTexImportProgress();
+  if (state.page === 'play') rerender('play');
+}
+function setTexImporting(busy) {
+  texImporting = busy;
+  const button = document.getElementById('texpack-import');
+  if (!button) return;
+  button.disabled = busy;
+  button.lastChild.textContent = busy ? 'Importing…' : 'Import Texture Pack';
+}
+function texImportProgressText() {
+  const p = texImportCount;
+  if (p?.placing) return 'Moving the files into place…';
+  if (texImportCancelled) return 'Cancelling…';
+  if (!p?.filesTotal) return 'Importing…';
+  return `Importing… ${p.files.toLocaleString()} of ${plural(p.filesTotal, 'file')}`;
+}
+function texImportProgress() {
+  return h('div', { class: 'row__supporting texpack-progress', id: 'texpack-progress', role: 'status', hidden: !texImportRunning },
+    h('span', { id: 'texpack-progress-text' }, texImportProgressText()),
+    h('button', { class: 'button button--text button--small', type: 'button', id: 'texpack-cancel', disabled: texImportCancelled,
+      hidden: !!texImportCount?.placing, onclick: cancelTexImport }, 'Cancel'));
+}
+function showTexImportProgress() {
+  const box = document.getElementById('texpack-progress');
+  if (!box) return;
+  box.hidden = !texImportRunning;
+  document.getElementById('texpack-progress-text').textContent = texImportProgressText();
+  const cancel = document.getElementById('texpack-cancel');
+  cancel.disabled = texImportCancelled;
+  cancel.hidden = !!texImportCount?.placing;
+}
+function cancelTexImport() {
+  if (!texImportRunning || texImportCancelled || texImportCount?.placing) return;
+  texImportCancelled = true;
+  showTexImportProgress();
+  call('texImportCancel').catch(() => {});
+}
+async function importTexPack() {
+  if (texImporting) return;
+  const kind = await dialog({
+    title: 'Import Texture Pack',
+    iconName: 'download',
+    body: paragraphs('Choose a .zip file or a folder with the pack\'s .png and .dds files.',
+      `They are copied into ${texPath('replacements')}, keeping their subfolders. Other files are left out.`),
+    actions: [
+      { label: 'Cancel', value: null },
+      { label: 'Folder', value: 'folder' },
+      { label: '.zip file', value: 'zip', kind: 'filled', autofocus: true },
+    ],
+    dismissValue: null,
+  });
+  if (!kind) return;
+  setTexImporting(true);
+  try {
+    const plan = await call('texImportPick', { kind }, 0);
+    if (plan?.cancelled) return;
+    if (plan.replace > 0) {
+      const replace = await dialog({
+        title: 'Replace files?',
+        iconName: 'warning',
+        body: paragraphs(`${plural(plan.replace, 'file')} of ${plan.name} ${plan.replace === 1 ? 'has' : 'have'} the name of a file in ${texPath('replacements')} already.`,
+          `Importing replaces ${plan.replace === 1 ? 'it' : 'them'}.${plan.files > plan.replace
+            ? ` The other ${plural(plan.files - plan.replace, 'file')} ${plan.files - plan.replace === 1 ? 'is' : 'are'} added.` : ''}`),
+        actions: [
+          { label: 'Cancel', value: false, autofocus: true },
+          { label: 'Replace', value: true, kind: 'filled' },
+        ],
+        dismissValue: false,
+      });
+      if (!replace) {
+        call('texImportCancel').catch(() => {});
+        return;
+      }
+    }
+    texImportCancelled = false;
+    texImportCount = null;
+    setTexImportRunning(true);
+    const poll = setInterval(() => {
+      call('texImportProgress', {}, 0).then((p) => {
+        if (!texImportRunning || !p?.busy) return;
+        texImportCount = p;
+        showTexImportProgress();
+      }).catch(() => {});
+    }, 400);
+    let result;
+    try {
+      result = await call('texImportRun', {}, 0);
+    } finally {
+      clearInterval(poll);
+      setTexImportRunning(false);
+    }
+    const replaced = result.replaced ? `, ${result.replaced.toLocaleString()} replaced` : '';
+    const skipped = plan.skipped ? ` ${plural(plan.skipped, 'other file')} left out.` : '';
+    texImportNote = `Imported ${plural(result.copied, 'file')} from ${plan.name}${replaced}.${skipped}`;
+    const note = document.getElementById('texpack-note');
+    if (note) note.textContent = texImportNote;
+    snackbar(`Imported ${plural(result.copied, 'texture')}.`);
+  } catch (error) {
+    snackbar(error.message);
+  } finally {
+    setTexImporting(false);
+    texPackAt = 0;
+    loadTexPack();
+  }
+}
+// An import that a crash interrupted and that recovery at launcher start could not finish (a damaged journal, a file that
+// stays locked) keeps .import-tmp, and imports are refused until it is gone. texPackInfo says so (interrupted); the row
+// names where the old textures are and offers the way out: texImportDiscard puts back what it can, keeps the rest in
+// import-leftovers, then deletes .import-tmp.
+let texDiscarding = false;
+const texInterruptedShown = () => !!texPack?.interrupted && !texImportRunning;
+function texInterrupted() {
+  return h('div', { class: 'row__supporting texpack-interrupted', id: 'texpack-interrupted', role: 'alert', hidden: !texInterruptedShown() },
+    h('span', {}, icon('warning', 'icon--sm'),
+      `An earlier import was interrupted. Old textures are in ${texPath('.import-tmp')}${host.sep}old.`),
+    h('button', { class: 'button button--text button--small', type: 'button', id: 'texpack-discard', disabled: texDiscarding,
+      onclick: discardTexImport }, 'Discard the interrupted import'));
+}
+function showTexInterrupted() {
+  const box = document.getElementById('texpack-interrupted');
+  if (!box) return;
+  box.hidden = !texInterruptedShown();
+  document.getElementById('texpack-discard').disabled = texDiscarding;
+}
+async function discardTexImport() {
+  if (texDiscarding || texImporting) return;
+  const yes = await dialog({
+    title: 'Discard the interrupted import?',
+    iconName: 'warning',
+    body: paragraphs(`Old textures go back to ${texPath('replacements')} where their place is free. Any that cannot are kept `
+      + `in ${texPath('import-leftovers')}.`,
+      `Then ${texPath('.import-tmp')} is deleted. Old textures the import was still holding are never deleted.`),
+    actions: [
+      { label: 'Cancel', value: false, autofocus: true },
+      { label: 'Discard', value: true, kind: 'filled' },
+    ],
+    dismissValue: false,
+  });
+  if (!yes) return;
+  texDiscarding = true;
+  showTexInterrupted();
+  try {
+    const result = await call('texImportDiscard', {}, 0);
+    texImportNote = result.message;
+    const note = document.getElementById('texpack-note');
+    if (note) note.textContent = texImportNote;
+    snackbar('Discarded the interrupted import.');
+  } catch (error) {
+    snackbar(error.message);
+  } finally {
+    texDiscarding = false;
+    texPackAt = 0;
+    loadTexPack();
+    showTexInterrupted();
+  }
+}
+function texPackRows() {
+  const importButton = (disabled) => h('button', {
+    class: 'button button--filled', type: 'button', id: 'texpack-import', disabled: disabled || texImporting, onclick: importTexPack,
+  }, icon('download'), texImporting ? 'Importing…' : 'Import Texture Pack');
+  if (!texPackShown()) {
+    const why = host.platform === 'macos' ? 'Not in the Mac launcher yet.' : 'PCSX2 GS and Native renderers only.';
+    return row('Display.TexturePack', 'Texture pack', why, importButton(true), { disabled: true });
+  }
+  loadTexPack();
+  const off = state.settings['Display.TexturePack'] === '0';
+  const native = isNative();
+  return [
+    h('div', { class: 'row texpack' },
+      h('div', {},
+        h('div', { class: 'row__title' }, 'Texture pack'),
+        h('div', { class: 'row__supporting' }, 'Replaces the game\'s textures with the ones from a pack you import (.zip or folder).'),
+        h('div', { class: 'row__supporting', id: 'texpack-count', role: 'status' }, texPackCountText()),
+        texImportProgress(),
+        texInterrupted(),
+        h('div', { class: 'row__supporting texpack-note', id: 'texpack-note', 'aria-live': 'polite' }, texImportNote),
+        h('div', { class: 'row__supporting texpack-png', id: 'texpack-png' }, texPackPngText()),
+        native ? h('div', { class: 'row__supporting' }, 'The Native renderer draws pack textures at most at the render scale.') : null),
+      h('div', { class: 'row__control' }, importButton(false))),
+    h('div', { class: 'ai-panel texpack-options', role: 'group', 'aria-label': 'Texture pack options' },
+      row('Display.TexturePack', 'Use the texture pack', null,
+        h('div', { class: 'texpack-use' },
+          h('button', { class: 'button button--text button--small', type: 'button', onclick: () => { texPackAt = 0; open('textures'); } },
+            icon('folder', 'icon--sm'), 'Open folder'),
+          toggle('Display.TexturePack'))),
+      native ? null : row('Display.TexturePrecache', 'Load all at start',
+        'Reads the whole pack while the game starts, so no texture appears late. Starting takes longer and uses more memory.',
+        toggle('Display.TexturePrecache', off), { disabled: off }),
+      native ? null : row('Display.TextureDump', 'Dump textures (for pack makers)',
+        `Saves each texture the game shows to ${texPath('dumps')}, to make a pack from. Leave it off to play.`,
+        toggle('Display.TextureDump'))),
+  ];
+}
+
 function buttonIconsRow() {
   const raw = state.settings['Input.ButtonIcons'];
   const current = BUTTON_ICONS.some(([value]) => value === raw) ? raw : 'playstation';
@@ -617,7 +859,8 @@ export function renderSettings(section) {
         group('Display.NativeTexFilter', TEX_FILTERS, !isNative()), { disabled: !isNative() }),
       row('Display.NativeHdText', 'Sharp text', isNative()
         ? 'Keeps letters and menu art clean instead of blurry when the resolution is raised.' : NATIVE_ONLY,
-        toggle('Display.NativeHdText', !isNative()), { disabled: !isNative() })),
+        toggle('Display.NativeHdText', !isNative()), { disabled: !isNative() }),
+      texPackRows()),
     card('smoothing', 'Smoothing', 'Takes the rough edges off the picture.',
       row(fxaaKey(), 'Anti-aliasing (FXAA)', filtersOn ? 'Softens jagged, stair-step edges.' : FILTERS_ONLY,
         toggle(fxaaKey(), !filtersOn), { disabled: !filtersOn }),

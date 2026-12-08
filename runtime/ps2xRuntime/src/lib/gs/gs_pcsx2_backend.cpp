@@ -23,6 +23,9 @@
 #if defined(PS2X_HAS_SDL3)
 #include <SDL3/SDL_timer.h>
 #endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h> // _NSGetExecutablePath (ExeFolder)
+#endif
 
 #if (defined(_WIN32) || defined(__linux__)) && __has_include("pcsx2gs_api.h")
 #include "pcsx2gs_api.h"
@@ -94,6 +97,7 @@ namespace
 
     const Pcsx2GsApi *g_api = nullptr;
     void(PS2X_PCSX2GS_CALL *g_setAspect)(uint32_t) = nullptr; // pcsx2gs_set_aspect, when the library has it
+    uint64_t(PS2X_PCSX2GS_CALL *g_vramMb)() = nullptr;          // pcsx2gs_vram_mb, when the library has it
     const std::chrono::steady_clock::time_point g_processStart = std::chrono::steady_clock::now();
 #if defined(_WIN32)
     HWND g_parent = nullptr;
@@ -108,18 +112,7 @@ namespace
     std::atomic<uint32_t> g_clientWidth{0u};
     std::atomic<uint32_t> g_clientHeight{0u};
 
-    std::filesystem::path exeDirectory()
-    {
-#if defined(_WIN32)
-        wchar_t path[MAX_PATH] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        return length ? std::filesystem::path(path).parent_path() : std::filesystem::current_path();
-#else
-        std::error_code error;
-        const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", error);
-        return error ? std::filesystem::current_path() : self.parent_path();
-#endif
-    }
+    std::filesystem::path exeDirectory() { return GSPcsx2Backend::ExeFolder(); }
 
     std::string utf8(const std::filesystem::path &path)
     {
@@ -416,6 +409,7 @@ bool GSPcsx2Backend::Requested()
         const auto getApi = reinterpret_cast<Pcsx2GsGetApiFn>(symbol("pcsx2gs_get_api"));
         g_api = getApi ? getApi(PCSX2GS_API_VERSION) : nullptr;
         g_setAspect = reinterpret_cast<void(PS2X_PCSX2GS_CALL *)(uint32_t)>(symbol("pcsx2gs_set_aspect"));
+        g_vramMb = reinterpret_cast<uint64_t(PS2X_PCSX2GS_CALL *)()>(symbol("pcsx2gs_vram_mb"));
         if (robustOn())
         {
             using SetFatal = void(PS2X_PCSX2GS_CALL *)(void (*)(const char *));
@@ -556,6 +550,11 @@ uint64_t GSPcsx2Backend::Presents()
     return g_presents.load(std::memory_order_relaxed);
 }
 
+uint64_t GSPcsx2Backend::VramMB()
+{
+    return (g_api && g_vramMb) ? g_vramMb() : 0u;
+}
+
 namespace
 {
     bool g_hostUiVisible = false;
@@ -684,37 +683,32 @@ bool GSPcsx2Backend::EnsureOpen()
         if (value)
             options += std::string(option.key) + "=" + value + ";";
     }
-    // HD textures (PS2X_PCSX2_TEXTURES=0 turns them off): PCSX2's replacement packs, from PS2X_PCSX2_TEXTURE_DIR (the
-    // folder holding replacements/) or textures/SLUS-21386 in PS2X_DATA_DIR, next to toa.exe or up to three folders
-    // above it (the repository's textures/ when toa.exe runs from a build folder's bin/).
+    // HD textures (PS2X_PCSX2_TEXTURES=0 turns them off): PCSX2's replacement packs, from TexturePackFolder() (the one
+    // lookup both renderers use).
     if (envInt("PS2X_PCSX2_TEXTURES", 1) != 0)
     {
-        const char *textureDir = std::getenv("PS2X_PCSX2_TEXTURE_DIR");
-        std::filesystem::path folder = (textureDir && *textureDir) ? std::filesystem::path(textureDir)
-                                                                 : dataDir / "textures" / "SLUS-21386";
-        if (!(textureDir && *textureDir) && !std::filesystem::is_directory(folder / "replacements", ec))
-        {
-            std::filesystem::path base = dir;
-            for (int up = 0; up < 4; ++up, base = base.parent_path())
-            {
-                if (std::filesystem::is_directory(base / "textures" / "SLUS-21386" / "replacements", ec))
-                {
-                    folder = base / "textures" / "SLUS-21386";
-                    break;
-                }
-            }
-        }
+        bool fromEnv = false;
+        const std::filesystem::path folder = TexturePackFolder(&fromEnv);
         if (std::filesystem::is_directory(folder / "replacements", ec))
             options += "texture_dir=" + utf8(folder) + ";";
-        else if (textureDir && *textureDir)
+        else if (fromEnv)
             std::fprintf(stderr, "[gs] PS2X_PCSX2_TEXTURE_DIR: no replacements folder in %s\n", utf8(folder).c_str());
     }
     // PS2X_PCSX2_TEXTURE_DUMP=<dir> (off unless set): PCSX2 writes each replaceable texture once to <dir>/dumps, named as
     // its replacement loader expects in <dir>/replacements (xbrz-pilot).
     if (const char *dump = std::getenv("PS2X_PCSX2_TEXTURE_DUMP"); dump && *dump)
     {
-        // PCSX2 creates the dump folder but not its parent.
-        std::filesystem::create_directories(std::filesystem::path(dump).parent_path(), ec);
+        // PCSX2 creates <dir>/dumps but not <dir> itself. The value is UTF-8 (as texture_dir= is), also on Windows; a
+        // hand-typed value that is not UTF-8 throws in the conversion, and then the folder is left to the player.
+        const std::string text(dump);
+        try
+        {
+            std::filesystem::create_directories(std::filesystem::path(std::u8string(text.begin(), text.end())), ec);
+        }
+        catch (const std::exception &)
+        {
+            std::fprintf(stderr, "[gs] PS2X_PCSX2_TEXTURE_DUMP: %s is not UTF-8; the folder is not created\n", dump);
+        }
         options += std::string("texture_dump=") + dump + ";";
         std::fprintf(stderr, "[gs] texture dump to %s/dumps (PS2X_PCSX2_TEXTURE_DUMP)\n", dump);
     }
@@ -1764,6 +1758,7 @@ void GSPcsx2Backend::SetMenuInput(const void *) {}
 void GSPcsx2Backend::SetHostUiVisible(bool) {}
 bool GSPcsx2Backend::HostUiVisible() { return false; }
 uint64_t GSPcsx2Backend::Presents() { return 0u; }
+uint64_t GSPcsx2Backend::VramMB() { return 0u; }
 GSPcsx2Backend::GSPcsx2Backend() = default;
 GSPcsx2Backend::~GSPcsx2Backend() = default;
 bool GSPcsx2Backend::EnsureOpen() { return false; }
@@ -1780,3 +1775,60 @@ void GSPcsx2Backend::VSync(const GSVSyncRegs &) {}
 void GSPcsx2Backend::WriteFrameTime(std::chrono::steady_clock::time_point, bool, bool) {}
 
 #endif
+
+// Every platform (also without pcsx2gs_api.h): main.cpp's native texture pack uses the same lookup.
+#if defined(_WIN32) && !defined(PS2X_HAS_PCSX2_GS)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
+
+std::filesystem::path GSPcsx2Backend::ExeFolder()
+{
+#if defined(_WIN32)
+    wchar_t path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    return length ? std::filesystem::path(path).parent_path() : std::filesystem::current_path();
+#elif defined(__APPLE__)
+    // No /proc on macOS: the loader's path of the executable (a toa started from another folder still finds its own).
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::string self(size, '\0');
+    if (size == 0 || _NSGetExecutablePath(self.data(), &size) != 0)
+        return std::filesystem::current_path();
+    self.resize(std::strlen(self.c_str()));
+    std::error_code error;
+    const std::filesystem::path real = std::filesystem::canonical(self, error);
+    return (error ? std::filesystem::path(self) : real).parent_path();
+#else
+    std::error_code error;
+    const std::filesystem::path self = std::filesystem::read_symlink("/proc/self/exe", error);
+    return error ? std::filesystem::current_path() : self.parent_path();
+#endif
+}
+
+std::filesystem::path GSPcsx2Backend::TexturePackFolder(bool *fromEnv)
+{
+    const std::filesystem::path exe = ExeFolder();
+    const char *textureDir = std::getenv("PS2X_PCSX2_TEXTURE_DIR");
+    const bool env = textureDir && *textureDir;
+    if (fromEnv)
+        *fromEnv = env;
+    if (env)
+        return std::filesystem::path(textureDir);
+    const char *dataDirValue = std::getenv("PS2X_DATA_DIR");
+    const std::filesystem::path dataDir = (dataDirValue && *dataDirValue) ? std::filesystem::path(dataDirValue) : exe;
+    const std::filesystem::path folder = dataDir / "textures" / "SLUS-21386";
+    std::error_code ec;
+    if (std::filesystem::is_directory(folder / "replacements", ec))
+        return folder;
+    std::filesystem::path base = exe;
+    for (int up = 0; up < 4; ++up, base = base.parent_path())
+        if (std::filesystem::is_directory(base / "textures" / "SLUS-21386" / "replacements", ec))
+            return base / "textures" / "SLUS-21386";
+    return folder;
+}

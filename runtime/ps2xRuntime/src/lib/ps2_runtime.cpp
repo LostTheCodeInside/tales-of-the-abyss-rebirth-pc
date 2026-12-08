@@ -22,6 +22,7 @@
 #include "Kernel/Stubs/Audio.h"
 #include "Kernel/Stubs/GS.h"
 #include "Kernel/Stubs/MPEG.h"
+#include "ps2_fps_bar.h"
 #include "ps2_host_backend.h"
 #include "ps2_host_ui.h"
 #include "ps2_iop_host.h"
@@ -36,6 +37,7 @@ void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capt
 #include <filesystem>
 #include <system_error>
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -322,13 +324,33 @@ namespace ps2_host_display
     // shows it (fpsText guarded by overlayMutex, fpsVisible set by the main loop each iteration).
     std::atomic<uint64_t> selfPresents{0u};
     std::atomic<bool> fpsVisible{false};
-    std::string fpsText = "... fps, ... ms";
+    std::string fpsText = "... fps";
     thread_local std::string t_fpsTextCopy;
 
     void noteSelfPresent()
     {
         selfPresents.fetch_add(1u, std::memory_order_relaxed);
     }
+
+    std::atomic<uint64_t> gpuTimeNs{0u};
+    std::atomic<uint32_t> gpuTimeNotes{0u};
+    void noteGpuTime(uint64_t totalNs)
+    {
+        gpuTimeNs.store(totalNs, std::memory_order_relaxed);
+        gpuTimeNotes.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    std::atomic<uint64_t> vramMB{0u};
+    bool fpsBarVisible()
+    {
+        return fpsVisible.load(std::memory_order_relaxed);
+    }
+    void noteVramMB(uint64_t mb)
+    {
+        vramMB.store(mb, std::memory_order_relaxed);
+    }
+
+    uint64_t residentMemoryMB(); // ps2_process_memory.cpp
 
     const char *fpsOverlayText()
     {
@@ -405,7 +427,9 @@ namespace ps2_host_display
         uint64_t startGsPresents = 0u;
         uint64_t startSelfPresents = selfPresents.load(std::memory_order_relaxed);
         double worstPresentMs = 0.0;
-        std::string text = "... fps, ... ms";
+        std::string text = "... fps";
+        uint64_t startGpuNs = 0u;
+        uint32_t startGpuNotes = 0u;
 
         // The graphics API in use: PCSX2's GS is Direct3D 11 on Windows and Vulkan elsewhere (Bridge.cpp, no fallback to
         // another API once it is up); the native renderer is Vulkan (native-vk) or, on Windows, DX12 (native-dx12);
@@ -476,11 +500,52 @@ namespace ps2_host_display
             else
                 std::snprintf(line, sizeof(line), "%s %.0f fps, %.1f ms", apiName().c_str(), presents / seconds,
                               1000.0 * seconds / presents);
-            text = line;
+            // The bar: "VULKAN 60fps, Time 16.67ms, GPU 3.20ms, RAM 812MB, VRAM 1234MB"; a field without a source is left out.
+            // GPU: the native renderer's timed submissions per shown image, only while its timestamps are on.
+            const uint64_t gpuNs = gpuTimeNs.load(std::memory_order_relaxed);
+            const uint32_t gpuNotes = gpuTimeNotes.load(std::memory_order_relaxed);
+            std::string bar = line;
+            if (!detail)
+            {
+                char field[64];
+                std::string api = apiName(); // in capitals on the bar: VULKAN, DX12, DX11, SOFTWARE
+                std::transform(api.begin(), api.end(), api.begin(), [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+                std::snprintf(field, sizeof(field), "%s %.0ffps", api.c_str(), presents / seconds);
+                bar = field;
+                if (presents != 0u)
+                {
+                    std::snprintf(field, sizeof(field), ", Time %.2fms", 1000.0 * seconds / presents);
+                    bar += field;
+                    if (nativePresents && gpuNotes != startGpuNotes && gpuNs >= startGpuNs)
+                    {
+                        std::snprintf(field, sizeof(field), ", GPU %.2fms", static_cast<double>(gpuNs - startGpuNs) / 1e6 / presents);
+                        bar += field;
+                    }
+                }
+                if (const uint64_t mb = residentMemoryMB())
+                {
+                    std::snprintf(field, sizeof(field), ", RAM %lluMB", static_cast<unsigned long long>(mb));
+                    bar += field;
+                }
+                // VRAM: the renderer's GPU memory (native: its device, told once a second while the bar shows; PCSX2's GS:
+                // its device, through the library, which queries it on its GS thread). The built-in GS has none.
+                const uint64_t vram = !visible                 ? 0u // no query while the bar is off
+                                      : GSPcsx2Backend::Active() ? GSPcsx2Backend::VramMB()
+                                      : nativePresents          ? vramMB.load(std::memory_order_relaxed)
+                                                                : 0u;
+                if (vram)
+                {
+                    std::snprintf(field, sizeof(field), ", VRAM %lluMB", static_cast<unsigned long long>(vram));
+                    bar += field;
+                }
+            }
+            startGpuNs = gpuNs;
+            startGpuNotes = gpuNotes;
+            text = bar;
             {
                 std::lock_guard<std::mutex> lock(ps2_host_display::overlayMutex);
                 lastFpsLine = line;
-                fpsText = line;
+                fpsText = bar;
                 ++lastFpsSerial;
             }
             windowStart = now;
@@ -507,10 +572,18 @@ namespace ps2_host_display
             }
             if (!visible || !withFps)
                 return;
-            const int width = hostLegacyMeasureText(text.c_str(), fontSize);
-            const int y = hostWindowHeight() - fontSize - 20;
-            hostLegacyDrawRect(8, y - 6, width + 16, fontSize + 12, HostColor::Black, 0.6f);
-            hostLegacyDrawText(text.c_str(), 16, y, fontSize, HostColor::RayWhite, 1.0f);
+            // The shared bar (ps2_fps_bar.h). The host draw has three solid colours: the border is white at 78 % over
+            // the black box, the 200 grey the other renderers paint.
+            ps2_fps_bar::layout(text.c_str(), hostWindowWidth(), hostWindowHeight(),
+                                [](int x0, int y0, int x1, int y1, ps2_fps_bar::Kind kind)
+                                {
+                                    if (kind == ps2_fps_bar::Kind::Box)
+                                        hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, HostColor::Black, 1.0f);
+                                    else if (kind == ps2_fps_bar::Kind::Border)
+                                        hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, HostColor::White, 200.0f / 255.0f);
+                                    else
+                                        hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, HostColor::White, 1.0f);
+                                });
         }
     };
 }

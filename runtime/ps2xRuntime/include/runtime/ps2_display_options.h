@@ -29,6 +29,13 @@ namespace ps2_host_display
     // The FPS overlay's line while F3 shows it, else nullptr: for that renderer, which draws the line on its own
     // present. The copy is the calling thread's, valid until its next call.
     const char *fpsOverlayText();
+    // The native renderer's GPU time so far (the sum of its timed submissions, ns), told at its presents while its
+    // GPU timestamps are on; the FPS bar then shows the GPU ms per shown image. Never called: no GPU field.
+    void noteGpuTime(uint64_t totalNs);
+    // The FPS bar's VRAM field: true while F3 shows the bar (the renderer then asks its device at most once a second);
+    // noteVramMB tells the GPU memory this process uses (MB; 0 = no source, the field is left out).
+    bool fpsBarVisible();
+    void noteVramMB(uint64_t mb);
 
     // One record per real present (after the swap): host time (steady_clock, seconds since its epoch), the emulated
     // field (vsync tick), the GS image sequence shown (a new image or the previous one again) and the game-frame count.

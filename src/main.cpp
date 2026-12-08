@@ -25,6 +25,7 @@
 #include "ps2_runtime.h"
 #include "ps2_host_backend.h"
 #include "runtime/ps2_display_options.h"
+#include "runtime/gs/gs_pcsx2_backend.h" // TexturePackFolder(): the texture pack folder for both renderers
 #if defined(PS2X_ENABLE_DEBUG_UI)
 #include "ps2_debug_panel.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
@@ -694,6 +695,74 @@ int main(int argc, char *argv[])
     const bool texCacheOff = displaySection != settings.end() && displaySection->second.count("NativeTexCache") &&
                              displaySection->second.at("NativeTexCache") == "0";
     const fs::path texCache = dataDir / "texcache";
+    // PCSX2 GS texture packs (texpack-ui-1208), toa.ini [Display]; the environment still wins. TexturePack 0/1 ->
+    // PS2X_PCSX2_TEXTURES (the backend's default is on), TexturePrecache 0/1 -> PS2X_PCSX2_TEXTURE_PRECACHE, TextureDump=1 ->
+    // PS2X_PCSX2_TEXTURE_DUMP = the pack folder (GSPcsx2Backend::TexturePackFolder(), the one lookup), so
+    // dumps/ sits beside replacements/ (PCSX2 uses one folder for both). The folder is made here: PCSX2 makes only dumps/.
+    if (displaySection != settings.end())
+    {
+        const auto key = [&](const char *name)
+        {
+            const auto found = displaySection->second.find(name);
+            return found == displaySection->second.end() ? std::string() : found->second;
+        };
+        const std::string pack = key("TexturePack"), precache = key("TexturePrecache");
+        if (pack == "0" || pack == "1")
+            setDefault("PS2X_PCSX2_TEXTURES", pack);
+        if (precache == "0" || precache == "1")
+            setDefault("PS2X_PCSX2_TEXTURE_PRECACHE", precache);
+        if (key("TextureDump") == "1" && !environment("PS2X_PCSX2_TEXTURE_DUMP"))
+        {
+            // The GS backend copies the value as-is into PCSX2's option string ("texture_dump=<dir>;"), read as UTF-8:
+            // so UTF-8 here (path::string() throws on Windows for a name the ANSI code page cannot hold), and a folder
+            // with a ';' (it would end the option early) gets no dump. Neither stops the game.
+            try
+            {
+                const fs::path dumpDir = GSPcsx2Backend::TexturePackFolder();
+                const std::u8string text = dumpDir.u8string();
+                const std::string value(text.begin(), text.end());
+                if (value.find(';') != std::string::npos)
+                    std::fprintf(stderr, "[textures] TextureDump=1 left out: the folder name has a ';' (%s)\n", value.c_str());
+                else
+                {
+                    std::error_code ec;
+                    fs::create_directories(dumpDir, ec);
+                    setDefault("PS2X_PCSX2_TEXTURE_DUMP", value);
+                }
+            }
+            catch (const std::exception &e)
+            {
+                std::fprintf(stderr, "[textures] TextureDump=1 left out: %s\n", e.what());
+            }
+        }
+    }
+    // The native (Vulkan) renderer reads the same pack (texpack-native-1208): toa.ini [Display] TexturePack=0 turns it off
+    // there too; otherwise PS2X_NATIVE_TEXTURE_PACK = GSPcsx2Backend::TexturePackFolder() (the PCSX2 GS's own lookup, so
+    // both renderers always take the same folder), when it holds replacements/. The environment wins. The renderer reads
+    // the value as a native narrow path: a folder name the Windows code page cannot hold is left out with a line (the
+    // PCSX2 GS still gets it), never a stop.
+    {
+        bool packOff = false;
+        if (displaySection != settings.end())
+        {
+            const auto packKey = displaySection->second.find("TexturePack");
+            packOff = packKey != displaySection->second.end() && packKey->second == "0";
+        }
+        if (!packOff && !environment("PS2X_NATIVE_TEXTURE_PACK"))
+        {
+            try
+            {
+                std::error_code ec;
+                const fs::path folder = GSPcsx2Backend::TexturePackFolder();
+                if (fs::is_directory(folder / "replacements", ec))
+                    setDefault("PS2X_NATIVE_TEXTURE_PACK", folder.string());
+            }
+            catch (const std::exception &e)
+            {
+                std::fprintf(stderr, "[textures] native texture pack left out: %s\n", e.what());
+            }
+        }
+    }
     // PS2X_NATIVE_TEX_UPSCALE=esrgan (from the environment or toa.ini): the network's weights next to the exe (the
     // environment wins) and the cache folder; any other mode sets nothing.
     if (const char *mode = std::getenv("PS2X_NATIVE_TEX_UPSCALE"); (mode && std::string(mode) == "esrgan") || prebake)

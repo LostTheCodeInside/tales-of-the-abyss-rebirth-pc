@@ -457,6 +457,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_rom_device.cpp
     src/lib/ps2_vfs.cpp
     src/lib/ps2_cd_image.cpp
+    src/lib/ps2_process_memory.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ee_idle_loops.cpp
     src/lib/ps2_save_state.cpp

@@ -7,7 +7,7 @@
 # Shaders: gs_draw.hlsl and gs_texels.hlsl, compiled at build time by DXC (cmake/deps.cmake) to SPIR-V and DXIL headers.
 cmake_minimum_required(VERSION 3.20)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(toa_render CXX)
+    project(toa_render C CXX)
     set(CMAKE_CXX_STANDARD 20)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     get_filename_component(TOA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
@@ -167,6 +167,9 @@ toa_render_shader(gs_fxaa_cs_spirv cs_6_0 cs_fxaa kGsFxaaCsSpirv -spirv -fspv-ta
 # gs_sharp.hlsl: the Lanczos-3 downscale of the window present (PS2X_NATIVE_PRESENT_SHARP=1, Vulkan only).
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_sharp.hlsl")
 toa_render_shader(gs_sharp_cs_spirv cs_6_0 cs_sharp kGsSharpCsSpirv -spirv -fspv-target-env=vulkan1.3)
+# PS2X_NATIVE_PRESENT_SHARP_FAST (on by default): gs_sharp.hlsl with -DSHARP_F16 (an unclamped float16 picture for the blit to
+# magnify).
+toa_render_shader(gs_sharp_f16_cs_spirv cs_6_0 cs_sharp kGsSharpF16CsSpirv -spirv -fspv-target-env=vulkan1.3 -DSHARP_F16=1)
 
 # gs_esrgan.hlsl: the item picture's network (PS2X_NATIVE_TEX_UPSCALE=esrgan, Vulkan compute on the upscale worker; not on macOS).
 # SPIR-V 1.3 (vulkan1.1): its own device asks for Vulkan 1.1 only.
@@ -182,6 +185,16 @@ target_include_directories(toa_render PUBLIC "${TOA_ROOT}/runtime/ps2xRuntime/in
 # PS2X_NATIVE_TEX_UPSCALE's scaler: xBRZ 1.9 (thirdparty/xbrz, unmodified).
 target_sources(toa_render PRIVATE "${TOA_ROOT}/thirdparty/xbrz/xbrz.cpp")
 target_include_directories(toa_render PRIVATE "${TOA_ROOT}/thirdparty/xbrz")
+# PS2X_NATIVE_TEXTURE_PACK's PNG reader: zlib 1.3.1, inflate side only (thirdparty/zlib, unmodified), built with Z_PREFIX so
+# its names never meet another zlib in the process (PCSX2's, SDL's). The pack's names use PCSX2's xxhash header.
+file(GLOB toa_tp_zlib_src "${TOA_ROOT}/thirdparty/zlib/*.c")
+add_library(toa_tp_zlib STATIC ${toa_tp_zlib_src})
+target_compile_definitions(toa_tp_zlib PRIVATE Z_PREFIX NO_GZIP)
+if(WIN32)
+    target_compile_definitions(toa_tp_zlib PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+target_link_libraries(toa_render PUBLIC toa_tp_zlib)
+target_include_directories(toa_render PRIVATE "${TOA_ROOT}/thirdparty/zlib" "${TOA_ROOT}/thirdparty/pcsx2/3rdparty/include")
 target_compile_definitions(toa_render PRIVATE TOA_HAVE_XBRZ=1)
 if(NOT toa_render_warp_spirv)
     target_compile_definitions(toa_render PRIVATE TOA_RENDER_NO_WARP_SPIRV=1)
@@ -230,6 +243,7 @@ if(NOT TOA_RENDER_STANDALONE)
     target_sources(toa_render_backend PRIVATE native_present.cpp) # n3 S4: the present on the host window
     target_sources(toa_render_backend PRIVATE render_thread.cpp) # n4-5: the render thread (PS2X_NATIVE_RENDER_THREAD=1)
     target_sources(toa_render_backend PRIVATE gs_native_frame_rate.cpp) # h1: in-between frames (PS2X_FRAME_RATE)
+    target_include_directories(toa_render_backend PRIVATE "${TOA_ROOT}/thirdparty/zlib" "${TOA_ROOT}/thirdparty/pcsx2/3rdparty/include")
     if(WIN32)
         target_compile_definitions(toa_render_backend PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
         target_compile_options(toa_render_backend PRIVATE /W3 /utf-8)

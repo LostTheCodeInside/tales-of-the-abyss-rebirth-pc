@@ -8,7 +8,12 @@
 param(
     [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+([-+][0-9A-Za-z.]+)?$')] [string]$Version,
     [Parameter(Mandatory)] [string]$Bin,
-    [Parameter(Mandatory)] [ValidatePattern('^https://\S+$')] [string]$SourceUrl  # GPL: where the source is
+    [Parameter(Mandatory)] [ValidatePattern('^https://\S+$')] [string]$SourceUrl, # GPL: where the source is
+    # Puts recomplauncher.json (start toa_launcher.exe: the hint launchers that install from GitHub releases, such as
+    # Quiver, read) in the zip. Only once no launcher in use refuses it: the in-app updater of 0.2.0 and older takes
+    # no top-level file it does not know, so a zip with it would not update them. The repository root has the file
+    # either way, and Quiver picks toa_launcher.exe without it on Windows.
+    [switch]$QuiverHint
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
@@ -48,6 +53,7 @@ $map["CHANGELOG.md"] = Join-Path $root "CHANGELOG.md"
 $map["launcher-ui\CHANGELOG.md"] = Join-Path $root "CHANGELOG.md"
 $map["LICENSE"] = Join-Path $root "LICENSE"
 $map["PLAYING.md"] = Join-Path $root "docs\PLAYING.md"
+if ($QuiverHint) { $map["recomplauncher.json"] = Join-Path $root "recomplauncher.json" }
 $trees = @(@("launcher-ui", "launcher\ui"), @("resources", "thirdparty\pcsx2-gs\resources"),
     @("shadercache", "thirdparty\pcsx2-gs\shadercache"), @("licenses", "licenses"), @("models", "models"))
 foreach ($t in $trees) {

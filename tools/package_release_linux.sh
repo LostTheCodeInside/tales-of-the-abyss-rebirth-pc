@@ -3,6 +3,7 @@
 #   toa_launcher  launcher-ui/   the launcher (GTK 3 + webkit2gtk-4.1 from the system)
 #   toa           libSDL3.so.0   the game, SDL3 found next to it ($ORIGIN)
 #   toa.png       LICENSE  licenses/  CHANGELOG.md  PLAYING.md  README.txt
+#   recomplauncher.json   tells launchers that install from GitHub releases (Quiver) to start toa_launcher
 # The game keeps toa.ini, memcards, savedata and the disc files in this folder, so it must stay writable.
 # The binaries come from the release build (cmake/toolchain-linux-jammy.cmake, -DTOA_LINUX_LAUNCHER=ON): every ELF
 # must need glibc 2.35 at most, no shared libstdc++, and load nothing from a build folder. They are stripped here.
@@ -63,6 +64,7 @@ for l in licenses/*; do
     cp -r "$l" "$stage/licenses/"
 done
 cp LICENSE "$stage/LICENSE"
+cp recomplauncher.json "$stage/recomplauncher.json"
 cp "$docs/CHANGELOG.md" "$docs/PLAYING.md" "$stage/"
 cp "$docs/CHANGELOG.md" "$stage/launcher-ui/CHANGELOG.md"
 sed -e "s/{VERSION}/$version/g" -e "s|{SOURCE}|$source|g" "$docs/README.txt" > "$stage/README.txt"

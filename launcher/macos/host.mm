@@ -14,6 +14,7 @@
 #include "../disc.h"
 #include "../json.h"
 #include "../memcard.h"
+#include "../quiver.h"
 #include "../saves.h"
 #include "../util.h"
 #include "display_auto.h"
@@ -530,6 +531,9 @@ namespace
         Value init = Value::object();
         init.set("version", kVersion).set("platform", std::string("macos")).set("webview", webkitVersion());
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
+        // Quiver writes its marker beside the .app it installed, not into a data root
+        if (toa::quiver::manages(fs::path(NSBundle.mainBundle.bundlePath.fileSystemRepresentation).parent_path()))
+            init.set("updatesBy", std::string("quiver"));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
         init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
         init.set("rejected", std::move(rejected)).set("iniError", ini.error);
@@ -1390,6 +1394,17 @@ namespace
         {
             path = iniPath();
             file = true;
+        }
+        else if (what == "releases")
+        {
+            NSURL *url = [NSURL URLWithString:[NSString stringWithUTF8String:toa::quiver::kReleasePage]];
+            if (!url || ![[NSWorkspace sharedWorkspace] openURL:url])
+            {
+                fail(id, "The release page could not be opened.");
+                return;
+            }
+            reply(id, Value::object());
+            return;
         }
         else
         {
