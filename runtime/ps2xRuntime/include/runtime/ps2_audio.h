@@ -8,6 +8,19 @@
 #include <unordered_map>
 #include <vector>
 
+// Audio health totals since start (the host audio queue): read from any thread, cheap; for the field60 load guard.
+namespace ps2_audio
+{
+    struct HealthSnapshot
+    {
+        uint64_t underruns = 0u;     // the queue ran dry
+        uint64_t steeredFrames = 0u; // 48 kHz frames played pitched down for a speed dip (lowlat)
+        uint64_t stretchStarts = 0u; // time-stretch switched on
+        double speed = 1.0;          // smoothed SPU2 output per real second / 48000
+    };
+    HealthSnapshot health();
+}
+
 class PS2AudioBackend
 {
 public:

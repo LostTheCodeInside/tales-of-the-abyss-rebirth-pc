@@ -94,7 +94,7 @@ namespace toa::fmv
         std::ifstream in(image, std::ios::binary);
         if (!in)
         {
-            error = "cannot open " + image.string();
+            error = "cannot open " + std::string(reinterpret_cast<const char *>(image.u8string().c_str()));
             return false;
         }
         DiscFile archive;

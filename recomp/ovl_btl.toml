@@ -3,6 +3,8 @@
 [general]
 input = "build/OV_PDVD_BTL_US.elf"
 output = "build/recomp-out/ovl_btl"
+# Guest RAM fast path (ramfast-1211; see recomp/toa.toml).
+ram_fast = "fast"
 module = "btl"
 single_file_output = false
 output_worker_threads = 8

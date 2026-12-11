@@ -236,6 +236,63 @@ namespace ps2recomp
 
     std::string CodeGenerator::translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint)
     {
+        std::string code = translateInstructionBody(inst, memoryHint);
+        if (m_ramFastMode != RamFastMode::Fast)
+        {
+            return code;
+        }
+        // ramfast-1210 stage 2: $sp / $gp accesses run unchecked, so every write of them that is not a constant
+        // adjust of itself checks the new value right after the instruction (delay slots come through here too).
+        const uint32_t check = RamFastClassifier::spGpCheckMask(inst);
+        if (check == 0u)
+        {
+            return code;
+        }
+        std::string out = "{ " + code;
+        for (unsigned reg : {28u, 29u})
+        {
+            if (((check >> reg) & 1u) == 0u)
+                continue;
+            if (RamFastClassifier::isStaticZeroWrite(inst, reg) && m_currentInstructions)
+            {
+                // crt0 zeroes $sp / $gp before SetupThread: a run-time check would always fail there, so the zero
+                // must be provably unused until the next (checked) write, or the check stays (and stops the run).
+                const auto &list = *m_currentInstructions;
+                size_t index = list.size();
+                for (size_t j = 0; j < list.size(); ++j)
+                {
+                    if (list[j].address == inst.address)
+                    {
+                        index = j;
+                        break;
+                    }
+                }
+                std::string why;
+                const uint32_t start = list.empty() ? 0u : list.front().address;
+                const uint32_t end = list.empty() ? 0u : list.back().address + 4u;
+                uint32_t windowEnd = 0;
+                if (index < list.size() &&
+                    RamFastClassifier::zeroWindowIsUnused(list, index, reg, start, end, &why, &windowEnd))
+                {
+                    // The run-time checks (dispatch, syscall) accept a zero <reg> only at a pc inside this window;
+                    // FunctionEmitter::emit registers it (RAMFAST_ZERO_WINDOW) after the function.
+                    m_ramFastZeroWindows.insert({reg, start, windowEnd});
+                    out += fmt::format(" /* RAMFAST_ZERO_PROVEN({}, 0x{:X}u): zero window 0x{:X}-0x{:X} */", reg,
+                                       inst.address, start, windowEnd);
+                    continue;
+                }
+                if (m_reporter)
+                    m_reporter->warning("ram_fast", fmt::format("0x{:X}: zero write of ${} not provably unused ({}); "
+                                                                "run-time check kept",
+                                                                inst.address, reg, why));
+            }
+            out += fmt::format(" RAMFAST_CHECK_BASE({}, 0x{:X}u);", reg, inst.address);
+        }
+        return out + " }";
+    }
+
+    std::string CodeGenerator::translateInstructionBody(const Instruction &inst, const MemoryAccessHint &memoryHint)
+    {
         const auto site = m_runtimeRelocationSites.find(inst.address);
         if (site == m_runtimeRelocationSites.end() || site->second == RuntimeRelocationKind::Jump26)
         {

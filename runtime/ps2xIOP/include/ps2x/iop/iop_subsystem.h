@@ -26,6 +26,10 @@ namespace ps2x::iop
         // The subsystem the runtime made (the last one constructed, while it lives); null before that. For game code
         // that has no PS2Runtime accessor to it (src/cri_audio's setSoundInputSource).
         [[nodiscard]] static IopSubsystem *current() noexcept;
+        // ns the EE thread spun (not slept) waiting for IOP batches since start, all subsystems (field60's predictor).
+        [[nodiscard]] static uint64_t eeJoinSpinNs() noexcept;
+        // The EE's whole wait on the IOP join (spin and sleeps), ns since start; timing only.
+        [[nodiscard]] static uint64_t eeJoinWaitNs() noexcept;
 
         void reset();
 

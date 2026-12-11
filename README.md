@@ -33,7 +33,7 @@ C++ ahead of time and runs on native code in place of the console's hardware: no
 | <img src="docs/images/tile-sound.svg" width="36" alt=""><br>**Sound** | HD audio for voices and music<br><sub>PlayStation 2: SPU2 at 48 kHz</sub> |
 | <img src="docs/images/tile-controllers.svg" width="36" alt=""><br>**Controllers** | Xbox, DualSense, DualShock 4 and more, or the keyboard; button prompts in PlayStation, Xbox or keyboard style<br><sub>PlayStation 2: DualShock 2</sub> |
 | <img src="docs/images/tile-saves.svg" width="36" alt=""><br>**Saves** | One file per save, next to the game; quick save states<br><sub>PlayStation 2: 8 MB memory card</sub> |
-| <img src="docs/images/tile-launcher.svg" width="36" alt=""><br>**Launcher** | Disc check and first-start copy of the game's files, picture, sound and control settings, save backups, patch notes |
+| <img src="docs/images/tile-launcher.svg" width="36" alt=""><br>**Launcher** | Disc check and first-start copy of the game's files, picture, sound and control settings, save backups, patch notes, cheats (a built-in list and your own .pnach files) |
 | <img src="docs/images/tile-intro.svg" width="36" alt=""><br>**Intro** | Skip the publisher logos and the opening movie |
 
 ## Getting started

@@ -10,6 +10,7 @@
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
 
+#include "../cheats_json.h"
 #include "../config.h"
 #include "../disc.h"
 #include "../json.h"
@@ -198,6 +199,13 @@ namespace
         const std::string dataDir = environmentValue("PS2X_DATA_DIR");
         const fs::path base = dataDir.empty() ? g.exeDir : pathFromUtf8(dataDir);
         return base / "textures" / "SLUS-21386" / "replacements";
+    }
+
+    // The player's own .pnach files (cheats-1211, src/cheats.cpp): toa reads them from here.
+    fs::path cheatsDir()
+    {
+        const std::string dataDir = environmentValue("PS2X_DATA_DIR");
+        return (dataDir.empty() ? g.exeDir : pathFromUtf8(dataDir)) / "cheats";
     }
 
     std::string lowerPath(const fs::path &path)
@@ -1493,6 +1501,8 @@ namespace
             path = g.exeDir / what;
         else if (what == "shaders")
             path = shaderCache();
+        else if (what == "cheats") // made when missing (below), so a player has the folder to put .pnach files in
+            path = cheatsDir();
         else if (what == "textures") // made when missing (below), so a player has the folder to put a pack in
         {
             path = texPackDir();
@@ -1631,6 +1641,11 @@ namespace
 
     // texpack-ui-1208: how many replacement pictures (.png / .dds, any depth, as PCSX2 reads them) the pack folder holds.
     // texpack::countFiles caches the walk (the page asks on every redraw); an import or Open folder forgets it.
+    void cmdCheats(double id, const Value &)
+    {
+        reply(id, cheats::pageJson(cheatsDir()));
+    }
+
     void cmdTexPackInfo(double id, const Value &)
     {
         runJob(id, [](std::string &) -> Value
@@ -1940,7 +1955,7 @@ namespace
         {"disc", cmdDisc},         {"play", cmdPlay},                 {"stop", cmdStop},             {"saves", cmdSaves},
         {"backup", cmdBackup},     {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
         {"open", cmdOpen},         {"thumb", cmdThumb},               {"swapSystem", cmdSwapSystem}, {"shortcut", cmdShortcut},
-        {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard}, {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
+        {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard}, {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
         {"ready", cmdReady},
     };
 

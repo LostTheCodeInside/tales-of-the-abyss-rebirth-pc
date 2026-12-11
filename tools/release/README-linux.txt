@@ -12,6 +12,8 @@ To play
   Needs x86-64 Linux with glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later), X11 or Wayland
   (through XWayland), a Vulkan driver and WebKitGTK 4.1. The packages for Ubuntu/Debian, Fedora and Arch are
   listed in PLAYING.md.
+  No WebKitGTK (SteamOS, for example)? Put your disc image (.iso) into this folder and run ./toa: on its first
+  start the game sets itself up from it.
 
 Experimental: so far tested only in software rendering, not yet on Linux graphics cards or with sound.
 Not on Linux: AI texture upscaling (xBRZ and Hybrid work), the PCSX2 renderer and the built-in updater. To update,

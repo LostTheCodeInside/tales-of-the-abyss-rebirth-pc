@@ -12,6 +12,7 @@
 // (with TOA_LAUNCHER_PAGE=<page>, TOA_LAUNCHER_THEME=light|dark and
 // TOA_LAUNCHER_SIZE=<width>x<height>) saves the rendered page as an image and exits (launcher-shots).
 #include "com.h"
+#include "cheats_json.h"
 #include "config.h"
 #include "disc.h"
 #include "display_auto.h"
@@ -215,6 +216,9 @@ namespace
 
     // The texture cache (src/main.cpp): the network's pictures; baked\ holds what the bake made.
     fs::path texCache() { return dataDir() / L"texcache"; }
+
+    // The player's own .pnach files (cheats-1211, src/cheats.cpp): toa.exe reads them from here.
+    fs::path cheatsDir() { return dataDir() / L"cheats"; }
 
     // The PCSX2 GS texture pack folder toa.exe reads by default (gs_pcsx2_backend.cpp): a fixed path, never one from toa.ini.
     fs::path texPackDir() { return dataDir() / L"textures" / L"SLUS-21386" / L"replacements"; }
@@ -1990,6 +1994,8 @@ namespace
             path = g.exeDir / widen(what);
         else if (what == "shaders")
             path = shaderCache();
+        else if (what == "cheats") // made when missing (below), so a player has the folder to put .pnach files in
+            path = cheatsDir();
         else if (what == "textures") // made when missing (below), so a player has the folder to put a pack in
         {
             path = texPackDir();
@@ -2073,6 +2079,11 @@ namespace
 
     // texpack-ui-1208: how many replacement pictures (.png / .dds, any depth, as PCSX2 reads them) the pack folder holds.
     // texpack::countFiles caches the walk (the page asks on every redraw); an import or Open folder forgets it.
+    void cmdCheats(double id, const Value &)
+    {
+        reply(id, cheats::pageJson(cheatsDir()));
+    }
+
     void cmdTexPackInfo(double id, const Value &)
     {
         runJob(id, [](std::string &) -> Value
@@ -2499,7 +2510,7 @@ namespace
         {"init", cmdInit},       {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad}, {"chooseIso", cmdChooseIso},
         {"disc", cmdDisc},       {"play", cmdPlay},                 {"stop", cmdStop},       {"saves", cmdSaves},
         {"backup", cmdBackup},   {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
-        {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard},
+        {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard},
         {"clearCache", cmdClearCache}, {"keepOpen", cmdKeepOpen},         {"quit", cmdQuit},       {"ready", cmdReady},
         {"updateCheck", cmdUpdateCheck}, {"updateInstall", cmdUpdateInstall}, {"updateRestart", cmdUpdateRestart},
         {"prebake", cmdPrebake},
@@ -2781,6 +2792,35 @@ namespace
         return Com<ICoreWebView2EnvironmentOptions>::adopt(new EnvironmentOptions(std::move(arguments)));
     }
 
+    // WebView2 could not start (no runtime: Wine / Proton on Steam Deck and other SteamOS handhelds). Reached from both
+    // ways CreateCoreWebView2EnvironmentWithOptions fails: its own return value (a missing runtime fails right there) and
+    // the completion handler's error.
+    void webViewFailed(HRESULT error)
+    {
+        // Also under Wine / Proton (Steam Deck, SteamOS handhelds), which has no WebView2: toa.exe then sets
+        // itself up on its first start (src/first_setup.h), so the game can be played without the launcher.
+        const bool missing = error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+        const std::wstring text =
+            (missing ? std::wstring(L"The Microsoft Edge WebView2 Runtime is not installed")
+                     : L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error)))) +
+            L". The launcher needs it (Proton on Steam Deck and other SteamOS handhelds has none). Install it "
+            L"from Microsoft (search for \"WebView2 Runtime\") and start the launcher again, or play without the "
+            L"launcher: add toa.exe to your library instead. On its first start it sets itself up from your disc "
+            L"image (it asks for it, or put the .iso into this folder).\n\nStart toa.exe now?";
+        if (MessageBoxW(g.window, text.c_str(), kTitle, MB_ICONERROR | MB_YESNO) == IDYES)
+        {
+            std::string startError;
+            g.uiStarted = false;
+            if (startGame(false, {}, startError))
+            {
+                ShowWindow(g.window, SW_HIDE);
+                return;
+            }
+            MessageBoxW(g.window, widen(startError).c_str(), kTitle, MB_ICONERROR);
+        }
+        DestroyWindow(g.window);
+    }
+
     void startUi()
     {
         if (g.uiStarted)
@@ -2802,24 +2842,7 @@ namespace
                 {
                     if (FAILED(error) || !environment)
                     {
-                        const bool missing = error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-                        const std::wstring text =
-                            (missing ? std::wstring(L"The Microsoft Edge WebView2 Runtime is not installed. Install it "
-                                                    L"from Microsoft (search for \"WebView2 Runtime\"), then start the launcher again.")
-                                     : L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error))) + L".") +
-                            L"\n\nStart the game with the current toa.ini instead?";
-                        if (MessageBoxW(g.window, text.c_str(), kTitle, MB_ICONERROR | MB_YESNO) == IDYES)
-                        {
-                            std::string startError;
-                            g.uiStarted = false;
-                            if (startGame(false, {}, startError))
-                            {
-                                ShowWindow(g.window, SW_HIDE);
-                                return S_OK;
-                            }
-                            MessageBoxW(g.window, widen(startError).c_str(), kTitle, MB_ICONERROR);
-                        }
-                        DestroyWindow(g.window);
+                        webViewFailed(error);
                         return S_OK;
                     }
                     environment->AddRef();
@@ -2846,11 +2869,7 @@ namespace
                             }).get());
                 }).get());
         if (FAILED(result))
-        {
-            MessageBoxW(g.window, (L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(result)))).c_str(),
-                        kTitle, MB_ICONERROR);
-            DestroyWindow(g.window);
-        }
+            webViewFailed(result); // a missing runtime fails here, before any handler runs
     }
 
     // ---- The window -----------------------------------------------------------------------------------------------

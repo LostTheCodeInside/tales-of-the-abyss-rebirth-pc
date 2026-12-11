@@ -279,22 +279,38 @@ void PS2IopHostAdapter::resetAudio()
     m_runtime.audioBackend().resetPcm();
 }
 
+namespace
+{
+    // The IOP host's path text is UTF-8 (iop_host.h). path::string() would be the ANSI code page on Windows and throws
+    // for a character outside it.
+    std::string utf8Text(const std::filesystem::path &path)
+    {
+        const std::u8string text = path.u8string();
+        return std::string(text.begin(), text.end());
+    }
+
+    std::filesystem::path fromUtf8(std::string_view text)
+    {
+        return std::filesystem::path(std::u8string(text.begin(), text.end()));
+    }
+}
+
 std::string PS2IopHostAdapter::hostPath(ps2x::iop::HostPathKind kind) const
 {
     const PS2Runtime::IoPaths &paths = PS2Runtime::getIoPaths();
     switch (kind)
     {
     case ps2x::iop::HostPathKind::CdRoot:
-        return paths.cdRoot.string();
+        return utf8Text(paths.cdRoot);
     case ps2x::iop::HostPathKind::CdImage:
-        return paths.cdImage.string();
+        return utf8Text(paths.cdImage);
     case ps2x::iop::HostPathKind::HostRoot:
-        return paths.hostRoot.string();
+        return utf8Text(paths.hostRoot);
     case ps2x::iop::HostPathKind::MemoryCardRoot:
-        return paths.mcRoot.string();
+        return utf8Text(paths.mcRoot);
     case ps2x::iop::HostPathKind::ElfDirectory:
     default:
-        return paths.elfDirectory.string();
+        return utf8Text(paths.elfDirectory);
     }
 }
 
@@ -318,7 +334,7 @@ std::string PS2IopHostAdapter::translateGuestPath(std::string_view path) const
     std::filesystem::path hostPath;
     if (!m_runtime.vfs().resolveHostPath(path, mounts, hostPath))
         return {};
-    return hostPath.string();
+    return utf8Text(hostPath);
 }
 
 uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
@@ -350,11 +366,11 @@ uint64_t PS2IopHostAdapter::openHostFile(std::string_view path)
         return handle;
     }
 
-    const std::filesystem::path hostPath{std::string(path)};
+    const std::filesystem::path hostPath = fromUtf8(path); // UTF-8 (iop_host.h)
 #if defined(_WIN32)
     std::FILE *stream = ::_wfopen(hostPath.c_str(), L"rb");
 #else
-    std::FILE *stream = std::fopen(hostPath.string().c_str(), "rb");
+    std::FILE *stream = std::fopen(hostPath.c_str(), "rb");
 #endif
     if (!stream)
     {

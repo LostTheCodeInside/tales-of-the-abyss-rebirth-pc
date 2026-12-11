@@ -97,7 +97,26 @@ if(NOT EXISTS "${TOA_GENERATED_DIR}/ee_native/ee_native_gen.inc")
     message(FATAL_ERROR "generated/ee_native/ee_native_gen.inc is missing: run build.bat (or tools/generate.sh) "
                         "again; it writes generated/ from your disc")
 endif()
-add_executable(toa main.cpp overlays.cpp hle.cpp status.cpp ee_native.cpp se_bank_guard.cpp save_thumb.cpp se_bank_ready.cpp fast_load.cpp skip_intro.cpp)
+add_executable(toa main.cpp overlays.cpp hle.cpp status.cpp ee_native.cpp se_bank_guard.cpp save_thumb.cpp se_bank_ready.cpp fast_load.cpp skip_intro.cpp field60.cpp cheats.cpp)
+# First start without the launcher (handheld-setup-1209): the launcher's disc check + extraction, built into the game.
+# Not on macOS (the Mac app's launcher always runs; the game folder is outside the app bundle).
+if(NOT APPLE)
+    target_sources(toa PRIVATE first_setup.cpp "${CMAKE_SOURCE_DIR}/launcher/disc.cpp")
+    if(WIN32)
+        target_sources(toa PRIVATE "${CMAKE_SOURCE_DIR}/launcher/util.cpp")
+        target_link_libraries(toa PRIVATE bcrypt comdlg32 ole32 shell32)
+        # As the launcher builds them (no min/max macros from windows.h).
+        set_source_files_properties(first_setup.cpp "${CMAKE_SOURCE_DIR}/launcher/disc.cpp" "${CMAKE_SOURCE_DIR}/launcher/util.cpp"
+            TARGET_DIRECTORY toa PROPERTIES COMPILE_DEFINITIONS "UNICODE;_UNICODE;WIN32_LEAN_AND_MEAN;NOMINMAX")
+    else()
+        target_sources(toa PRIVATE "${CMAKE_SOURCE_DIR}/launcher/macos/util_posix.cpp")
+        # The setup's message box on Linux, whatever TOA_DEBUG_UI is (the runtime links SDL3 anyway).
+        if(TARGET SDL3::SDL3-shared)
+            target_link_libraries(toa PRIVATE SDL3::SDL3-shared)
+            set_source_files_properties(first_setup.cpp TARGET_DIRECTORY toa PROPERTIES COMPILE_DEFINITIONS "TOA_SETUP_SDL_BOX=1")
+        endif()
+    endif()
+endif()
 toa_add_icon(toa GLFW_ICON)
 target_include_directories(toa PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(toa PRIVATE ${TOA_GAME_MODULES} ps2_runtime)

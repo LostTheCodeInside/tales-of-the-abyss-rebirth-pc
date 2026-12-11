@@ -1396,6 +1396,20 @@ namespace ps2_host_input
             std::lock_guard<std::mutex> lock(g_mutex);
             state = g_state[static_cast<size_t>(player)];
         }
+        // A test that drives the game with PS2X_PAD_SCRIPT counts the polls where the host's own devices press
+        // something (a button, or a stick past a third of its travel), so a run touched by hand can be left out.
+        static const bool scriptRun = [] { const char *v = std::getenv("PS2X_PAD_SCRIPT"); return v && *v; }();
+        if (scriptRun && player == 0)
+        {
+            const auto far = [](uint8_t v) { return v < 0x80u - 0x2Au || v > 0x80u + 0x2Au; };
+            if (state.buttons != 0u || far(state.leftX) || far(state.leftY) || far(state.rightX) || far(state.rightY))
+            {
+                static std::atomic<uint64_t> foreign{0};
+                const uint64_t n = foreign.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (n == 1u || n % 600u == 0u)
+                    std::fprintf(stderr, "[input] foreign pad input (not the pad script): %llu poll(s)\n", static_cast<unsigned long long>(n));
+            }
+        }
         if (padFifoMode())
         {
             // The host's keyboard, mouse and gamepads press nothing; the pads stay plugged in as the host has them.

@@ -80,6 +80,16 @@ namespace ps2recomp
         }
     };
 
+    // ramfast-1210: what the emitter does with a guest access through a register base (RecompilerConfig::ramFast).
+    enum class RamFastMode : uint8_t
+    {
+        Off,    // READn / WRITEn (today's output, byte for byte)
+        Shadow, // RAMFAST_READn / RAMFAST_WRITEn(addr, [value,] class, pc): counted at run time, still checked
+        Fast,   // stage 2: SP / GP class unchecked (RAMFAST_UREADn / RAMFAST_UWRITEn) + run-time check at every $sp / $gp
+                // writer that is not a constant adjust of itself; leaf functions with FN accesses get a guarded fast
+                // copy (RAMFAST_FREADn / RAMFAST_FWRITEn), everything else stays READn / WRITEn
+    };
+
     struct MemoryAccessHint
     {
         bool hasAddress = false;
@@ -205,6 +215,14 @@ namespace ps2recomp
         bool autoStubByName = true;
         bool directTailCalls = true;
         std::string runtimeRelocationsPath;
+        // [general] ram_fast (ramfast-1210): "off" (default) emits READn/WRITEn as always; "shadow" emits
+        // RAMFAST_READn/RAMFAST_WRITEn with a static class for every checked register-base access (measurement only:
+        // the runtime still runs the checked access).
+        RamFastMode ramFast = RamFastMode::Off;
+        // [general] ram_fast_no_fn_copy (ramfast-1210 stage 2, "fast" only): start addresses of functions that get no
+        // guarded FN fast copy (their FN bases are known to point at the scratchpad / kseg3, so the guard would
+        // only cost time). An address that is no function start is reported and ignored.
+        std::vector<uint32_t> ramFastNoFnCopy;
     };
 
 } // namespace ps2recomp

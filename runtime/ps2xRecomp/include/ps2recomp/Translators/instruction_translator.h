@@ -28,6 +28,11 @@ namespace ps2recomp
                                          const std::string &addr,
                                          const std::string &value) const;
 
+        const char *fastForm(const Instruction &inst, int width) const;
+
+        std::string checkedAccess(const Instruction &inst, const std::string &today,
+                                  const std::string &shadowFormat) const;
+
         CodeGenerator &m_codeGenerator;
     };
 }

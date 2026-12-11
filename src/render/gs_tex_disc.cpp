@@ -20,6 +20,13 @@ namespace toa::render
 {
     namespace
     {
+        // A path as UTF-8 text (gs_tex_disc.h); path::string() is the ANSI code page on Windows and throws outside it.
+        std::string utf8Text(const std::filesystem::path &path)
+        {
+            const std::u8string text = path.u8string();
+            return std::string(text.begin(), text.end());
+        }
+
         constexpr uint64_t kSector = 2048u;
         constexpr uint64_t kCvmImage = 0x1800u;        // the ISO9660 image inside a CVM (after its CVMH and ZONE headers)
         constexpr uint64_t kMaxDiscFile = 256ull << 20;    // larger files are left out (the disc's largest is 84 MB)
@@ -310,7 +317,7 @@ namespace toa::render
         public:
             bool open(const std::filesystem::path &path, std::string &error)
             {
-                m_name = path.string();
+                m_name = utf8Text(path);
                 m_in.open(path, std::ios::binary);
                 std::error_code ec;
                 const uintmax_t size = std::filesystem::file_size(path, ec);
@@ -1012,14 +1019,14 @@ namespace toa::render
                 std::error_code ec;
                 std::filesystem::directory_iterator it(source, ec), end;
                 for (; !ec && it != end; it.increment(ec))
-                    if (sameName(it->path().filename().string(), name) && it->is_regular_file(ec))
+                    if (sameName(utf8Text(it->path().filename()), name) && it->is_regular_file(ec))
                     {
                         if (!in.open(it->path(), error))
                             return false;
                         extent = {0u, in.size()};
                         return true;
                     }
-                error = name + " not found in " + source.string();
+                error = name + " not found in " + utf8Text(source);
                 return false;
             }
             if (!in.open(source, error))
@@ -1028,7 +1035,7 @@ namespace toa::render
             uint32_t rootLba = 0, rootSize = 0;
             if (!isoRoot(in, 0u, whole, rootLba, rootSize, error))
             {
-                error = source.string() + ": " + error;
+                error = utf8Text(source) + ": " + error;
                 return false;
             }
             std::vector<uint8_t> data;
@@ -1060,7 +1067,7 @@ namespace toa::render
             DiscTexStats local;
             DiscTexStats &s = stats ? *stats : local;
             std::error_code ec;
-            const std::filesystem::path path(source);
+            const std::filesystem::path path(std::u8string(source.begin(), source.end())); // UTF-8 (gs_tex_disc.h)
             const bool folder = std::filesystem::is_directory(path, ec);
             Walker walker(each, s);
             for (const std::string &name : cvms)

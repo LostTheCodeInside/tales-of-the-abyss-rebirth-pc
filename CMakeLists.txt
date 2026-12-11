@@ -6,7 +6,7 @@ if(CMAKE_HOST_APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4 CACHE STRING "Minimum macOS version")
 endif()
 # VERSION: the one version of the port (toa_launcher.exe's resources and manifest, the launcher pages, the macOS bundle).
-project(TalesOfTheAbyssPC VERSION 0.3.0 LANGUAGES C CXX)
+project(TalesOfTheAbyssPC VERSION 0.4.0 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJC) # SDL3 Cocoa video (.m) calls enable_language(OBJC) in a function scope; must be global
     enable_language(OBJCXX) # the launcher's host (launcher/macos/host.mm)
@@ -61,6 +61,18 @@ set(PS2X_ENABLE_FFMPEG OFF CACHE BOOL "" FORCE)
 set(PS2X_ENABLE_AGRESSIVE_LOGS OFF CACHE BOOL "" FORCE)
 set(PS2X_ENABLE_SCCACHE OFF CACHE BOOL "" FORCE)
 add_subdirectory(runtime EXCLUDE_FROM_ALL)
+# Guest RAM fast path (recomp/*.toml ram_fast = "fast", ramfast-1211): that generated code needs PS2X_RAMFAST_FAST
+# (else it does not compile). The define follows generated/ itself: crt0 (sub_00100008) registers its zero $gp / $sp
+# windows only in that mode, so the toml setting stays the only switch.
+set(TOA_CRT0_FILE "${CMAKE_SOURCE_DIR}/generated/sub_00100008_0x100008.cpp")
+if(EXISTS "${TOA_CRT0_FILE}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${TOA_CRT0_FILE}")
+    file(STRINGS "${TOA_CRT0_FILE}" TOA_RAMFAST_LINE LIMIT_COUNT 1 REGEX "RAMFAST_ZERO_WINDOW")
+    if(TOA_RAMFAST_LINE)
+        target_compile_definitions(ps2_runtime PUBLIC PS2X_RAMFAST_FAST)
+        message(STATUS "generated/ uses ram_fast = fast: PS2X_RAMFAST_FAST on")
+    endif()
+endif()
 # In-between frames for PS2X_FRAME_RATE=120 on PCSX2's GS (docs/findings/021-high-fps.md): gif_interp.cpp, no
 # dependencies; gs_pcsx2_backend.cpp feeds the GIF stream through it.
 add_subdirectory(src/render/interp EXCLUDE_FROM_ALL)

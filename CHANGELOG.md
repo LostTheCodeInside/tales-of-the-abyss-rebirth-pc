@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 - 2026-12-12
+
+### Added
+- The game can start without the launcher: on its first start it sets itself up from your disc image. This helps on
+  Steam Deck and other SteamOS handhelds under Proton, and on Linux without WebKitGTK.
+- Cheats: a Cheats page in the launcher (Windows and Linux) with a built-in list you can switch on and off, and
+  your own PCSX2 .pnach files. Only codes that change the game's data work.
+
+### Changed
+- The game runs faster: it needs less CPU work for the same scenes.
+- The music keeps its normal tempo when the game runs slowly.
+
+### Fixed
+- On Windows, the game now starts when the disc image is in a folder whose name has Japanese or other characters
+  your system's language does not use.
+- Loading a save state could make the music crackle in some scenes, such as the manor garden.
+
 ## 0.3.0 - 2026-12-09
 
 ### Added

@@ -5,6 +5,7 @@ import { h, icon, clear, snackbar, dialog, paragraphs, bytes, when, duration, ho
 import { renderSettings, settingsSummary, focusSetting } from './settings.js';
 import { renderControls, showControls, hideControls } from './controls.js';
 import { renderSaves, refreshSaves, savesData, wantedFormat, backupText } from './saves.js';
+import { renderCheats, refreshCheats, cheatsOn, cheatsShown } from './cheats.js';
 import { showNotes, notesAfterUpdate } from './notes.js';
 import { updateCard, startUpdates } from './update.js';
 
@@ -21,7 +22,7 @@ export const state = {
   texImporting: false, // settings.js: a texture pack import runs (Play is off)
 };
 
-const PAGES = ['play', 'settings', 'controls', 'saves', 'tools'];
+const PAGES = ['play', 'settings', 'controls', 'saves', 'cheats', 'tools'];
 const LOG_LIMIT = 2000;
 const media = matchMedia('(prefers-color-scheme: dark)');
 let testMode = false;
@@ -69,6 +70,7 @@ const renderers = {
   settings: renderSettings,
   controls: renderControls,
   saves: renderSaves,
+  cheats: renderCheats,
   tools: renderTools,
 };
 
@@ -78,7 +80,7 @@ export function rerender(page = state.page) {
 }
 
 function show(page) {
-  if (!PAGES.includes(page)) page = 'play';
+  if (!PAGES.includes(page) || (page === 'cheats' && !cheatsShown())) page = 'play';
   const previous = state.page;
   state.page = page;
   for (const item of document.querySelectorAll('.rail__item')) {
@@ -98,6 +100,7 @@ function show(page) {
   rerender(page);
   if (page === 'controls') showControls();
   if (page === 'saves') refreshSaves();
+  if (page === 'cheats') refreshCheats();
   if (page === 'tools') {
     refreshCache();
     refreshSaves().then(() => { if (state.page === 'tools') rerender('tools'); });
@@ -332,7 +335,10 @@ function renderPlay(section) {
             settingsSummary().map(([key, text]) => h('button', {
               class: 'chip', type: 'button', 'data-key': key, title: 'Change in Settings',
               onclick: () => { go('settings'); focusSetting(key); },
-            }, text)))),
+            }, text)),
+            // Cheats on: a chip of its own, so nobody plays with them on without seeing it.
+            cheatsShown() && cheatsOn() ? h('button', { class: 'chip chip--look', type: 'button', title: 'Change in Cheats', onclick: () => go('cheats') },
+              icon('code'), `Cheats on (${cheatsOn()})`) : null)),
         h('div', { class: `disc ${discReady() ? '' : 'is-missing'} ${state.running ? 'is-spinning' : ''}`, 'aria-hidden': 'true' },
           h('div', { class: 'disc__label' }))),
       runReport(),
@@ -623,10 +629,12 @@ async function start() {
   }
   const init = await call('init');
   setHost(init.platform);
+  if (!cheatsShown()) document.querySelector('.rail__item[data-page="cheats"]')?.remove();
   logElement.setAttribute('aria-label', `${host.game} output`);
   logElement.dataset.empty = `${host.game} writes here while it runs. The whole log is kept in logs${host.sep}last_run.log.`;
   state.init = init;
   state.settings = { ...init.settings };
+  if (cheatsShown()) refreshCheats(); // the Play chip counts the cheats that will really be on
   state.pad = { ...init.pad };
   state.disc = init.disc;
   state.states = init.states;

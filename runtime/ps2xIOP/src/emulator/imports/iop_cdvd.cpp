@@ -469,7 +469,7 @@ namespace ps2x::iop::detail
             const std::string rootValue = host.hostPath(HostPathKind::CdRoot);
             if (rootValue.empty())
                 return false;
-            const std::filesystem::path rootPath(rootValue);
+            const std::filesystem::path rootPath(std::u8string(rootValue.begin(), rootValue.end())); // UTF-8 (iop_host.h)
             std::error_code error;
             if (!std::filesystem::is_directory(rootPath, error) || error)
                 return false;
@@ -663,7 +663,10 @@ namespace ps2x::iop::detail
                 return lsn < volumeSectors;
             }
             if (node->handle == 0u)
-                node->handle = host.openHostFile(node->hostPath.string());
+            {
+                const std::u8string text = node->hostPath.u8string(); // UTF-8 (iop_host.h)
+                node->handle = host.openHostFile(std::string(text.begin(), text.end()));
+            }
             if (node->handle == 0u)
                 return false;
 

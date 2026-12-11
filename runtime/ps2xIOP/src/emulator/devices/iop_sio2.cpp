@@ -404,7 +404,8 @@ namespace ps2x::iop::detail
     void IopSio2::attachCards()
     {
         m_cardsAttached = true;
-        const std::filesystem::path root = std::filesystem::path(m_host.hostPath(HostPathKind::MemoryCardRoot));
+        const std::string rootText = m_host.hostPath(HostPathKind::MemoryCardRoot); // UTF-8 (iop_host.h)
+        const std::filesystem::path root = std::filesystem::path(std::u8string(rootText.begin(), rootText.end()));
         const char *enabled = std::getenv("PS2X_MEMCARD");
         if (root.empty() || (enabled && *enabled == '0'))
             return;

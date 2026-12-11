@@ -8,6 +8,8 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+
 namespace ps2recomp
 {
     namespace
@@ -67,6 +69,60 @@ namespace ps2recomp
     {
     }
 
+    // LL / SC write their checked access inline (no hint path): today's text when ram_fast is off, else the RAMFAST
+    // form (<shadowFormat> takes the class and the guest pc).
+    std::string InstructionTranslator::checkedAccess(const Instruction &inst, const std::string &today,
+                                                     const std::string &shadowFormat) const
+    {
+        if (m_codeGenerator.m_ramFastMode != RamFastMode::Shadow)
+        {
+            return today;
+        }
+        return fmt::format(fmt::runtime(shadowFormat), static_cast<unsigned>(m_codeGenerator.m_ramFast.classify(inst)),
+                           inst.address);
+    }
+
+    // ramfast-1210 stage 2 ("fast"): the unchecked form of a checked register-base access, or "" for today's
+    // READn / WRITEn. "U": base $sp / $gp (option A; the writer checks keep them plain RAM). "F": an FN access in the
+    // guarded fast copy whose bytes lie inside its base's guard range (option B1). The checked copy records every FN
+    // access it emits as READn / WRITEn: those ranges become the guard (FunctionEmitter::emit).
+    const char *InstructionTranslator::fastForm(const Instruction &inst, int width) const
+    {
+        // A runtime-relocation site is translated with sentinel immediates (CodeGenerator::translateInstructionBody)
+        // that become a relocated lo16 only afterwards: its offset is unknown here, so it keeps the checked form and is
+        // never part of a guard range. Same for any offset outside the 16-bit range the A / B1 proofs assume.
+        const int32_t offset = static_cast<int32_t>(inst.simmediate);
+        if (m_codeGenerator.m_runtimeRelocatedValueSites.contains(inst.address) || offset < -0x8000 || offset > 0x7FFF)
+            return "";
+        const uint8_t cls = m_codeGenerator.m_ramFast.classify(inst);
+        if (cls == kRamFastSp || cls == kRamFastGp)
+            return "U";
+        if (cls != kRamFastFn)
+            return "";
+        const uint32_t base = inst.rs & 31u;
+        const int32_t end = offset + width / 8 - 1;
+        CodeGenerator::RamFastFnRange &range = m_codeGenerator.m_ramFastFnRanges[base];
+        if (!m_codeGenerator.m_ramFastFastCopy)
+        {
+            if (!range.used)
+            {
+                range.used = true;
+                range.minOffset = offset;
+                range.maxEnd = end;
+            }
+            else
+            {
+                range.minOffset = std::min(range.minOffset, offset);
+                range.maxEnd = std::max(range.maxEnd, end);
+            }
+            return "";
+        }
+        if (range.used && offset >= range.minOffset && end <= range.maxEnd)
+            return "F";
+        ++m_codeGenerator.m_ramFastRangeMisses;
+        return "";
+    }
+
     MemoryAccessHint InstructionTranslator::effectiveMemoryHintFor(const Instruction &inst, const MemoryAccessHint &memoryHint) const
     {
         // TODO disable for now since it causing issues with some games.
@@ -93,6 +149,18 @@ namespace ps2recomp
         {
             return fmt::format("runtime->Load{}(rdram, ctx, {})", width, addr);
         }
+        if (m_codeGenerator.m_ramFastMode == RamFastMode::Shadow)
+        {
+            // ramfast-1210 shadow: the same checked access, plus its static class and guest pc for the counters.
+            return fmt::format("RAMFAST_READ{}({}, {}, 0x{:X}u)", width, addr,
+                               static_cast<unsigned>(m_codeGenerator.m_ramFast.classify(inst)), inst.address);
+        }
+        if (m_codeGenerator.m_ramFastMode == RamFastMode::Fast)
+        {
+            const char *form = fastForm(inst, width);
+            if (*form)
+                return fmt::format("RAMFAST_{}READ{}({})", form, width, addr);
+        }
         return fmt::format("READ{}({})", width, addr);
     }
 
@@ -116,6 +184,17 @@ namespace ps2recomp
         if (inst.isMmio)
         {
             return fmt::format("runtime->Store{}(rdram, ctx, {}, {})", width, addr, value);
+        }
+        if (m_codeGenerator.m_ramFastMode == RamFastMode::Shadow)
+        {
+            return fmt::format("RAMFAST_WRITE{}({}, {}, {}, 0x{:X}u)", width, addr, value,
+                               static_cast<unsigned>(m_codeGenerator.m_ramFast.classify(inst)), inst.address);
+        }
+        if (m_codeGenerator.m_ramFastMode == RamFastMode::Fast)
+        {
+            const char *form = fastForm(inst, width);
+            if (*form)
+                return fmt::format("RAMFAST_{}WRITE{}({}, {})", form, width, addr, value);
         }
         return fmt::format("WRITE{}({}, {})", width, addr, value);
     }
@@ -340,17 +419,20 @@ namespace ps2recomp
         case OPCODE_LL:
             return fmt::format(
                 "{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
-                "SET_GPR_S32(ctx, {}, (int32_t)READ32(addr)); "
+                "SET_GPR_S32(ctx, {}, (int32_t){}); "
                 "ctx->llbit = 1; ctx->lladdr = addr; }}",
-                inst.rs, inst.simmediate, inst.rt);
+                inst.rs, inst.simmediate, inst.rt, checkedAccess(inst, "READ32(addr)", "RAMFAST_READ32(addr, {}, 0x{:X}u)"));
         case OPCODE_SC:
             return fmt::format(
                 "{{ uint32_t addr = ADD32(GPR_U32(ctx, {}), {}); "
-                "if (ctx->llbit && ctx->lladdr == addr) {{ WRITE32(addr, GPR_U32(ctx, {})); "
+                "if (ctx->llbit && ctx->lladdr == addr) {{ {}; "
                 "SET_GPR_S32(ctx, {}, 1); }} "
                 "else {{ SET_GPR_S32(ctx, {}, 0); }} "
                 "ctx->llbit = 0; ctx->lladdr = 0; }}",
-                inst.rs, inst.simmediate, inst.rt, inst.rt, inst.rt);
+                inst.rs, inst.simmediate,
+                checkedAccess(inst, fmt::format("WRITE32(addr, GPR_U32(ctx, {}))", inst.rt),
+                              fmt::format("RAMFAST_WRITE32(addr, GPR_U32(ctx, {}), {{}}, 0x{{:X}}u)", inst.rt)),
+                inst.rt, inst.rt);
         default:
             return m_codeGenerator.emitUnhandledInstruction(inst, fmt::format("Unhandled opcode: 0x{:X}", inst.opcode));
         }

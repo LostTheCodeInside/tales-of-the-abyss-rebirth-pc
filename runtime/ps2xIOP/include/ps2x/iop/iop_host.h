@@ -101,6 +101,8 @@ namespace ps2x::iop
         virtual void submitAudio(std::span<const int16_t> samples) { (void)samples; }
         virtual void resetAudio() {}
 
+        // Host paths here (hostPath, translateGuestPath, openHostFile) are UTF-8 text on every platform, so a Windows
+        // folder or disc image name outside the ANSI code page works too (handheld-setup-1209).
         virtual std::string hostPath(HostPathKind kind) const = 0;
         virtual std::string translateGuestPath(std::string_view path) const = 0;
         virtual uint64_t openHostFile(std::string_view path) = 0;

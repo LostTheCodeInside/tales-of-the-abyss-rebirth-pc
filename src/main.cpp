@@ -13,6 +13,8 @@
 #include "fast_load.h"
 #include "game_icon.h"
 #include "skip_intro.h"
+#include "first_setup.h"
+#include "field60.h"
 #include "ps2x/iop/toasave.h"
 #include "save_thumb.h"
 #include "se_bank_guard.h"
@@ -21,6 +23,7 @@
 #include "button_icons_data.h"
 #include "overlays.h"
 #include "status.h"
+#include "cheats.h"
 
 #include "ps2_runtime.h"
 #include "ps2_host_backend.h"
@@ -139,6 +142,14 @@ namespace
         return {};
     }
 
+    // A path as UTF-8 text. path::string() on Windows converts to the ANSI code page and throws for a character outside
+    // it (a folder name the disc image dialog of the first start can give: handheld-setup-1209).
+    std::string pathUtf8(const fs::path &path)
+    {
+        const std::u8string text = path.u8string();
+        return std::string(text.begin(), text.end());
+    }
+
     const char *environment(const char *name)
     {
         const char *value = std::getenv(name);
@@ -197,8 +208,12 @@ namespace
             const size_t last = text.find_last_not_of(" \t\r");
             return first == std::string::npos ? std::string() : text.substr(first, last - first + 1u);
         };
+        bool first = true;
         while (std::getline(file, line))
         {
+            if (first && line.compare(0, 3, "\xEF\xBB\xBF") == 0)
+                line.erase(0, 3); // a UTF-8 byte order mark (Notepad)
+            first = false;
             line = trim(line);
             if (line.empty() || line[0] == ';' || line[0] == '#')
                 continue;
@@ -626,6 +641,7 @@ int main(int argc, char *argv[])
     const fs::path exeDir = fs::absolute(fs::path(argv[0]), error).parent_path();
 
     fs::path iso;
+    std::string isoSource; // where iso came from, for the first-start setup's messages
     fs::path disc;
     bool prebake = false;
     bool prebakeBackground = false;
@@ -656,6 +672,7 @@ int main(int argc, char *argv[])
         if (arg == "--iso" && i + 1 < argc)
         {
             iso = argv[++i];
+            isoSource = "--iso";
         }
         else if (arg == "--disc" && i + 1 < argc)
         {
@@ -684,6 +701,7 @@ int main(int argc, char *argv[])
     if (iso.empty() && environment("TOA_ISO"))
     {
         iso = environment("TOA_ISO");
+        isoSource = "TOA_ISO";
     }
     const Ini settings = readIni(exeDir / "toa.ini");
     applySettings(settings);
@@ -781,6 +799,7 @@ int main(int argc, char *argv[])
     {
         const std::string &path = settings.at("Game").at("Iso");
         iso = fs::path(std::u8string(path.begin(), path.end()));
+        isoSource = "toa.ini [Game] Iso";
     }
     if (disc.empty() && environment("TOA_DISC"))
     {
@@ -803,6 +822,25 @@ int main(int argc, char *argv[])
     {
         iso = root.parent_path() / kDiscImage;
     }
+#if !defined(__APPLE__)
+    // First start without the launcher (handheld-setup-1209: Proton has no WebView2, SteamOS usually no WebKitGTK): no
+    // disc folder anywhere and none given with --disc / TOA_DISC -> set up from the disc image into the game's folder, as
+    // the launcher's Play page does. A folder that already has disc/ never gets here. (macOS: the app's launcher uses
+    // the system's web view, and the game folder is outside the app bundle.)
+    if (root.empty() && !discGiven && !prebake)
+    {
+        if (const fs::path gameDir = toa::setup::gameFolder(exeDir); !gameDir.empty())
+        {
+            const toa::setup::Result setup = toa::setup::run(gameDir, iso, isoSource, true);
+            if (!setup.ok)
+            {
+                return 2;
+            }
+            disc = setup.disc;
+            iso = setup.iso;
+        }
+    }
+#endif
 #if defined(TOA_NATIVE_RENDERER)
     // toa.ini [Display] PrebakeWhilePlaying (default 1): the game bakes the disc's textures not on disk yet while it plays,
     // with the GPU time the frames leave (gs_tex_upscale.h); PS2X_NATIVE_TEX_BAKE names the disc image or folder.
@@ -819,9 +857,9 @@ int main(int argc, char *argv[])
 #endif
             setDefault("PS2X_NATIVE_TEX_BAKE", "0");
         else if (!iso.empty() && fs::is_regular_file(iso, bakeError))
-            setDefault("PS2X_NATIVE_TEX_BAKE", iso.string());
+            setDefault("PS2X_NATIVE_TEX_BAKE", pathUtf8(iso)); // UTF-8: gs_tex_disc.h
         else if (!disc.empty() && fs::is_directory(disc, bakeError))
-            setDefault("PS2X_NATIVE_TEX_BAKE", fs::path(disc).string());
+            setDefault("PS2X_NATIVE_TEX_BAKE", pathUtf8(disc));
     }
     if (prebake)
     {
@@ -837,12 +875,12 @@ int main(int argc, char *argv[])
         if (iso.empty() || !fs::is_regular_file(iso, error))
         {
             std::cout << "prebake end result=error why=no-disc" << std::endl;
-            std::cerr << "error: the disc image " << (iso.empty() ? std::string("(none)") : iso.string()) << " is not there; pass --iso <image.iso>\n";
+            std::cerr << "error: the disc image " << (iso.empty() ? std::string("(none)") : pathUtf8(iso)) << " is not there; pass --iso <image.iso>\n";
             return 1;
         }
         toa::render::PrebakeOptions options;
         options.background = prebakeBackground;
-        options.iso = iso.string();
+        options.iso = pathUtf8(iso);
         options.cache = cache;
         if (const char *weights = environment("PS2X_NATIVE_ESRGAN_WEIGHTS"))
             options.weights = weights;
@@ -873,7 +911,7 @@ int main(int argc, char *argv[])
 #endif
     if (disc.empty() || !fs::exists(disc / kBootElf, error))
     {
-        std::cerr << "error: " << kBootElf << " not found" << (disc.empty() ? "" : " in " + disc.string())
+        std::cerr << "error: " << kBootElf << " not found" << (disc.empty() ? "" : " in " + pathUtf8(disc))
                   << ". Run: python tools\\disc.py extract <image.iso> disc  (or pass --disc <folder>)\n";
 #if defined(_WIN32)
         // Started from Explorer there is no console: say it in a window too, unless a folder was given on purpose
@@ -888,7 +926,7 @@ int main(int argc, char *argv[])
     }
     if (iso.empty() || !fs::exists(iso, error))
     {
-        std::cerr << "error: disc image not found" << (iso.empty() ? "" : ": " + iso.string())
+        std::cerr << "error: disc image not found" << (iso.empty() ? "" : ": " + pathUtf8(iso))
                   << ". Pass --iso <image.iso> (your own USA disc, SLUS-21386).\n";
         return 2;
     }
@@ -907,6 +945,14 @@ int main(int argc, char *argv[])
     paths.hostRoot = paths.elfDirectory;
     paths.cdRoot = paths.elfDirectory;
     paths.mcRoot = exeDir / "memcards" / "mc0";
+    // Test only (PS2X_MEMCARD_DIR=<folder>): the memory card folder instead of <exe>/memcards - the card file
+    // <folder>/Mcd001.ps2 and, beside the folder, savedata/SLUS-21386. A test packet loads from its own copy and never
+    // opens the player's card.
+    if (const char *cardDir = environment("PS2X_MEMCARD_DIR"); cardDir && *cardDir)
+    {
+        paths.mcRoot = fs::absolute(fs::path(cardDir), error) / "mc0";
+        std::fprintf(stderr, "[memcard] PS2X_MEMCARD_DIR: card folder %s (test only)\n", paths.mcRoot.parent_path().string().c_str());
+    }
     paths.cdImage = fs::absolute(iso, error);
     // No folder is made here: the SIO2 card (memcards\Mcd001.ps2) and toasave make their own when they write.
 
@@ -960,10 +1006,20 @@ int main(int argc, char *argv[])
         toa::se_bank_ready::install(runtime); // the world map's sound bank wait (finding 022)
         toa::fast_load::install(runtime); // field map changes without the drive's pace (finding 009)
         toa::skip_intro::install(runtime, paths.mcRoot.parent_path() / "Mcd001.ps2"); // SkipIntro=1
+        if (const char *f60 = std::getenv("PS2X_FIELD_60"); f60 && (std::string_view(f60) == "1" || std::string_view(f60) == "2"))
+        {
+            // l26: the guard's learning file in the data folder; PS2X_FIELD_60_LEARN_FILE (a test packet) wins.
+            const char *lf = std::getenv("PS2X_FIELD_60_LEARN_FILE");
+            toa::field60::setLearnFile(lf && *lf ? fs::path(lf) : dataDir / "field60-learn.txt");
+        }
+        toa::field60::install(runtime); // PS2X_FIELD_60: field scenes at 60 game ticks (field60-1208)
+        // Cheats (cheats-1211): toa.ini [Cheats] (the launcher's Cheats page) or PS2X_PNACH; nothing when neither is set.
+        const auto cheatsSection = settings.find("Cheats");
+        toa::cheats::install(runtime, cheatsSection == settings.end() ? nullptr : &cheatsSection->second, dataDir);
 #ifdef TOA_VU1_PROGRAMS
         registerGeneratedVu1Programs(); // PS2X_VU1_RECOMP=0 runs them in the interpreter instead
 #endif
-        std::cout << "disc image " << paths.cdImage.string() << "\nstarting guest at 0x" << std::hex
+        std::cout << "disc image " << pathUtf8(paths.cdImage) << "\nstarting guest at 0x" << std::hex
                   << runtime.cpu().pc << std::dec << std::endl;
         toa::StatusReporter status(runtime); // TOA_STATUS=<seconds>
         runtime.run();

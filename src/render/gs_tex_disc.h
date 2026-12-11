@@ -50,7 +50,8 @@ namespace toa::render
     };
 
     // Calls each() for every texture of the CVMs `cvms` (e.g. {"TO7SE.CVM", "TO7NPC.CVM"}), in that order, file by file
-    // in the order of their directory tree. `source`: a disc image, or a folder holding the CVM files. each() returns
+    // in the order of their directory tree. `source`: a disc image, or a folder holding the CVM files, as UTF-8 text on
+    // every platform (on Windows also a path outside the ANSI code page; error texts are UTF-8 too). each() returns
     // false to stop early (the call then returns true). Returns false with `error` set on an I/O failure (a source or
     // CVM that cannot be opened or read, no ISO9660 image where one belongs, out of memory); never throws.
     bool forEachDiscTexture(const std::string &source, const std::vector<std::string> &cvms,

@@ -40,7 +40,13 @@ for %%o in (btl skit field sfd) do (
     build\bin\Release\ps2_recomp.exe recomp\ovl_%%o.toml > build\recomp_%%o.log 2>&1 || goto :fail
 )
 rem ee_native.cpp's routines made from recompiled functions (generated\ee_native).
-python tools\gen_local.py build\recomp-out build\recomp-out\ee_native\ee_native_gen.inc > build\gen_local.log || goto :fail
+rem They are made from the exact form of their functions (ram_fast = "off"), also when recomp\toa.toml has "fast":
+rem tools\recomp_variant.py writes that toml copy, recompiled into build\recomp-exact only for this.
+python tools\recomp_variant.py recomp\toa.toml build\toa_exact.toml build/recomp-exact || goto :fail
+if exist build\recomp-exact rd /s /q build\recomp-exact
+build\bin\Release\ps2_recomp.exe build\toa_exact.toml > build\recomp_exact.log 2>&1 || goto :fail
+python tools\gen_local.py build\recomp-exact build\recomp-out\ee_native\ee_native_gen.inc > build\gen_local.log || goto :fail
+rd /s /q build\recomp-exact
 rem The VU1 microprograms as C++: every program the executables upload (tools\vu1_scan.py), with the images recorded
 rem with PS2X_VU1_CAPTURE=build\vu1-capture (docs\BUILDING.md) when that folder exists.
 python -I tools\vu1_scan.py disc build\vu1-images build\vu1-capture > build\vu1_scan.log || goto :fail

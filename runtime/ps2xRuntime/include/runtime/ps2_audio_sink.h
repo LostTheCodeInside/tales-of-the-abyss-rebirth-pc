@@ -27,5 +27,16 @@ namespace ps2_audio_sink
     uint32_t sampleRate();                // the device's rate in Hz (0 when closed): PS2X_AUDIO_SINK_RATE, else its native one
     void removeSource(int id);            // returns after any callback using the source has finished
     void setMute(bool mute);
+    // The SPU2's limiter rule on the device's sum (off by default: the sum is only clamped). The CRI music in real time
+    // (src/cri_audio, PS2X_CRI_REALTIME) turns it on, as it joins the SPU2's output after the SPU2's own limiter.
+    void setSumLimiter(bool on);
+    // Since the last call: the sum's peak (1.0 = 0 dBFS) and its samples over 0 dBFS before / after the limiter.
+    struct SumStats
+    {
+        bool limiter = false;
+        uint64_t overBefore = 0u, overAfter = 0u;
+        float peak = 0.0f;
+    };
+    SumStats sumStats();
     uint32_t periodFrames();              // the device's period in frames (0 when closed)
 }

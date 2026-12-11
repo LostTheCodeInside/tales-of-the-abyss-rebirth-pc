@@ -1059,6 +1059,28 @@ namespace ps2recomp
             m_codeGenerator->setBootstrapInfo(m_bootstrapInfo);
             m_codeGenerator->setConfiguredJumpTables(m_config.jumpTables);
             m_codeGenerator->setDirectTailCalls(m_config.directTailCalls);
+            m_codeGenerator->m_ramFastMode = m_config.ramFast;
+            m_codeGenerator->m_ramFastNoFnCopy.clear();
+            m_codeGenerator->m_ramFastNoFnCopy.insert(m_config.ramFastNoFnCopy.begin(), m_config.ramFastNoFnCopy.end());
+            if (m_config.ramFast == RamFastMode::Shadow)
+            {
+                m_reporter.info("config", "ram_fast = shadow: register-base accesses emit RAMFAST_READn/WRITEn");
+            }
+            else if (m_config.ramFast == RamFastMode::Fast)
+            {
+                m_reporter.info("config", "ram_fast = fast: $sp/$gp accesses unchecked (+ writer checks), guarded FN fast "
+                                          "copies in leaf functions (" +
+                                              std::to_string(m_config.ramFastNoFnCopy.size()) + " functions excluded)");
+                for (uint32_t start : m_config.ramFastNoFnCopy)
+                {
+                    const bool known = std::any_of(m_functions.begin(), m_functions.end(),
+                                                   [start](const Function &f) { return f.start == start; });
+                    std::ostringstream msg;
+                    msg << "ram_fast_no_fn_copy 0x" << std::hex << start
+                        << (known ? ": no FN fast copy" : ": not a function start in this module, ignored");
+                    m_reporter.info("config", msg.str());
+                }
+            }
             if (!m_config.runtimeRelocationsPath.empty())
             {
                 m_codeGenerator->setRuntimeRelocationSites(loadRuntimeRelocationSites(m_config.runtimeRelocationsPath));

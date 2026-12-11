@@ -53,6 +53,11 @@ namespace ps2x::iop
 {
     namespace
     {
+        std::atomic<uint64_t> g_eeJoinSpinNs{0u}; // IopSubsystem::eeJoinSpinNs()
+        std::atomic<uint64_t> g_eeJoinWaitNs{0u}; // IopSubsystem::eeJoinWaitNs(): the whole wait, spin and sleeps
+    }
+    namespace
+    {
         // True on the IOP worker thread while it runs a batch (PS2X_IOP_THREAD).
         thread_local bool t_onIopWorker = false;
 
@@ -465,12 +470,21 @@ namespace ps2x::iop
             if (waiting)
             {
                 const auto waitStart = std::chrono::steady_clock::now();
+                int64_t sleptNs = 0;
                 if (!iopWaitPolicy().spinOnly)
-                    waitBatchDone(waitStart);
+                    sleptNs = waitBatchDone(waitStart);
                 else
                     while (busy.load(std::memory_order_acquire))
                         PS2X_IOP_SPIN_PAUSE();
-                const double waited = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - waitStart).count();
+                const auto waitEnd = std::chrono::steady_clock::now();
+                // The spin part only (sleeps left out): EE thread CPU spent on the join, for field60's 30-tick predictor.
+                const int64_t spinNs = std::chrono::duration_cast<std::chrono::nanoseconds>(waitEnd - waitStart).count() - sleptNs;
+                if (spinNs > 0)
+                    g_eeJoinSpinNs.fetch_add(static_cast<uint64_t>(spinNs), std::memory_order_relaxed);
+                const int64_t waitNs = std::chrono::duration_cast<std::chrono::nanoseconds>(waitEnd - waitStart).count();
+                if (waitNs > 0)
+                    g_eeJoinWaitNs.fetch_add(static_cast<uint64_t>(waitNs), std::memory_order_relaxed);
+                const double waited = std::chrono::duration<double, std::micro>(waitEnd - waitStart).count();
                 double expected = joinWaitUs.load(std::memory_order_relaxed);
                 while (!joinWaitUs.compare_exchange_weak(expected, expected + waited, std::memory_order_relaxed))
                 {
@@ -587,8 +601,10 @@ namespace ps2x::iop
         }
 
         // EE side: spin PS2X_IOP_JOIN_SPIN_US for the running batch (they take ~15 us), then sleep until it ends.
-        void waitBatchDone(std::chrono::steady_clock::time_point waitStart)
+        // Returns the ns spent asleep (futex) inside the wait.
+        int64_t waitBatchDone(std::chrono::steady_clock::time_point waitStart)
         {
+            int64_t sleptNs = 0;
             const auto spinUntil = waitStart + std::chrono::microseconds(iopWaitPolicy().joinSpinUs);
             uint32_t spins = 0u;
             while (busy.load(std::memory_order_acquire))
@@ -600,10 +616,13 @@ namespace ps2x::iop
                 if (busy.load(std::memory_order_seq_cst))
                 {
                     joinSleeps.fetch_add(1u, std::memory_order_relaxed);
+                    const auto sleep0 = std::chrono::steady_clock::now();
                     sleepWhileFlag(busy, true, 50u);
+                    sleptNs += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sleep0).count();
                 }
                 eeWaiting.store(false, std::memory_order_relaxed);
             }
+            return sleptNs;
         }
 
         static constexpr uint64_t kAsyncBatchEeCycles = 32768u;
@@ -656,6 +675,8 @@ namespace ps2x::iop
     }
 
     IopSubsystem *IopSubsystem::current() noexcept { return g_currentSubsystem.load(std::memory_order_acquire); }
+    uint64_t IopSubsystem::eeJoinSpinNs() noexcept { return g_eeJoinSpinNs.load(std::memory_order_relaxed); }
+    uint64_t IopSubsystem::eeJoinWaitNs() noexcept { return g_eeJoinWaitNs.load(std::memory_order_relaxed); }
 
     IopSubsystem::IopSubsystem(IopHost &host)
         : m_impl(std::make_unique<Impl>(host))

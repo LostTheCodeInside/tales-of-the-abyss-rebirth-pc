@@ -76,6 +76,27 @@ namespace ps2recomp
             config.autoStubByName = toml::find_or<bool>(general, "auto_stub_by_name", config.autoStubByName);
             config.directTailCalls = toml::find_or<bool>(general, "direct_tail_calls", config.directTailCalls);
             config.runtimeRelocationsPath = toml::find_or<std::string>(general, "runtime_relocations", "");
+            {
+                const std::string ramFast = toml::find_or<std::string>(general, "ram_fast", "off");
+                if (ramFast == "off")
+                    config.ramFast = RamFastMode::Off;
+                else if (ramFast == "shadow")
+                    config.ramFast = RamFastMode::Shadow;
+                else if (ramFast == "fast")
+                    config.ramFast = RamFastMode::Fast;
+                else
+                    throw std::runtime_error("[general] ram_fast must be \"off\", \"shadow\" or \"fast\", not \"" + ramFast +
+                                             "\"");
+                if (general.contains("ram_fast_no_fn_copy"))
+                {
+                    for (const auto &value : toml::find<std::vector<int64_t>>(general, "ram_fast_no_fn_copy"))
+                    {
+                        if (value < 0 || value > 0xFFFFFFFFll)
+                            throw std::runtime_error("[general] ram_fast_no_fn_copy: address out of range");
+                        config.ramFastNoFnCopy.push_back(static_cast<uint32_t>(value));
+                    }
+                }
+            }
 
             if (general.contains("stubs") && general.at("stubs").is_array())
             {

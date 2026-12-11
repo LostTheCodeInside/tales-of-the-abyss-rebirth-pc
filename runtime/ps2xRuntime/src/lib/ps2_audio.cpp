@@ -6,6 +6,7 @@
 #include "runtime/ps2_audio_sink.h"
 #include "ThreadPriority.h"
 #include "runtime/ps2_fast_forward.h"
+#include <string_view>
 #include <algorithm>
 #include <cmath>
 #include <span>
@@ -243,6 +244,21 @@ struct PS2AudioBackend::Impl
             if (const char *v = std::getenv("PS2X_AUDIO_LOWLAT_RATE_SLEW"); v && *v)
                 config.lowRateSlew = std::clamp(std::atof(v), 1e-8, 1e-4);
             config.lowMinSamples = std::min(config.lowMinSamples, config.lowMaxSamples); // MIN_MS above MAX_MS: std::clamp(lo > hi) is undefined
+            // PS2X_AUDIO_SLOWGUARD=1: the stretch starts at the first slow fields the EE scheduler reports (ps2_audio_pace.h)
+            // with a deeper target while slow, shorter stretch pieces and a period-matched concealment. Default off; on by
+            // default with the field at 60 ticks (PS2X_FIELD_60=1|2, whose first seconds after a step-up can run slow);
+            // PS2X_AUDIO_SLOWGUARD=0 turns it off there too.
+            const char *slowKnob = std::getenv("PS2X_AUDIO_SLOWGUARD");
+            const char *field60 = std::getenv("PS2X_FIELD_60");
+            const bool field60On = field60 && (std::string_view(field60) == "1" || std::string_view(field60) == "2");
+            if (slowKnob && *slowKnob ? *slowKnob == '1' : field60On)
+            {
+                config.slowGuard = true;
+                if (const char *t = std::getenv("PS2X_AUDIO_SLOWGUARD_TARGET_MS"); t && *t) // test-only: 20..150 ms
+                    config.slowTargetSamples = static_cast<size_t>(std::clamp(std::atol(t), 20L, 150L)) * 96u;
+                std::fprintf(stderr, "[audio] slow guard on: below %.3f field speed, target %zu ms while slow, hold %.1f s\n",
+                             config.slowOnSpeed, config.slowTargetSamples / 96u, config.slowHoldSeconds);
+            }
             config.ringSamples = std::max(config.ringSamples, config.lowMaxSamples + 24000u);
             std::fprintf(stderr, "[audio] lowlat queue: target %zu..%zu ms, burst factor %.1f, refill %zu ms, steer below %zu ms down to %.2f, rate control +-%.2f%%\n", config.lowMinSamples / 96u,
                          config.lowMaxSamples / 96u, config.lowBurstK, std::min<size_t>(config.lowRefillSamples, 9999u * 96u) / 96u, config.lowSteerStartSamples / 96u, config.lowSteerMin, config.lowRateMax * 100.0);
@@ -703,4 +719,14 @@ void PS2AudioBackend::stopAll()
     }
     m_impl->activeSounds.clear();
 #endif
+}
+
+ps2_audio::HealthSnapshot ps2_audio::health()
+{
+    HealthSnapshot h;
+    h.underruns = g_health.underruns.load(std::memory_order_relaxed);
+    h.steeredFrames = g_health.steeredFrames.load(std::memory_order_relaxed);
+    h.stretchStarts = g_health.stretchStarts.load(std::memory_order_relaxed);
+    h.speed = static_cast<double>(g_health.speedPermille.load(std::memory_order_relaxed)) / 1000.0;
+    return h;
 }

@@ -44,6 +44,18 @@ namespace ps2x::iop::cri
     // skipped by a native routine (cri_adx_mixer.cpp), as nobody hears their output. IOP RAM is not changed, so a
     // state saved meanwhile loads on CRI's own path as well.
     void setDriverIdle(bool idle) noexcept;
+
+    // PS2X_CRI_REALTIME (src/cri_audio): the SPU2's gain from core 0's ADMA input (the CRI mix) to the output on the dry
+    // path, per side (1.0 = unity; negative = an inverted phase), from the native engine's last render (admaGainKnown:
+    // false until the first render); and whether the game also routes that input into reverb (that part is not on the
+    // real-time path).
+    float admaOutputGain(uint32_t side) noexcept;
+    bool admaGainKnown() noexcept;
+    bool admaReverbRouted() noexcept;
+    // audio-a: ADMA transfers the IOP started on a core since boot (nonZero: those whose data was not all zero). With the
+    // native CRI mix as core 0's input these transfers are not heard; non-zero ones on core 0 would be another sound.
+    uint64_t admaTransfers(uint32_t core, bool nonZero) noexcept;
+    uint64_t admaDistinctCore0() noexcept; // distinct contents among core 0's non-zero transfers (4096 at most)
     [[nodiscard]] bool driverIdle() noexcept;
 
     // One output channel of a pass: the sum of each input's samples times its scale, shifted right by 8 (arithmetic,

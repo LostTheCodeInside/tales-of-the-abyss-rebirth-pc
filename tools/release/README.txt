@@ -8,6 +8,8 @@ To play
   1. Unpack this zip into a folder you can write to (not Program Files).
   2. Run toa_launcher.exe, choose your disc image, press Play.
   Needs Windows 10/11 64-bit, a Vulkan graphics card and the Microsoft Edge WebView2 Runtime (part of Windows 11).
+  No WebView2 (Steam Deck under Proton, for example)? Add toa.exe to your library and start it: on its first
+  start the game sets itself up from your disc image.
   "Windows protected your PC": choose More info, then Run anyway (the programs are not code-signed).
 
 Settings, keys and saves: PLAYING.md. Changes: CHANGELOG.md.

@@ -2472,6 +2472,11 @@ bool PS2Runtime::handleSyscall(uint8_t *rdram, R5900Context *ctx, uint32_t encod
     {
         ps2_syscalls::TODO(rdram, ctx, this, encodedSyscallId);
     }
+#ifdef PS2X_RAMFAST_FAST
+    // ramfast-1210 stage 2: a syscall may write $gp / $sp into the live context (SetupThread), and the generated code
+    // continues inline with unchecked $sp / $gp accesses.
+    ps2xRamfastCheckContext(*ctx, "syscall");
+#endif
     return !m_eeScheduler->transferPending();
 }
 

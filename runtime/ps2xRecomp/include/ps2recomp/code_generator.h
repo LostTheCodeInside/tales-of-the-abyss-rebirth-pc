@@ -1,13 +1,18 @@
 #ifndef PS2RECOMP_CODE_GENERATOR_H
 #define PS2RECOMP_CODE_GENERATOR_H
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include "ps2recomp/control_flow_analyzer.h"
+#include "ps2recomp/ram_fast.h"
+#include "ps2recomp/types.h"
 
 namespace ps2recomp
 {
@@ -84,9 +89,28 @@ namespace ps2recomp
         std::string m_currentFunctionName;
         // The instructions FunctionEmitter::emit is emitting (null outside it): the loop charge measures paths.
         const std::vector<Instruction> *m_currentInstructions = nullptr;
+        // ramfast-1210 (RecompilerConfig::ramFast): Off leaves the output as it always was.
+        RamFastMode m_ramFastMode = RamFastMode::Off;
+        RamFastClassifier m_ramFast;
+        // Stage 2 ("fast"), per function (FunctionEmitter::emit): the FN accesses the checked copy emitted, per base
+        // register the lowest offset and the highest last byte (offset + size - 1); the guarded fast copy may emit an
+        // FN access unchecked only when its base is in the guard and its bytes lie inside that range.
+        struct RamFastFnRange
+        {
+            bool used = false;
+            int32_t minOffset = 0;
+            int32_t maxEnd = 0;
+        };
+        std::array<RamFastFnRange, 32> m_ramFastFnRanges{};
+        bool m_ramFastFastCopy = false;     // emitting the guarded fast copy
+        uint32_t m_ramFastRangeMisses = 0;  // fast copy: FN accesses outside the guard (emitted checked)
+        std::unordered_set<uint32_t> m_ramFastNoFnCopy; // RecompilerConfig::ramFastNoFnCopy
+        // Proven zero windows of the function being emitted: ($reg, function start, address of the next write).
+        std::set<std::tuple<unsigned, uint32_t, uint32_t>> m_ramFastZeroWindows;
 
         std::string translateInstruction(const Instruction &inst);
         std::string translateInstruction(const Instruction &inst, const MemoryAccessHint &memoryHint);
+        std::string translateInstructionBody(const Instruction &inst, const MemoryAccessHint &memoryHint);
         std::string emitUnhandledInstruction(const Instruction &inst, const std::string &message);
         std::string translateMMIInstruction(const Instruction &inst);
         std::string translateVUInstruction(const Instruction &inst);

@@ -713,6 +713,247 @@ static PS2_FORCEINLINE void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m12
         }                                                                            \
     } while (0)
 
+// ramfast-1210: the recompiler's ram_fast = "shadow" emits RAMFAST_READn / RAMFAST_WRITEn for every checked access
+// through a register base, with its static class (1 SP, 2 GP, 3 FN, 4 BLK, 5 OTHER) and guest pc. Without
+// PS2X_RAMFAST_SHADOW they are today's READn / WRITEn; with it each access is counted (ps2_ramfast_shadow.h) and then
+// runs the same READn / WRITEn, so the result is unchanged.
+#ifdef PS2X_RAMFAST_SHADOW
+#include "ps2_ramfast_shadow.h"
+#define RAMFAST_READ8(addr, cls, pc) READ8(ps2xRamfastPass((uint32_t)(addr), 1u, (cls), (pc)))
+#define RAMFAST_READ16(addr, cls, pc) READ16(ps2xRamfastPass((uint32_t)(addr), 2u, (cls), (pc)))
+#define RAMFAST_READ32(addr, cls, pc) READ32(ps2xRamfastPass((uint32_t)(addr), 4u, (cls), (pc)))
+#define RAMFAST_READ64(addr, cls, pc) READ64(ps2xRamfastPass((uint32_t)(addr), 8u, (cls), (pc)))
+#define RAMFAST_READ128(addr, cls, pc) READ128(ps2xRamfastPass((uint32_t)(addr), 16u, (cls), (pc)))
+#define RAMFAST_WRITE8(addr, val, cls, pc) WRITE8(ps2xRamfastPass((uint32_t)(addr), 1u, (cls), (pc)), val)
+#define RAMFAST_WRITE16(addr, val, cls, pc) WRITE16(ps2xRamfastPass((uint32_t)(addr), 2u, (cls), (pc)), val)
+#define RAMFAST_WRITE32(addr, val, cls, pc) WRITE32(ps2xRamfastPass((uint32_t)(addr), 4u, (cls), (pc)), val)
+#define RAMFAST_WRITE64(addr, val, cls, pc) WRITE64(ps2xRamfastPass((uint32_t)(addr), 8u, (cls), (pc)), val)
+#define RAMFAST_WRITE128(addr, val, cls, pc) WRITE128(ps2xRamfastPass((uint32_t)(addr), 16u, (cls), (pc)), val)
+#else
+#define RAMFAST_READ8(addr, cls, pc) READ8(addr)
+#define RAMFAST_READ16(addr, cls, pc) READ16(addr)
+#define RAMFAST_READ32(addr, cls, pc) READ32(addr)
+#define RAMFAST_READ64(addr, cls, pc) READ64(addr)
+#define RAMFAST_READ128(addr, cls, pc) READ128(addr)
+
+#define RAMFAST_WRITE8(addr, val, cls, pc) WRITE8(addr, val)
+#define RAMFAST_WRITE16(addr, val, cls, pc) WRITE16(addr, val)
+#define RAMFAST_WRITE32(addr, val, cls, pc) WRITE32(addr, val)
+#define RAMFAST_WRITE64(addr, val, cls, pc) WRITE64(addr, val)
+#define RAMFAST_WRITE128(addr, val, cls, pc) WRITE128(addr, val)
+#endif
+
+// ramfast-1210 stage 2: the recompiler's ram_fast = "fast". Its output uses the forms below; they exist only with the
+// compile define PS2X_RAMFAST_FAST, so fast output built without it fails to compile instead of running unchecked
+// code without the run-time checks (the scheduler's in EeScheduler.cpp needs the define too).
+//
+// Ps2RamfastRangeIsPlainRam(lo, span): true when every address lo .. lo + span (span < 0x10000000, no 32-bit wrap)
+// lies in one of four regions that Ps2IsSpecialAddress never flags:
+//   [0x00000000, 0x10000000)  addr < PS2_IO_BASE: its first test answers "not special"
+//   [0x20000000, 0x40000000)  uncached mirror: below kseg0 so physical = addr; BIOS ends at 0x20000000 and the
+//                             scratchpad / IO / GS / VU ranges lie below 0x20000000 or at 0x70000000
+//   [0x80000000, 0x90000000)  kseg0: physical = addr & 0x1FFFFFFF in [0, 0x10000000), below every special range
+//   [0xA0000000, 0xB0000000)  kseg1: same physical range
+// Each test is "lo - base < size - span", i.e. lo >= base and lo + span < base + size, so the whole range is inside
+// the region and cannot wrap (base + size <= 2^32). All region bounds are multiples of 16.
+//
+// Equivalence (B1 guard, FunctionEmitter::emit): the guard calls it per FN base register r with lo = r + minOffset
+// and span = maxEnd - minOffset over the FN accesses the checked copy emitted (maxEnd = offset + size - 1). An access
+// computes a = r + offset (mod 2^32) with minOffset <= offset, offset + size - 1 <= maxEnd, so a = lo + (offset -
+// minOffset) without wrap and a .. a + size - 1 lie in the region. The address today's READn / WRITEn tests is a, or
+// a rounded down to 4 / 8 / 16 bytes (LWL-type, LDL-type, 128-bit); the region starts on a multiple of 16, so it is
+// in the region too and Ps2IsSpecialAddress says "not special": today's code takes FAST_READn / FAST_WRITEn = mask
+// with PS2_RAM_MASK + a wrap branch for an offset past PS2_RAM_SIZE - size. The unchecked form below is the same mask
+// without that branch. An aligned access never takes it (a naturally aligned access ends at or before the 32 MB end),
+// so the result is the same byte for byte; a misaligned 2 / 4 / 8-byte access straddling the 32 MB end (a hardware
+// address error on the R5900; stage 1 counted none) reads / writes the 16-byte pad behind rdram (PS2Memory::
+// initialize) instead of wrapping to address 0 (open risk F6).
+#ifdef PS2X_RAMFAST_FAST
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+static PS2_FORCEINLINE bool Ps2RamfastRangeIsPlainRam(uint32_t lo, uint32_t span)
+{
+    if (span >= 0x10000000u) // outside the precondition: never "plain RAM" (the tests below would underflow)
+        return false;
+    return lo < 0x10000000u - span || (lo - 0x20000000u) < 0x20000000u - span ||
+           (lo - 0x80000000u) < 0x10000000u - span || (lo - 0xA0000000u) < 0x10000000u - span;
+}
+
+// Option A ($sp / $gp bases, offsets -0x8000 .. 0x7FFF, size <= 16): the value written by a writer site (any write
+// that is not addi/addiu/daddi/daddiu of the register to itself) or set by the runtime (EeScheduler dispatch) must
+// have [v - margin, v + margin + 15] inside one plain-RAM region. The margin is the offset reach (0x8000) plus 224 KB
+// of constant adjusts (stack frames) after the last check: a stack that grows or shrinks more than that between two
+// real writes of $sp is outside what this build proves. Real values: stacks 0x0004xxxx-0x0007xxxx (callback stacks)
+// and 0x01FxXXXX, gp 0x0053D58C.
+// Open risk F5: the margin is an assumption from the measured stacks, not proven for every path.
+#define RAMFAST_BASE_MARGIN 0x40000u
+static PS2_FORCEINLINE bool Ps2RamfastBaseIsPlainRam(uint32_t value)
+{
+    return Ps2RamfastRangeIsPlainRam(value - RAMFAST_BASE_MARGIN, 2u * RAMFAST_BASE_MARGIN + 15u);
+}
+
+#if defined(_MSC_VER)
+#define PS2_RAMFAST_COLD __declspec(noinline)
+#else
+#define PS2_RAMFAST_COLD __attribute__((noinline, cold))
+#endif
+// A failed check: say where and stop (never continue with an unchecked base that may point at MMIO / scratchpad).
+[[noreturn]] PS2_RAMFAST_COLD inline void ps2xRamfastBadBase(uint32_t value, unsigned reg, uint32_t pc, const char *where)
+{
+    std::fprintf(stderr,
+                 "[ramfast] FATAL: %s set $%s = 0x%08X at guest pc 0x%08X; ram_fast=\"fast\" reads $sp/$gp-relative "
+                 "memory unchecked and needs [value-0x%X, value+0x%X] in one plain-RAM region (0x0-0x0FFFFFFF, "
+                 "0x20000000-0x3FFFFFFF, kseg0/kseg1 RAM). Stopping.\n",
+                 where, reg == 29u ? "sp" : reg == 28u ? "gp" : "?", value, pc, RAMFAST_BASE_MARGIN,
+                 RAMFAST_BASE_MARGIN + 15u);
+    std::fflush(stderr);
+    std::abort();
+}
+
+// Writer site check, emitted by the recompiler right after the instruction (in generated code: ctx in scope).
+#define RAMFAST_CHECK_BASE(reg, pc)                                                     \
+    do                                                                                  \
+    {                                                                                   \
+        const uint32_t _rfv = GPR_U32(ctx, reg);                                        \
+        if (!Ps2RamfastBaseIsPlainRam(_rfv)) [[unlikely]]                               \
+            ps2xRamfastBadBase(_rfv, (reg), (pc), "guest code");                        \
+    } while (0)
+
+// Zero windows: a pc range in which $sp or $gp may hold 0 because the recompiler proved no recompiled access, call
+// or jump out uses it there (crt0 sub_00100008 zeroes both, and the boot context starts it with $gp = 0). The
+// generated file registers each one (RAMFAST_ZERO_WINDOW, a static initializer); the dispatch and syscall checks
+// accept a zero value only at a pc inside a window of that register, anything else is FATAL. The table is
+// constant-initialized, filled during static initialization (one thread) and only read afterwards.
+struct Ps2RamfastZeroWindow
+{
+    uint32_t reg, lo, hi;
+};
+inline constexpr unsigned kPs2RamfastMaxZeroWindows = 64u;
+inline Ps2RamfastZeroWindow g_ps2xRamfastZeroWindows[kPs2RamfastMaxZeroWindows] = {};
+inline unsigned g_ps2xRamfastZeroWindowCount = 0u;
+inline bool ps2xRamfastAddZeroWindow(uint32_t reg, uint32_t lo, uint32_t hi)
+{
+    if (g_ps2xRamfastZeroWindowCount >= kPs2RamfastMaxZeroWindows)
+    {
+        std::fprintf(stderr, "[ramfast] FATAL: more than %u zero windows registered (table full)\n",
+                     kPs2RamfastMaxZeroWindows);
+        std::abort();
+    }
+    g_ps2xRamfastZeroWindows[g_ps2xRamfastZeroWindowCount++] = {reg, lo, hi};
+    return true;
+}
+#define PS2_RAMFAST_CAT2(a, b) a##b
+#define PS2_RAMFAST_CAT(a, b) PS2_RAMFAST_CAT2(a, b)
+#define RAMFAST_ZERO_WINDOW(reg, lo, hi) \
+    static const bool PS2_RAMFAST_CAT(s_ps2xRamfastZeroWindow_, __COUNTER__) = ps2xRamfastAddZeroWindow((reg), (lo), (hi))
+
+// A zero base found by a run-time check: tolerated (and reported, the first 16 per run) only inside a registered
+// window of that register, else FATAL like any other bad value.
+PS2_RAMFAST_COLD inline void ps2xRamfastZeroBase(unsigned reg, uint32_t pc, const char *where)
+{
+    bool allowed = false;
+    for (unsigned i = 0; i < g_ps2xRamfastZeroWindowCount && i < kPs2RamfastMaxZeroWindows; ++i)
+    {
+        const Ps2RamfastZeroWindow &w = g_ps2xRamfastZeroWindows[i];
+        if (w.reg == reg && pc >= w.lo && pc <= w.hi)
+            allowed = true;
+    }
+    if (!allowed)
+        ps2xRamfastBadBase(0u, reg, pc, where);
+    static std::atomic<unsigned> s_reported{0};
+    if (s_reported.fetch_add(1u, std::memory_order_relaxed) < 16u)
+    {
+        std::fprintf(stderr, "[ramfast] note: %s with $%s = 0 at guest pc 0x%08X (inside its proven zero window)\n",
+                     where, reg == 29u ? "sp" : "gp", pc);
+        std::fflush(stderr);
+    }
+}
+
+// The runtime's check of $sp and $gp in a context it is about to run guest code with or return to: before every
+// EE scheduler dispatch (thread start, invocations, callbacks, a loaded save state) and after every syscall
+// (PS2Runtime::handleSyscall: SetupThread & co. write $gp / $sp into the live context and the generated code
+// continues inline).
+static PS2_FORCEINLINE void ps2xRamfastCheckContext(const R5900Context &c, const char *where)
+{
+    const uint32_t sp = static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(c.r[29]));
+    const uint32_t gp = static_cast<uint32_t>(PS2_EXTRACT_EPI32_0(c.r[28]));
+    if (!Ps2RamfastBaseIsPlainRam(sp)) [[unlikely]]
+    {
+        if (sp == 0u)
+            ps2xRamfastZeroBase(29u, c.pc, where);
+        else
+            ps2xRamfastBadBase(sp, 29u, c.pc, where);
+    }
+    if (!Ps2RamfastBaseIsPlainRam(gp)) [[unlikely]]
+    {
+        if (gp == 0u)
+            ps2xRamfastZeroBase(28u, c.pc, where);
+        else
+            ps2xRamfastBadBase(gp, 28u, c.pc, where);
+    }
+}
+
+// Unchecked access: the mask of today's fast path (FAST_READn / FAST_WRITEn) without the wrap branch; 128-bit drops
+// the low 4 bits like READ128 / WRITE128. ps2TraceGuestWrite (a no-op) is left out.
+static PS2_FORCEINLINE uint8_t Ps2RamfastRead8(const uint8_t *rdram, uint32_t addr) { return rdram[addr & PS2_RAM_MASK]; }
+#define PS2_RAMFAST_RAW_READ(bits, type)                                                  \
+    static PS2_FORCEINLINE type Ps2RamfastRead##bits(const uint8_t *rdram, uint32_t addr) \
+    {                                                                                     \
+        type value;                                                                       \
+        std::memcpy(&value, rdram + (addr & PS2_RAM_MASK), sizeof(value));                \
+        return value;                                                                     \
+    }
+PS2_RAMFAST_RAW_READ(16, uint16_t)
+PS2_RAMFAST_RAW_READ(32, uint32_t)
+PS2_RAMFAST_RAW_READ(64, uint64_t)
+#undef PS2_RAMFAST_RAW_READ
+static PS2_FORCEINLINE __m128i Ps2RamfastRead128(const uint8_t *rdram, uint32_t addr)
+{
+    __m128i value;
+    std::memcpy(&value, rdram + (addr & PS2_RAM_MASK & ~0xFu), sizeof(value));
+    return value;
+}
+static PS2_FORCEINLINE void Ps2RamfastWrite8(uint8_t *rdram, uint32_t addr, uint8_t value) { rdram[addr & PS2_RAM_MASK] = value; }
+#define PS2_RAMFAST_RAW_WRITE(bits, type)                                                            \
+    static PS2_FORCEINLINE void Ps2RamfastWrite##bits(uint8_t *rdram, uint32_t addr, type value)     \
+    {                                                                                                \
+        std::memcpy(rdram + (addr & PS2_RAM_MASK), &value, sizeof(value));                           \
+    }
+PS2_RAMFAST_RAW_WRITE(16, uint16_t)
+PS2_RAMFAST_RAW_WRITE(32, uint32_t)
+PS2_RAMFAST_RAW_WRITE(64, uint64_t)
+#undef PS2_RAMFAST_RAW_WRITE
+static PS2_FORCEINLINE void Ps2RamfastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
+{
+    std::memcpy(rdram + (addr & PS2_RAM_MASK & ~0xFu), &value, sizeof(value));
+}
+
+// "U": option A ($sp / $gp). "F": option B1 (FN access inside the guarded fast copy). Same code, two names so the
+// generated text shows which proof covers an access.
+#define RAMFAST_UREAD8(addr) Ps2RamfastRead8(rdram, (uint32_t)(addr))
+#define RAMFAST_UREAD16(addr) Ps2RamfastRead16(rdram, (uint32_t)(addr))
+#define RAMFAST_UREAD32(addr) Ps2RamfastRead32(rdram, (uint32_t)(addr))
+#define RAMFAST_UREAD64(addr) Ps2RamfastRead64(rdram, (uint32_t)(addr))
+#define RAMFAST_UREAD128(addr) Ps2RamfastRead128(rdram, (uint32_t)(addr))
+#define RAMFAST_UWRITE8(addr, val) Ps2RamfastWrite8(rdram, (uint32_t)(addr), (uint8_t)(val))
+#define RAMFAST_UWRITE16(addr, val) Ps2RamfastWrite16(rdram, (uint32_t)(addr), (uint16_t)(val))
+#define RAMFAST_UWRITE32(addr, val) Ps2RamfastWrite32(rdram, (uint32_t)(addr), (uint32_t)(val))
+#define RAMFAST_UWRITE64(addr, val) Ps2RamfastWrite64(rdram, (uint32_t)(addr), (uint64_t)(val))
+#define RAMFAST_UWRITE128(addr, val) Ps2RamfastWrite128(rdram, (uint32_t)(addr), (val))
+#define RAMFAST_FREAD8(addr) RAMFAST_UREAD8(addr)
+#define RAMFAST_FREAD16(addr) RAMFAST_UREAD16(addr)
+#define RAMFAST_FREAD32(addr) RAMFAST_UREAD32(addr)
+#define RAMFAST_FREAD64(addr) RAMFAST_UREAD64(addr)
+#define RAMFAST_FREAD128(addr) RAMFAST_UREAD128(addr)
+#define RAMFAST_FWRITE8(addr, val) RAMFAST_UWRITE8(addr, val)
+#define RAMFAST_FWRITE16(addr, val) RAMFAST_UWRITE16(addr, val)
+#define RAMFAST_FWRITE32(addr, val) RAMFAST_UWRITE32(addr, val)
+#define RAMFAST_FWRITE64(addr, val) RAMFAST_UWRITE64(addr, val)
+#define RAMFAST_FWRITE128(addr, val) RAMFAST_UWRITE128(addr, val)
+#endif // PS2X_RAMFAST_FAST
+
 // Packed Compare Greater Than (PCGT)
 #define PS2_PCGTW(a, b) _mm_cmpgt_epi32((__m128i)(a), (__m128i)(b))
 #define PS2_PCGTH(a, b) _mm_cmpgt_epi16((__m128i)(a), (__m128i)(b))

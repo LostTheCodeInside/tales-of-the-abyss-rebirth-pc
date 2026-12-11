@@ -3,6 +3,8 @@
 [general]
 input = "build/OV_PDVD_FIELD_US.elf"
 output = "build/recomp-out/ovl_field"
+# Guest RAM fast path (ramfast-1211; see recomp/toa.toml).
+ram_fast = "fast"
 module = "field"
 single_file_output = false
 output_worker_threads = 8

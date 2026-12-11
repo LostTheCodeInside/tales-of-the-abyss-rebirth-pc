@@ -85,7 +85,7 @@ bool PS2CdImage::open(const std::filesystem::path &imagePath)
 #endif
     if (!m_file)
     {
-        std::cerr << "[CDIMAGE] cannot open " << imagePath.string() << std::endl;
+        std::cerr << "[CDIMAGE] cannot open " << std::string(reinterpret_cast<const char *>(imagePath.u8string().c_str())) << std::endl;
         return false;
     }
     std::error_code error;
@@ -99,7 +99,7 @@ bool PS2CdImage::open(const std::filesystem::path &imagePath)
         if (!readUnlocked(static_cast<uint64_t>(lba) * kSectorSize, sector.data(), kSectorSize) ||
             std::memcmp(sector.data() + 1, "CD001", 5) != 0 || sector[0] == 255)
         {
-            std::cerr << "[CDIMAGE] " << imagePath.string() << " is not an ISO9660 image" << std::endl;
+            std::cerr << "[CDIMAGE] " << std::string(reinterpret_cast<const char *>(imagePath.u8string().c_str())) << " is not an ISO9660 image" << std::endl;
             std::fclose(m_file);
             m_file = nullptr;
             return false;
@@ -117,7 +117,7 @@ bool PS2CdImage::open(const std::filesystem::path &imagePath)
         m_entries.clear();
         return false;
     }
-    std::cout << "[CDIMAGE] mounted " << imagePath.string() << " (" << m_entries.size() << " entries)" << std::endl;
+    std::cout << "[CDIMAGE] mounted " << std::string(reinterpret_cast<const char *>(imagePath.u8string().c_str())) << " (" << m_entries.size() << " entries)" << std::endl;
     return true;
 }
 

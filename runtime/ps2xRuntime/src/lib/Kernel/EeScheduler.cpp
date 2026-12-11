@@ -211,12 +211,14 @@ void ps2xRequestEeCheckpoint() noexcept
 
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include "../ps2_audio_pace.h"
 
 // PS2X_EE_LOOP_CYCLES: the EE cycles PS2Runtime::eeCheckpointDue charges per backward branch of generated code. A
 // number charges every loop the same; the default is 16 (it was 32): the PC scene matrix of finding 019
@@ -967,6 +969,9 @@ void EeScheduler::run()
             m_guestExecuting.store(true, std::memory_order_release);
             m_unwinding = false;
             loadSharedVu0Random(context);
+#ifdef PS2X_RAMFAST_FAST
+            ps2xRamfastCheckContext(context, "EE scheduler dispatch"); // ramfast-1210 stage 2: $sp / $gp the runtime set
+#endif
             function(m_rdram, &context, &m_runtime);
             saveSharedVu0Random(context);
             m_guestExecuting.store(false, std::memory_order_release);
@@ -3010,6 +3015,15 @@ void EeScheduler::processDueDeadlines()
                                          ? std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::milliseconds(2))
                                          : std::chrono::duration_cast<std::chrono::steady_clock::duration>(kMaxVBlankCatchUpFields * vblankPeriod());
                 const auto now = std::chrono::steady_clock::now();
+                // The host audio queue's view of the game's pace (PS2X_AUDIO_SLOWGUARD; host time only, no emulated state): the
+                // real time this vblank lost beyond what the catch-up below gives back. Not the interval between vblanks,
+                // which alternates around the field length when the next vblank is locked to a 120/144 Hz host vsync.
+                if (!ps2x::ff::active())
+                {
+                    const auto late = now - scheduled.hostDeadline;
+                    ps2_audio::noteField(std::chrono::duration<double>(late > catchUp ? late - catchUp : late - late).count(),
+                                         std::chrono::duration<double>(vblankPeriod()).count());
+                }
                 // Fast-forward: re-anchored to now every field, so the host times do not run ahead of real time and
                 // the release goes back to normal pace at once.
                 const auto hostStart = ps2x::ff::active() ? now : std::max(scheduled.hostDeadline, now - catchUp);
@@ -3027,7 +3041,38 @@ void EeScheduler::processDueDeadlines()
                     return std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double, std::milli>(ms));
                 }();
-                auto nextHost = lockToHostVsync(hostStart + vblankPeriod());
+                // PS2X_TEST_GAME_SPEED=<s>:<t1>:<t2> (internal test knob, audio-a-1210; no launcher / ini): between t1 and t2
+                // seconds after the first vblank the field lasts period / s of real time, so the game runs at s (0.3..1)
+                // steadily. Ignored under PS2X_MTVU=0 (the deterministic runs) unless PS2X_TEST_GAME_SPEED_DET=1.
+                static const auto kTestSpeed = []
+                {
+                    struct S { double speed = 1.0, t1 = 0.0, t2 = 0.0; std::chrono::steady_clock::time_point start{}; } v;
+                    const char *mtvu = std::getenv("PS2X_MTVU");
+                    const char *allow = std::getenv("PS2X_TEST_GAME_SPEED_DET");
+                    const bool det = mtvu && *mtvu == '0' && !(allow && *allow == '1');
+                    if (const char *value = std::getenv("PS2X_TEST_GAME_SPEED"); value && *value && det)
+                        std::fprintf(stderr, "[test] game speed ignored: PS2X_MTVU=0 (deterministic run)\n");
+                    else if (value && *value)
+                        if (std::sscanf(value, "%lf:%lf:%lf", &v.speed, &v.t1, &v.t2) == 3)
+                        {
+                            // whole hundredths, printed as integers (a float print gave 0.79 for 0.8 on Windows)
+                            const long pct = std::lround(std::clamp(v.speed, 0.3, 1.0) * 100.0);
+                            v.speed = static_cast<double>(pct) / 100.0;
+                            v.start = std::chrono::steady_clock::now();
+                            std::fprintf(stderr, "[test] game speed %ld.%02ld from %ld s to %ld s\n", pct / 100, pct % 100,
+                                         std::lround(v.t1), std::lround(v.t2));
+                        }
+                    return v;
+                }();
+                auto fieldHost = std::chrono::duration_cast<std::chrono::steady_clock::duration>(vblankPeriod());
+                if (kTestSpeed.speed < 1.0)
+                {
+                    const double at = std::chrono::duration<double>(now - kTestSpeed.start).count();
+                    if (at >= kTestSpeed.t1 && at < kTestSpeed.t2)
+                        fieldHost = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::duration<double>(std::chrono::duration<double>(vblankPeriod()).count() / kTestSpeed.speed));
+                }
+                auto nextHost = lockToHostVsync(hostStart + fieldHost);
                 if (kMinVblankGap.count() > 0)
                     nextHost = std::max(nextHost, now + kMinVblankGap);
                 scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(), nextHost,
@@ -3052,6 +3097,9 @@ void EeScheduler::processEvent(const EeEvent &event)
         ps2x::pnach::applyContinuous(m_rdram); // PS2X_PNACH patch=1 lines, at every vblank like PCSX2 (also after a load)
         ps2xRaiseIntcStat(1u << 2); // INTC VBON
         ++m_vsyncTick;
+#ifdef PS2X_RAMFAST_SHADOW
+        ps2x::ramfast::onVblank(); // ramfast-1210 shadow counters: the field count and the periodic [ramfast] line
+#endif
         if (g_ps2xEeCycleStats) [[unlikely]]
             eeCycleStatsVblank();
         {

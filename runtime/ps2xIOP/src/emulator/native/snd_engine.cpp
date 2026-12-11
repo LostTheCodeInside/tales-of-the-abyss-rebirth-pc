@@ -1,6 +1,9 @@
 #include "snd_engine.h"
 
+#include "ps2x/iop/cri_mixer.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cmath>
 #include <cstdlib>
@@ -11,6 +14,18 @@
 // sample, so any change here must be made there too (or the verify mode will say where they part).
 namespace ps2x::iop::detail
 {
+    // audio-a-1210 (PS2X_CRI_REALTIME): the ADMA gain chain and the ADMA transfer counts, read by src/cri_audio.
+    namespace
+    {
+        std::array<std::atomic<float>, 2> g_admaGain{1.0f, 1.0f};
+        std::atomic<bool> g_admaGainKnown{false}; // set by the first render (a gain may be negative: an inverted phase)
+        std::atomic<bool> g_admaReverb{false};
+        std::array<std::atomic<uint64_t>, 2> g_admaStarts{}, g_admaNonZero{};
+        // core 0's non-zero ADMA transfers: distinct contents (FNV-1a of the bytes), up to 4096 kept (IOP thread only)
+        std::vector<uint64_t> g_admaDistinct;
+        std::atomic<uint64_t> g_admaDistinctCount{0u};
+    }
+
     namespace
     {
         constexpr uint32_t kCoreStride = 0x400u;
@@ -629,6 +644,31 @@ namespace ps2x::iop::detail
 
     void SndEngine::admaStart(uint32_t core, const uint8_t *source, size_t bytes)
     {
+        // audio-a counters: only with PS2X_AUDIO_STATS (they read every transfer's bytes; the [cri-rt] stats line prints them)
+        static const bool kAdmaCount = []
+        {
+            const char *stats = std::getenv("PS2X_AUDIO_STATS");
+            return stats && *stats && *stats != '0';
+        }();
+        if (kAdmaCount && bytes != 0u)
+        {
+            g_admaStarts[core & 1u].fetch_add(1u, std::memory_order_relaxed);
+            if (source && std::any_of(source, source + bytes, [](uint8_t b) { return b != 0u; }))
+            {
+                g_admaNonZero[core & 1u].fetch_add(1u, std::memory_order_relaxed);
+                if ((core & 1u) == 0u && g_admaDistinct.size() < 4096u)
+                {
+                    uint64_t h = 1469598103934665603ull;
+                    for (size_t i = 0u; i < bytes; ++i)
+                        h = (h ^ source[i]) * 1099511628211ull;
+                    if (std::find(g_admaDistinct.begin(), g_admaDistinct.end(), h) == g_admaDistinct.end())
+                    {
+                        g_admaDistinct.push_back(h);
+                        g_admaDistinctCount.store(g_admaDistinct.size(), std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
         Adma &stream = adma[core & 1u];
         stream.source = source;
         stream.bytes = bytes & ~static_cast<size_t>(0x3FFu);
@@ -1105,6 +1145,28 @@ namespace ps2x::iop::detail
         return out;
     }
 
+    // PS2X_CRI_REALTIME: core 0 ADMA in -> core 0 dry -> core 0 master -> core 1 external in -> core 1 dry -> core 1
+    // master (mixCore's chain), per side, as a factor; the reverb routes of that input only flagged.
+    template <typename Mix>
+    void publishAdmaGain(const Mix &mix)
+    {
+        bool reverb = false;
+        for (uint32_t ch = 0u; ch < 2u; ++ch)
+        {
+            const auto &c0 = mix[0];
+            const auto &c1 = mix[1];
+            double g = 1.0;
+            g *= (c0.mixer & (0x80u >> ch)) ? static_cast<double>(c0.admaVol[ch]) / 32768.0 : 0.0;
+            g *= c0.enabled ? static_cast<double>(c0.master[ch]) / 32768.0 : 0.0;
+            g *= (c1.mixer & (0x08u >> ch)) ? static_cast<double>(c1.extVol[ch]) / 32768.0 : 0.0;
+            g *= c1.enabled ? static_cast<double>(c1.master[ch]) / 32768.0 : 0.0;
+            g_admaGain[ch].store(static_cast<float>(g), std::memory_order_relaxed);
+            reverb = reverb || (c0.mixer & (0x20u >> ch)) || (c1.mixer & (0x02u >> ch));
+        }
+        g_admaReverb.store(reverb, std::memory_order_relaxed);
+        g_admaGainKnown.store(true, std::memory_order_release);
+    }
+
     void SndEngine::render(int16_t *output, size_t frames)
     {
         frames = std::min(frames, kMaxFrames);
@@ -1112,6 +1174,7 @@ namespace ps2x::iop::detail
             return;
         std::array<CoreMix, kCores> mix{};
         prepareMix(mix);
+        publishAdmaGain(mix);
         auto put = [this](int16_t *dst, const std::array<int32_t, 2> &v)
         {
             if (m_headroom)
@@ -1148,5 +1211,17 @@ namespace ps2x::iop::detail
             const std::array<int32_t, 2> core1 = mixCore(1u, mix[1], frame, core0);
             put(output + frame * 2u, core1);
         }
+    }
+}
+
+namespace ps2x::iop::cri
+{
+    float admaOutputGain(uint32_t side) noexcept { return ps2x::iop::detail::g_admaGain[side & 1u].load(std::memory_order_relaxed); }
+    bool admaReverbRouted() noexcept { return ps2x::iop::detail::g_admaReverb.load(std::memory_order_relaxed); }
+    bool admaGainKnown() noexcept { return ps2x::iop::detail::g_admaGainKnown.load(std::memory_order_acquire); }
+    uint64_t admaDistinctCore0() noexcept { return ps2x::iop::detail::g_admaDistinctCount.load(std::memory_order_relaxed); }
+    uint64_t admaTransfers(uint32_t core, bool nonZero) noexcept
+    {
+        return (nonZero ? ps2x::iop::detail::g_admaNonZero : ps2x::iop::detail::g_admaStarts)[core & 1u].load(std::memory_order_relaxed);
     }
 }

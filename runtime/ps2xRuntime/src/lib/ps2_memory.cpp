@@ -655,9 +655,12 @@ bool PS2Memory::initialize(size_t ramSize)
 
     try
     {
-        // Allocate main RAM
-        m_rdram = new uint8_t[ramSize];
-        std::memset(m_rdram, 0, ramSize);
+        // Allocate main RAM, plus a 16-byte zero pad behind it: an unchecked masked access (ramfast-1210 stage 2,
+        // RAMFAST_UREADn / RAMFAST_FREADn) of up to 16 bytes that starts in the last bytes never leaves the buffer.
+        // Open risk F6: a misaligned access straddling the 32 MB end reads / writes this pad, not address 0.
+        constexpr size_t kRdramTailPad = 16u;
+        m_rdram = new uint8_t[ramSize + kRdramTailPad];
+        std::memset(m_rdram, 0, ramSize + kRdramTailPad);
 
         // Allocate scratchpad
         m_scratchpad = new uint8_t[PS2_SCRATCHPAD_SIZE];

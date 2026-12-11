@@ -4,6 +4,8 @@
 // pulls 48 kHz stereo in real time. Between the two: a ring with a target level, a fine rate control (up to 0.5%
 // faster or slower) and, when the game runs below full speed, a time-stretch that keeps the pitch.
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -13,10 +15,22 @@
 #include <span>
 #include <type_traits>
 #include <vector>
+#include "ps2_audio_pace.h"
 #include "ps2_audio_sinc.h"
 
 namespace ps2_audio
 {
+    // Audio health totals since start, for anything that must see the sound break while it happens (the field60 load
+    // guard): written by the queue under its owner's lock, read from any thread (PS2X_AUDIO_STATS not needed).
+    struct HealthCounters
+    {
+        std::atomic<uint64_t> underruns{0u};     // the queue ran dry (a cut, concealed)
+        std::atomic<uint64_t> steeredFrames{0u}; // lowlat frames played below 0.975 rate (pitch down for a speed dip)
+        std::atomic<uint64_t> stretchStarts{0u}; // time-stretch switched on (speed, queue or drain)
+        std::atomic<uint32_t> speedPermille{1000u}; // smoothed SPU2 output per real second / 48000, in 1/1000
+    };
+    inline HealthCounters g_health;
+
     // PS2X_AUDIO_STRETCH: time-stretch (WSOLA, the method of SoundTouch's TDStretch that PCSX2 uses) for when the game
     // runs below full speed. The emulated SPU2 then makes less than 48000 frames per real second and the sound card
     // ran dry: cuts every few hundred ms at 83% speed on 2 cores (PROGRESS §69). Stretched, the sound is continuous and
@@ -27,6 +41,16 @@ namespace ps2_audio
         static constexpr size_t kSequence = 1920u; // 40 ms per piece
         static constexpr size_t kOverlap = 384u;   // 8 ms cross-fade between pieces
         static constexpr size_t kSeek = 720u;      // 15 ms searched for the best splice
+
+        // PS2X_AUDIO_SLOWGUARD: shorter pieces, overlap and seek, so the first output comes after seek + sequence = 28 ms
+        // of input instead of 55 ms (a lowlat queue of 15-30 ms ran dry while the stretch was still filling up).
+        void configure(size_t sequence, size_t overlap, size_t seek)
+        {
+            m_overlap = std::min(overlap, kOverlap);
+            m_sequence = std::max(sequence, 2u * m_overlap + 1u);
+            m_seek = std::max<size_t>(seek, 1u);
+        }
+        size_t holdFrames() const { return m_seek + m_sequence; }
 
         void reset()
         {
@@ -43,29 +67,29 @@ namespace ps2_audio
                 m_input.push_back(static_cast<float>(sample));
         }
 
-        // Appends stretched frames to out: each piece outputs kSequence - kOverlap frames and consumes
-        // tempo * (kSequence - kOverlap) input frames (tempo < 1: more output than input).
+        // Appends stretched frames to out: each piece outputs m_sequence - m_overlap frames and consumes
+        // tempo * (m_sequence - m_overlap) input frames (tempo < 1: more output than input).
         void process(double tempo, std::vector<int16_t> &out)
         {
-            while (availableFrames() >= kSeek + kSequence)
+            while (availableFrames() >= m_seek + m_sequence)
             {
                 const size_t offset = m_haveTail ? bestOffset() : 0u;
                 const float *piece = m_input.data() + (m_inputPos + offset) * 2u;
-                for (size_t i = 0u; i < kOverlap; ++i)
+                for (size_t i = 0u; i < m_overlap; ++i)
                 {
-                    const float w = static_cast<float>(i) / static_cast<float>(kOverlap);
+                    const float w = static_cast<float>(i) / static_cast<float>(m_overlap);
                     for (size_t c = 0u; c < 2u; ++c)
                     {
                         const float value = m_haveTail ? m_tail[i * 2u + c] * (1.0f - w) + piece[i * 2u + c] * w : piece[i * 2u + c];
                         out.push_back(clamp16(value));
                     }
                 }
-                for (size_t i = kOverlap; i < kSequence - kOverlap; ++i)
+                for (size_t i = m_overlap; i < m_sequence - m_overlap; ++i)
                     for (size_t c = 0u; c < 2u; ++c)
                         out.push_back(clamp16(piece[i * 2u + c]));
-                std::copy(piece + (kSequence - kOverlap) * 2u, piece + kSequence * 2u, m_tail.begin());
+                std::copy(piece + (m_sequence - m_overlap) * 2u, piece + m_sequence * 2u, m_tail.begin());
                 m_haveTail = true;
-                const double skip = tempo * static_cast<double>(kSequence - kOverlap) + m_skipFraction;
+                const double skip = tempo * static_cast<double>(m_sequence - m_overlap) + m_skipFraction;
                 const size_t whole = static_cast<size_t>(skip);
                 m_skipFraction = skip - static_cast<double>(whole);
                 m_inputPos += whole;
@@ -97,18 +121,18 @@ namespace ps2_audio
             return static_cast<int16_t>(std::clamp(value, -32768.0f, 32767.0f));
         }
 
-        // The offset within kSeek whose first kOverlap frames best match the previous piece's tail (normalized cross-
+        // The offset within m_seek whose first m_overlap frames best match the previous piece's tail (normalized cross-
         // correlation of the summed channels, every other frame).
         size_t bestOffset() const
         {
             const float *base = m_input.data() + m_inputPos * 2u;
             size_t best = 0u;
             double bestScore = -1e300;
-            for (size_t offset = 0u; offset < kSeek; ++offset)
+            for (size_t offset = 0u; offset < m_seek; ++offset)
             {
                 const float *candidate = base + offset * 2u;
                 double correlation = 0.0, energy = 1e-9;
-                for (size_t i = 0u; i < kOverlap; i += 2u)
+                for (size_t i = 0u; i < m_overlap; i += 2u)
                 {
                     const float a = m_tail[i * 2u] + m_tail[i * 2u + 1u];
                     const float b = candidate[i * 2u] + candidate[i * 2u + 1u];
@@ -129,6 +153,7 @@ namespace ps2_audio
         size_t m_inputPos = 0u; // frames of m_input already consumed
         double m_skipFraction = 0.0;
         std::array<float, kOverlap * 2u> m_tail{};
+        size_t m_sequence = kSequence, m_overlap = kOverlap, m_seek = kSeek;
         bool m_haveTail = false;
     };
 
@@ -185,6 +210,17 @@ namespace ps2_audio
         double lowSteerUpSlew = 8e-6;       // per frame: back in about 0.4 s
         double stretchOnLevel = 0.5;   // also stretch while the queue (and what the stretch holds) is below this share
                                        // of the target: a dip drains the queue before the speed shows it (0: off)
+        // PS2X_AUDIO_SLOWGUARD=1 (default off; lowlat only): act when the game runs slow before the queue runs dry.
+        // c1: the EE scheduler's field speed (ps2_audio_pace.h) starts the stretch at the first slow fields and raises the
+        //     target; c2: shorter stretch pieces (28 ms of input before the first output, not 55); c3: an underrun is
+        //     concealed by looping one period of the last 40 ms (found by correlation) instead of a fixed 10 ms, faded out
+        //     over 60 ms; c4: the game counts as slow for slowHoldSeconds after the last slow field (no flapping).
+        bool slowGuard = false;
+        double slowOnSpeed = 0.975;       // field speed below which a field counts as slow; 2 slow fields of the last 8 start the guard
+        double slowHoldSeconds = 4.0;
+        size_t slowTargetSamples = 5760u; // 60 ms: the target while slow (in game 60 and 100 ms gave the same underruns at an 85 % CPU cap)
+        size_t slowSequence = 960u, slowOverlap = 240u, slowSeek = 384u; // 20 / 5 / 8 ms
+        uint32_t slowConcealFade = 2880u; // 60 ms
     };
 
     class HostAudioQueue
@@ -195,6 +231,8 @@ namespace ps2_audio
         {
             if (m_config.lowLat)
                 lowReset();
+            if (m_config.slowGuard)
+                m_stretch.configure(m_config.slowSequence, m_config.slowOverlap, m_config.slowSeek);
         }
 
         const QueueConfig &config() const { return m_config; }
@@ -221,6 +259,11 @@ namespace ps2_audio
             m_everPrimed = false;
             if (m_config.lowLat)
                 lowReset();
+            m_slowUntil = {};
+            m_fieldSpeed = m_fieldSpeedSlow = 1.0;
+            m_slowFieldBits = 0u;
+            m_paceFields = g_gamePace.fields.load(std::memory_order_acquire);
+            m_plcFill = 0u;
             producedFrames = requestedFrames = missingFrames = underruns = droppedFrames = concealedFrames = steeredFrames = 0u;
             m_statGapMax = 0.0;
             m_statMinQueued = static_cast<size_t>(-1);
@@ -239,6 +282,8 @@ namespace ps2_audio
                     m_statGapMax = std::max(m_statGapMax, std::chrono::duration<double, std::milli>(now - m_statLastPush).count());
                 m_statLastPush = now;
                 lowMeasure(samples.size() / 2u, now);
+                if (m_config.slowGuard)
+                    slowGuardStep(now);
             }
             if (m_config.stretch)
             {
@@ -255,6 +300,7 @@ namespace ps2_audio
                     // A window with almost no audio (loading, pause) says nothing about the speed.
                     if (measured > 0.2)
                         m_speed = std::min(1.1, m_speed * 0.6 + measured * 0.4);
+                    g_health.speedPermille.store(static_cast<uint32_t>(m_speed * 1000.0 + 0.5), std::memory_order_relaxed);
                     m_rateFrames = 0u;
                     m_rateStart = now;
                     // lowlat: the speed trigger stays on (sim: 31 underruns; without it 88, a game at 0.90-0.97 is steered, pitch
@@ -265,7 +311,8 @@ namespace ps2_audio
                     // Off only once the queue is back near its target too: leaving at 140 ms (after a state load)
                     // the fine rate control (0.5%) took minutes to bring it back, the sound lagging the picture
                     // meanwhile; the stretch drains it at up to 5% in about a second.
-                    else if (m_stretching && m_speed > m_config.stretchOffSpeed && std::abs(level - target) < 0.25 * target)
+                    else if (m_stretching && m_speed > m_config.stretchOffSpeed && std::abs(level - target) < 0.25 * target &&
+                             !slowHeld(now))
                     {
                         m_stretching = false;
                         leaving = true;
@@ -288,9 +335,12 @@ namespace ps2_audio
                 }
                 if (m_stretching)
                 {
-                    // Tempo = speed, nudged by up to 10% to bring the queue back to its target.
+                    // Tempo = speed, nudged by up to 10% to bring the queue back to its target. Slow guard: up to 30% faster
+                    // or 30% slower when the queue runs off it (a speed estimate that is too low must not pile the queue up).
                     const double fill = (level - target) / target;
-                    const double tempo = std::clamp(m_speed * (1.0 + std::clamp(0.2 * fill, -0.1, 0.1)), 0.5, 1.05);
+                    const double tempo = m_config.slowGuard
+                                             ? std::clamp(m_speed * (1.0 + std::clamp((fill < 0.0 ? 0.5 : 0.3) * fill, -0.3, 0.3)), 0.5, 1.1)
+                                             : std::clamp(m_speed * (1.0 + std::clamp(0.2 * fill, -0.1, 0.1)), 0.5, 1.05);
                     m_stretched.clear();
                     m_stretch.push(samples);
                     m_stretch.process(tempo, m_stretched);
@@ -328,6 +378,9 @@ namespace ps2_audio
                 const double elapsed = std::chrono::duration<double>(now - statsStart).count();
                 if (elapsed >= 2.0)
                 {
+                    if (m_config.slowGuard)
+                        std::fprintf(stderr, "[audio] slow guard: %llu slow starts, field speed %.3f, %s\n",
+                                     static_cast<unsigned long long>(slowStarts), m_fieldSpeed, slowHeld(now) ? "slow" : "calm");
                     if (m_config.lowLat)
                         std::fprintf(stderr, "[audio] lowlat target %zu ms, margin %zu ms, burst %zu frames, pull %zu frames, %llu concealed frames, %llu steered frames\n",
                                      m_target / 96u, m_lowMargin / 96u, m_lowBurstMax, m_lowPull, static_cast<unsigned long long>(concealedFrames),
@@ -423,12 +476,16 @@ namespace ps2_audio
                     m_lowRatio += std::clamp(goal - m_lowRatio, -down, up);
                     ratio = m_lowRatio;
                     if (m_primed && ratio < 0.975) // below the rate control's own -2%: the dip steering
+                    {
                         ++steeredFrames;
+                        g_health.steeredFrames.fetch_add(1u, std::memory_order_relaxed);
+                    }
                 }
                 if (m_primed && m_queued < 2u)
                 {
                     m_primed = false;
                     ++underruns;
+                    g_health.underruns.fetch_add(1u, std::memory_order_relaxed);
                     if (m_config.lowLat)
                         lowUnderrun();
                     else if (m_config.adaptivePrime && m_prime < m_config.primeMaxSamples)
@@ -513,7 +570,10 @@ namespace ps2_audio
                 else if (m_config.lowLat && m_everPrimed)
                 {
                     missingFrames += 1u;
-                    concealFrame();
+                    if (m_config.slowGuard)
+                        concealFramePlc();
+                    else
+                        concealFrame();
                 }
                 else
                 {
@@ -555,6 +615,7 @@ namespace ps2_audio
         uint64_t droppedFrames = 0u;
         uint64_t stretchStarts = 0u;
         uint64_t concealedFrames = 0u;
+        uint64_t slowStarts = 0u;            // slow guard: times the game started counting as slow
         uint64_t steeredFrames = 0u;         // lowlat: frames read with the ratio below 0.975 (a dip being stretched, not the +-2% rate control)
         std::chrono::steady_clock::time_point statsStart = std::chrono::steady_clock::now();
 
@@ -563,6 +624,7 @@ namespace ps2_audio
 
         void startStretch(const char *why)
         {
+            g_health.stretchStarts.fetch_add(1u, std::memory_order_relaxed);
             m_stretching = true;
             m_stretch.reset();
             ++stretchStarts;
@@ -651,6 +713,115 @@ namespace ps2_audio
                 return; // the concealment itself is not history
             m_lowHist[m_lowHistFill % kLowHist] = m_lastOutput;
             ++m_lowHistFill;
+            if (m_config.slowGuard)
+            {
+                m_plcHist[m_plcFill % kPlcHist] = m_lastOutput;
+                ++m_plcFill;
+            }
+        }
+
+        // --- PS2X_AUDIO_SLOWGUARD ------------------------------------------------------------------------------------
+        bool slowHeld(std::chrono::steady_clock::time_point now) const
+        {
+            return m_config.slowGuard && m_slowUntil != std::chrono::steady_clock::time_point{} && now < m_slowUntil;
+        }
+
+        // With every submit: new fields from the EE scheduler; a slow game starts the stretch at once (tempo = the field
+        // speed) and holds a deeper target, before the queue has drained.
+        void slowGuardStep(std::chrono::steady_clock::time_point now)
+        {
+            const uint64_t fields = g_gamePace.fields.load(std::memory_order_acquire);
+            if (fields != m_paceFields)
+            {
+                const uint64_t fresh = fields - m_paceFields;
+                m_paceFields = fields;
+                const double speed = static_cast<double>(g_gamePace.fieldSpeedPermille.load(std::memory_order_relaxed)) / 1000.0;
+                m_fieldSpeed = fresh > 8u ? speed : m_fieldSpeed * 0.6 + speed * 0.4;
+                m_fieldSpeedSlow = fresh > 8u ? speed : m_fieldSpeedSlow * 0.9 + speed * 0.1; // about 10 fields
+                // The last 8 fields, one bit each (only the newest of several fresh fields is known: the others count as
+                // not slow). One slow field alone is a hitch (a load, a shader), not a dip: on the PC every run had one
+                // after the state load and the lowlat queue rode it out; a dip gives slow fields one after another.
+                m_slowFieldBits = static_cast<uint8_t>(fresh >= 8u ? 0u : m_slowFieldBits << fresh);
+                if (speed < m_config.slowOnSpeed)
+                    m_slowFieldBits |= 1u;
+                if (std::popcount(m_slowFieldBits) >= 2)
+                {
+                    if (!slowHeld(now))
+                    {
+                        ++slowStarts;
+                            m_fieldSpeedSlow = std::min(m_fieldSpeedSlow, m_fieldSpeed);
+                        if (statsEnabled)
+                            std::fprintf(stderr, "[audio] slow guard on (field speed %.2f, queue %.0f ms)\n", m_fieldSpeed,
+                                         static_cast<double>(m_queued) / 96.0);
+                    }
+                    m_slowUntil = now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                            std::chrono::duration<double>(m_config.slowHoldSeconds));
+                    if (m_config.stretch && !m_stretching)
+                        startStretch("late");
+                }
+            }
+            // While slow the tempo follows the field speed over about 10 fields (single fields swing far more than the
+            // sound production: fields of 0.5 inside a 0.8 dip in game; following each one over-stretched and the queue
+            // overflowed), and the queue level corrects the rest (submit).
+            if (slowHeld(now))
+            {
+                m_speed = std::clamp(m_fieldSpeedSlow, 0.5, 1.0);
+                if (m_target < m_config.slowTargetSamples)
+                    lowSetTarget(m_config.slowTargetSamples);
+            }
+        }
+
+        // The loop length for the concealment: the lag (5-20 ms) at which the last 5 ms best match what came one lag
+        // earlier (normalized correlation of the summed channels), so the loop joins where the waveform repeats.
+        size_t plcPeriod() const
+        {
+            constexpr size_t kWindow = 240u, kMinLag = 240u, kMaxLag = 960u;
+            const size_t end = m_plcFill;
+            auto sum = [this](size_t frame) {
+                const auto &f = m_plcHist[frame % kPlcHist];
+                return static_cast<double>(f[0]) + static_cast<double>(f[1]);
+            };
+            size_t best = 480u;
+            double bestScore = -1e300;
+            for (size_t lag = kMinLag; lag <= kMaxLag; lag += 2u)
+            {
+                double correlation = 0.0, energy = 1e-9;
+                for (size_t i = 0u; i < kWindow; i += 2u)
+                {
+                    const double a = sum(end - kWindow + i), b = sum(end - kWindow - lag + i);
+                    correlation += a * b;
+                    energy += b * b;
+                }
+                const double score = correlation / std::sqrt(energy);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    best = lag;
+                }
+            }
+            return best;
+        }
+
+        void concealFramePlc()
+        {
+            ++concealedFrames;
+            const uint32_t fade = std::max<uint32_t>(m_config.slowConcealFade, 1u);
+            if (m_plcFill < kPlcHist || m_lowConceal >= fade)
+            {
+                m_lowConceal = std::min<uint32_t>(m_lowConceal + 1u, fade);
+                m_lastOutput = {};
+                m_lastOutputF = {};
+                return;
+            }
+            if (m_lowConceal == 0u)
+                m_plcLag = plcPeriod();
+            const size_t index = m_plcFill - m_plcLag + (m_lowConceal % m_plcLag);
+            const auto &src = m_plcHist[index % kPlcHist];
+            const int32_t gain = static_cast<int32_t>(fade - m_lowConceal);
+            for (size_t channel = 0u; channel < 2u; ++channel)
+                m_lastOutput[channel] = static_cast<int16_t>(src[channel] * gain / static_cast<int32_t>(fade));
+            m_lastOutputF = {static_cast<float>(m_lastOutput[0]), static_cast<float>(m_lastOutput[1])};
+            ++m_lowConceal;
         }
 
         void concealFrame()
@@ -732,6 +903,14 @@ namespace ps2_audio
         uint32_t m_lowConceal = 0u;
         size_t m_lowHistFill = 0u;
         std::array<std::array<int16_t, 2>, kLowHist> m_lowHist{};
+        // PS2X_AUDIO_SLOWGUARD state
+        static constexpr size_t kPlcHist = 1920u; // 40 ms
+        std::array<std::array<int16_t, 2>, kPlcHist> m_plcHist{};
+        size_t m_plcFill = 0u, m_plcLag = 480u;
+        std::chrono::steady_clock::time_point m_slowUntil{};
+        double m_fieldSpeed = 1.0, m_fieldSpeedSlow = 1.0;
+        uint8_t m_slowFieldBits = 0u; // slow guard: the last 8 fields, bit 0 the newest, set = slower than slowOnSpeed
+        uint64_t m_paceFields = 0u;
         double m_statGapMax = 0.0;
         size_t m_statMinQueued = static_cast<size_t>(-1);
         std::chrono::steady_clock::time_point m_statLastPush{};

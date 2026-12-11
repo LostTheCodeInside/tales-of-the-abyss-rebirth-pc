@@ -7,6 +7,12 @@ display, game and sound settings, keyboard and gamepad controls, and backups of 
 It needs the Microsoft Edge WebView2 Runtime (part of Windows 11). `toa_launcher.exe --play` starts the game at
 once. `toa.exe` alone reads the same `toa.ini`.
 
+Without the launcher (Steam Deck and other SteamOS handhelds under Proton, which has no WebView2): add `toa.exe` to
+your library and start it. On its first start, when there is no `disc\` folder yet, it sets itself up from your disc
+image the way the launcher does: it takes `Tales of the Abyss (USA).iso` or the one USA disc image (`.iso`) in its
+folder, else it asks for the file. It copies the 11 files the game starts from into `disc\` and writes the image's
+path into `toa.ini` (`[Game] Iso`). `toa.exe --iso <image.iso>` picks the image yourself.
+
 ## Linux (experimental)
 
 `toa_launcher` is the launcher, with the same pages as on Windows; `toa` next to it is the game, which also starts
@@ -14,6 +20,9 @@ alone with the same `toa.ini`. Keep the whole folder together and writable: `toa
 disc files (`disc/`, copied by the launcher from your disc image) are written there. The log of the last run is
 `logs/last_run.log`. `toa_launcher --play` starts the game at once; Tools > Desktop shortcuts makes `.desktop`
 files for that and for the launcher (GNOME may ask you to "Allow Launching" one the first time).
+
+No WebKitGTK (SteamOS, for example): run `./toa` instead. On its first start it sets itself up from the disc image
+(`.iso`) in its folder, as on Windows; with none there it says where to put it (or start `./toa --iso <image.iso>`).
 
 It needs an x86-64 Linux with glibc 2.35 or newer, a Vulkan driver and these packages:
 

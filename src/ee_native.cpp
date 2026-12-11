@@ -1824,62 +1824,74 @@ namespace
 void install(PS2Runtime &runtime)
 {
     const char *value = std::getenv("TOA_EE_NATIVE");
-    if (!value || !*value || std::strcmp(value, "0") == 0)
+    const char *field60 = std::getenv("PS2X_FIELD_60");
+    const bool field60On = field60 && (std::strcmp(field60, "1") == 0 || std::strcmp(field60, "2") == 0);
+    const bool base = value && *value && std::strcmp(value, "0") != 0;
+    if (!base && !field60On) // the field at 60 ticks turns the collision tests on below (TOA_EE_NATIVE_EXTRA)
         return;
-    g_mode = std::strcmp(value, "verify") == 0 ? Mode::Verify : Mode::On;
-    bool bound = runtime.replaceFunction(Lzss::kEntry, &handler<Lzss>) &&
-                 runtime.replaceFunction(Memcpy::kEntry, &handler<Memcpy>) &&
-                 runtime.replaceFunction(Memset::kEntry, &handler<Memset>);
-    for (const uint32_t head : Lzss::kHeads)
-        bound = runtime.replaceFunction(head, &handler<Lzss>) && bound;
-    std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE=%s: %s, %s, %s%s\n", value, Lzss::kName, Memcpy::kName,
-                 Memset::kName, bound ? "" : " (NOT all bound)");
+    g_mode = base && std::strcmp(value, "verify") == 0 ? Mode::Verify : Mode::On;
+    bool bound = true;
+    if (base)
+    {
+        bound = runtime.replaceFunction(Lzss::kEntry, &handler<Lzss>) &&
+                     runtime.replaceFunction(Memcpy::kEntry, &handler<Memcpy>) &&
+                     runtime.replaceFunction(Memset::kEntry, &handler<Memset>);
+        for (const uint32_t head : Lzss::kHeads)
+            bound = runtime.replaceFunction(head, &handler<Lzss>) && bound;
+        std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE=%s: %s, %s, %s%s\n", value, Lzss::kName, Memcpy::kName,
+                     Memset::kName, bound ? "" : " (NOT all bound)");
+        const bool verifying = g_mode == Mode::Verify;
+        if (verifying)
+        {
+            track<Lzss>(), track<Memcpy>(), track<Memset>();
+            std::atexit(printExitSummary);
+        }
+        // TOA_EE_NATIVE_SKIN=1 (default off): the bone palette sub_0011FE80, generated from the recompiled code.
+        const char *skin = std::getenv("TOA_EE_NATIVE_SKIN");
+        const char *fastPath = std::getenv("PS2X_EE_DISPATCH_FASTPATH");
+        g_dispatchFastPath = !(fastPath && *fastPath == '0');
+        if (skin && *skin && std::strcmp(skin, "0") != 0)
+        {
+            const bool skinBound = runtime.replaceFunction(Skin11FE80::kEntry, &handler<Skin11FE80>);
+            if (verifying)
+                track<Skin11FE80>();
+            std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_SKIN=%s: %s%s\n", skin, Skin11FE80::kName,
+                         skinBound ? "" : " (NOT bound)");
+        }
+        // TOA_EE_NATIVE_COLL=1 (default off): the collision query sub_0022D2E0, generated from the recompiled code, at
+        // its entry and its resume entries (a call that unwound, e.g. the j tail call in sub_002930C0, goes on natively).
+        const char *coll = std::getenv("TOA_EE_NATIVE_COLL");
+        if (coll && *coll && std::strcmp(coll, "0") != 0)
+        {
+            bool collBound = true;
+            for (const uint32_t e : Coll22D2E0::kEntries)
+                collBound = runtime.replaceFunction(e, &handler<Coll22D2E0>) && collBound;
+            if (verifying)
+                track<Coll22D2E0>();
+            std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_COLL=%s: %s%s\n", coll, Coll22D2E0::kName,
+                         collBound ? "" : " (NOT bound)");
+        }
+        // TOA_EE_NATIVE_ADPCM=1 (default off): the ADPCM block decoder sub_001DACD0, generated from the recompiled code,
+        // at its entry and its resume entries (where a scheduler stop in one of its loops goes on).
+        const char *adpcm = std::getenv("TOA_EE_NATIVE_ADPCM");
+        if (adpcm && *adpcm && std::strcmp(adpcm, "0") != 0)
+        {
+            bool adpcmBound = true;
+            for (const uint32_t e : Adpcm1DACD0::kEntries)
+                adpcmBound = runtime.replaceFunction(e, &handler<Adpcm1DACD0>) && adpcmBound;
+            if (verifying)
+                track<Adpcm1DACD0>();
+            std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_ADPCM=%s: %s%s\n", adpcm, Adpcm1DACD0::kName,
+                         adpcmBound ? "" : " (NOT bound)");
+        }
+    }
     const bool verifying = g_mode == Mode::Verify;
-    if (verifying)
-    {
-        track<Lzss>(), track<Memcpy>(), track<Memset>();
-        std::atexit(printExitSummary);
-    }
-    // TOA_EE_NATIVE_SKIN=1 (default off): the bone palette sub_0011FE80, generated from the recompiled code.
-    const char *skin = std::getenv("TOA_EE_NATIVE_SKIN");
-    const char *fastPath = std::getenv("PS2X_EE_DISPATCH_FASTPATH");
-    g_dispatchFastPath = !(fastPath && *fastPath == '0');
-    if (skin && *skin && std::strcmp(skin, "0") != 0)
-    {
-        const bool skinBound = runtime.replaceFunction(Skin11FE80::kEntry, &handler<Skin11FE80>);
-        if (verifying)
-            track<Skin11FE80>();
-        std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_SKIN=%s: %s%s\n", skin, Skin11FE80::kName,
-                     skinBound ? "" : " (NOT bound)");
-    }
-    // TOA_EE_NATIVE_COLL=1 (default off): the collision query sub_0022D2E0, generated from the recompiled code, at
-    // its entry and its resume entries (a call that unwound, e.g. the j tail call in sub_002930C0, goes on natively).
-    const char *coll = std::getenv("TOA_EE_NATIVE_COLL");
-    if (coll && *coll && std::strcmp(coll, "0") != 0)
-    {
-        bool collBound = true;
-        for (const uint32_t e : Coll22D2E0::kEntries)
-            collBound = runtime.replaceFunction(e, &handler<Coll22D2E0>) && collBound;
-        if (verifying)
-            track<Coll22D2E0>();
-        std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_COLL=%s: %s%s\n", coll, Coll22D2E0::kName,
-                     collBound ? "" : " (NOT bound)");
-    }
-    // TOA_EE_NATIVE_ADPCM=1 (default off): the ADPCM block decoder sub_001DACD0, generated from the recompiled code,
-    // at its entry and its resume entries (where a scheduler stop in one of its loops goes on).
-    const char *adpcm = std::getenv("TOA_EE_NATIVE_ADPCM");
-    if (adpcm && *adpcm && std::strcmp(adpcm, "0") != 0)
-    {
-        bool adpcmBound = true;
-        for (const uint32_t e : Adpcm1DACD0::kEntries)
-            adpcmBound = runtime.replaceFunction(e, &handler<Adpcm1DACD0>) && adpcmBound;
-        if (verifying)
-            track<Adpcm1DACD0>();
-        std::fprintf(stderr, "[ee-native] TOA_EE_NATIVE_ADPCM=%s: %s%s\n", adpcm, Adpcm1DACD0::kName,
-                     adpcmBound ? "" : " (NOT bound)");
-    }
-    // TOA_EE_NATIVE_EXTRA=1 (default off): also the heap check and the collision tests.
+    // TOA_EE_NATIVE_EXTRA=1 (default off): also the heap check and the collision tests. With the field at 60 ticks
+    // (PS2X_FIELD_60=1|2) on by default: the collision tests are hot there (warehouse 461: ~8 % of the EE);
+    // TOA_EE_NATIVE_EXTRA=0 turns them off again.
     const char *extra = std::getenv("TOA_EE_NATIVE_EXTRA");
+    if ((!extra || !*extra) && field60On)
+        extra = "1 (PS2X_FIELD_60)";
     if (!extra || !*extra || std::strcmp(extra, "0") == 0)
         return;
     bound = runtime.replaceFunction(Pool32AFE0::kEntry, &handler<Pool32AFE0>) &&

@@ -3,6 +3,13 @@
 [general]
 input = "build/SLUS_213.86.elf"
 output = "build/recomp-out"
+# Guest RAM fast path (ramfast-1211): "fast" = $sp / $gp accesses without the special-address test (checked where
+# the register is written) and checked fast copies of leaf functions; "off" = every access as before. The build
+# follows the generated code (top CMakeLists.txt), so this line in the five recomp/*.toml files is the only switch.
+ram_fast = "fast"
+# No checked fast copy for these leaf functions (their bases point at the scratchpad / kseg3):
+# sub_001B1E28, sub_001B1F18 (scratchpad 0x70000034-0x700001F0), sub_0020C890 (a0 = 0xFFFFFFC0).
+ram_fast_no_fn_copy = [0x1B1E28, 0x1B1F18, 0x20C890]
 single_file_output = false
 output_worker_threads = 8
 # Function map (tools/funcmap.py; build.bat writes it): adds the functions only reached through pointers.

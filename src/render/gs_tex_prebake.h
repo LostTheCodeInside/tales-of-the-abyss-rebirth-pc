@@ -47,7 +47,7 @@ namespace toa::render
     std::string prebakeTag(const std::string &cvm);
     struct PrebakeOptions
     {
-        std::string iso;      // the game's disc image: the textures are read from its CVMs
+        std::string iso;      // the game's disc image (UTF-8): the textures are read from its CVMs
         std::string cache;    // the disk cache folder (the game's PS2X_NATIVE_TEX_CACHE)
         std::string weights;  // the network (.toaesr)
         uint64_t capBytes = 2048ull << 20u; // the cache's cap: pinned files stop there

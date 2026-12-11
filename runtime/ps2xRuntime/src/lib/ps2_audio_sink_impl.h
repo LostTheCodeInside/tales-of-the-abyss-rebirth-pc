@@ -94,6 +94,61 @@ namespace ps2_audio_sink
             Resampler resampler;
         };
 
+        // setSumLimiter(true): the rule of the SPU2's own limiter (runtime/ps2xIOP snd_post.h SpuLimiter: -0.3 dBFS
+        // ceiling, 1 ms look-ahead, ~60 ms release) on the device's float sum, for sources that join the SPU2's output
+        // after its limiter (the CRI music in real time). Off: the sum is only clamped, as before.
+        struct SumLimiter
+        {
+            static constexpr size_t kMaxLook = 256u;       // 1 ms up to 256 kHz
+            static constexpr float kCeiling = 31650.0f / 32768.0f;
+            std::array<float, kMaxLook> need{};
+            std::array<float, kMaxLook> hold{};
+            std::array<std::array<float, 2>, kMaxLook> delay{};
+            size_t look = 48u, pos = 0u;
+            uint32_t rate = 0u;
+            float release = 1.0f / 2880.0f;
+            float gain = 1.0f;
+            bool primed = false;
+
+            // The look-ahead (1 ms) and the release (~60 ms) in the device's frames; the state as new (unity gain).
+            void reset(uint32_t deviceRate)
+            {
+                rate = deviceRate;
+                look = std::clamp<size_t>(static_cast<size_t>(std::lround(deviceRate * 0.001)), 1u, kMaxLook);
+                release = deviceRate ? 1.0f / (0.06f * static_cast<float>(deviceRate)) : 1.0f / 2880.0f;
+                need.fill(1.0f);
+                hold.fill(1.0f);
+                pos = 0u;
+                gain = 1.0f;
+                primed = false;
+            }
+            void process(float &l, float &r)
+            {
+                if (!primed)
+                {
+                    // the delay line starts full of the first frame (no 1 ms dip to zero when the limiter comes on)
+                    for (size_t i = 0u; i < look; ++i)
+                        delay[i] = {l, r};
+                    primed = true;
+                }
+                const float peak = std::max(std::fabs(l), std::fabs(r));
+                need[pos] = peak > kCeiling ? kCeiling / peak : 1.0f;
+                float h = 1.0f;
+                for (size_t i = 0u; i < look; ++i)
+                    h = std::min(h, need[i]);
+                hold[pos] = h;
+                float sum = 0.0f;
+                for (size_t i = 0u; i < look; ++i)
+                    sum += hold[i];
+                const float target = sum / static_cast<float>(look);
+                gain = target < gain ? target : gain + (target - gain) * release;
+                delay[pos] = {l, r};
+                pos = (pos + 1u) % look;
+                l = delay[pos][0] * gain; // the frame look - 1 frames ago
+                r = delay[pos][1] * gain;
+            }
+        };
+
         struct State
         {
             ma_context context{};
@@ -103,6 +158,10 @@ namespace ps2_audio_sink
             std::mutex sourcesMutex; // held by the data callback while it pulls: removeSource() waits for it
             std::array<Source, 4> sources{};
             std::atomic<bool> mute{false};
+            std::atomic<bool> limit{false};
+            SumLimiter limiter;                 // callback thread only
+            std::atomic<uint64_t> overBefore{0u}, overAfter{0u};
+            std::atomic<float> peak{0.0f};
             std::vector<float> scratch = std::vector<float>(4096u * 2u);
             std::vector<float> scratchF = std::vector<float>(4096u * 2u);
             std::vector<int16_t> scratch16;
@@ -168,6 +227,34 @@ namespace ps2_audio_sink
                 }
                 if (any && !muted)
                 {
+                    // the sum's peak and its samples over 0 dBFS (clipped below without the limiter), before and after
+                    const bool limit = s.limit.load(std::memory_order_relaxed);
+                    if (!limit || s.limiter.rate != s.rate)
+                        s.limiter.reset(s.rate);
+                    uint64_t before = 0u, after = 0u;
+                    float peak = 0.0f;
+                    for (size_t f = 0u; f < static_cast<size_t>(n); ++f)
+                    {
+                        float &l = mix[f * 2u];
+                        float &r = mix[f * 2u + 1u];
+                        if (!std::isfinite(l)) // a source's NaN / inf never reaches the limiter or the int16 cast
+                            l = 0.0f;
+                        if (!std::isfinite(r))
+                            r = 0.0f;
+                        peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+                        before += (std::fabs(l) > 1.0f) + (std::fabs(r) > 1.0f);
+                        if (limit)
+                        {
+                            s.limiter.process(l, r);
+                            after += (std::fabs(l) > 1.0f) + (std::fabs(r) > 1.0f);
+                        }
+                    }
+                    if (before)
+                        s.overBefore.fetch_add(before, std::memory_order_relaxed);
+                    if (after)
+                        s.overAfter.fetch_add(after, std::memory_order_relaxed);
+                    if (peak > s.peak.load(std::memory_order_relaxed))
+                        s.peak.store(peak, std::memory_order_relaxed);
                     for (size_t i = 0u; i < static_cast<size_t>(n) * 2u; ++i)
                     {
                         const float v = std::clamp(mix[i], -1.0f, 1.0f);
@@ -177,6 +264,8 @@ namespace ps2_audio_sink
                             out16[static_cast<size_t>(done) * 2u + i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
                     }
                 }
+                else if (!any)
+                    s.limiter.reset(s.rate); // no source attached: the limiter starts as new with the next one
                 done += n;
             }
         }
@@ -409,4 +498,17 @@ namespace ps2_audio_sink
     }
 
     void setMute(bool mute) { state().mute.store(mute, std::memory_order_relaxed); }
+
+    void setSumLimiter(bool on) { state().limit.store(on, std::memory_order_relaxed); }
+
+    SumStats sumStats()
+    {
+        State &s = state();
+        SumStats r;
+        r.limiter = s.limit.load(std::memory_order_relaxed);
+        r.overBefore = s.overBefore.exchange(0u, std::memory_order_relaxed);
+        r.overAfter = s.overAfter.exchange(0u, std::memory_order_relaxed);
+        r.peak = s.peak.exchange(0.0f, std::memory_order_relaxed);
+        return r;
+    }
 }

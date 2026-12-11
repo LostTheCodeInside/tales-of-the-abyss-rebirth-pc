@@ -371,7 +371,7 @@ namespace toa::fmv
             std::ifstream in(m_config.image, std::ios::binary);
             if (!in)
             {
-                fail("cannot open " + m_config.image.string());
+                fail("cannot open " + std::string(reinterpret_cast<const char *>(m_config.image.u8string().c_str())));
             }
             else
             {

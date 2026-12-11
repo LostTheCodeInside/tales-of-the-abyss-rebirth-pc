@@ -2,6 +2,7 @@
 #include "update.h"
 
 #include "util.h"
+#include "../src/cheats_list.h" // the [Cheats] lists, shared with toa.exe
 
 #include <algorithm>
 #include <array>
@@ -201,6 +202,8 @@ namespace toa::config
             {"Audio", "Interp", "sinc16"},
             {"Audio", "AdxResample", "sinc"},
             {"Input", "ButtonIcons", "playstation"}, // button icons: playstation (the game's own) | auto (last device used) | xbox | keyboard
+            {"Cheats", "Builtin", ""}, // ids of cheats/builtin.pnach, comma separated (src/cheats.cpp; cheats-1211)
+            {"Cheats", "Files", ""},   // the player's .pnach files in <data folder>/cheats, ';' separated
             {"Launcher", "Theme", "system"},
             {"Launcher", "Resume", "0"},
             {"Launcher", "State", "quick.state"},
@@ -342,6 +345,8 @@ namespace toa::config
             return oneOf(value, {"gauss", "hermite", "sinc", "sinc8", "sinc16"});
         if (section == "Audio" && key == "AdxResample")
             return oneOf(value, {"sinc", "off", "linear"});
+        if (section == "Cheats" && (key == "Builtin" || key == "Files"))
+            return cheats::validCheatsValue(std::string(value)); // entries are checked one by one (src/cheats.cpp, the page)
         if (section == "Input" && key == "ButtonIcons")
             return oneOf(value, {"playstation", "auto", "xbox", "keyboard"});
         if (section == "Launcher")

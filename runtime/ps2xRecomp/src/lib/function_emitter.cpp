@@ -6,7 +6,10 @@
 #include "ps2recomp/recompiler_reporter.h"
 #include "ps2recomp/types.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
+#include <array>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -46,6 +49,24 @@ namespace ps2recomp
         } currentInstructions{cg};
         cg.m_currentInstructions = &instructions;
 
+        // ramfast-1210: the access classifier follows the emission order (labels, register writes, calls). Off: unused.
+        const bool ramFast = cg.m_ramFastMode != RamFastMode::Off;
+        struct RamFastScope
+        {
+            CodeGenerator &cg;
+            bool on;
+            ~RamFastScope()
+            {
+                if (on)
+                    cg.m_ramFast.endFunction();
+            }
+        } ramFastScope{cg, ramFast};
+        const bool ramFastFast = cg.m_ramFastMode == RamFastMode::Fast;
+        cg.m_ramFast.setFieldWrites(ramFastFast);
+        cg.m_ramFastFnRanges = {};
+        cg.m_ramFastFastCopy = false;
+        cg.m_ramFastZeroWindows.clear();
+
         if (useHeaders)
         {
             ss << "#include <stdexcept>\n";
@@ -77,8 +98,6 @@ namespace ps2recomp
         }
 
         const std::unordered_set<uint32_t> &internalTargets = analysisResult.entryPoints;
-        ConstantRegisterState constantRegisters;
-        GifDmaKickPlan gifDmaKickPlan{};
         ss << "// Function: " << function.name << "\n";
         ss << "// Address: 0x" << std::hex << function.start << " - 0x" << function.end << std::dec << "\n";
 
@@ -90,11 +109,10 @@ namespace ps2recomp
             sanitizedName = nameBuilder.str();
         }
 
-        ss << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
-        ss << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
-        ss << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
-        ss << "#endif\n";
-        ss << "\n";
+        // The entry: resume switch (or the unknown-entry report) and ctx->pc. Both copies of a ramfast B1 function have
+        // it, so a resume entry lands in the copy the guard chose.
+        auto emitEntry = [&](std::ostream &ss)
+        {
         if (!resumeTargets.empty())
         {
             ss << "    switch (ctx->pc) {\n";
@@ -119,7 +137,18 @@ namespace ps2recomp
         ss << "    ctx->pc = 0x" << std::hex << function.start << "u;\n"
            << std::dec;
         ss << "\n";
+        };
 
+        // The instructions. ramfast "fast" runs it twice for a B1 function: the checked copy (records the FN ranges),
+        // then the guarded fast copy; the text differs only in the FN accesses.
+        auto emitBody = [&](std::ostream &ss)
+        {
+        ConstantRegisterState constantRegisters;
+        GifDmaKickPlan gifDmaKickPlan{};
+        if (ramFast)
+        {
+            cg.m_ramFast.beginFunction(instructions);
+        }
         bool lastInstructionWasControlFlow = false;
 
         for (size_t i = 0; i < instructions.size(); ++i)
@@ -131,6 +160,8 @@ namespace ps2recomp
             {
                 constantRegisters.clear();
                 ss << "label_" << std::hex << inst.address << std::dec << ":\n";
+                if (ramFast)
+                    cg.m_ramFast.label();
             }
 
             if (cg.m_emitInstructionComments)
@@ -164,9 +195,24 @@ namespace ps2recomp
                         delaySlot = &syntheticDelaySlot;
                     }
 
+                    if (ramFastFast && RamFastClassifier::spGpCheckMask(inst) != 0u)
+                    {
+                        // A linking jump into $sp / $gp (jalr $sp / $gp): no place for the writer check.
+                        throw std::runtime_error("ram_fast = fast: a branch writes $sp or $gp");
+                    }
+                    // The branch's own effect (a call forgets every guard) comes before its delay slot, as in the
+                    // generated text the census reads: the branch comment precedes the delay slot's.
+                    if (ramFast)
+                        cg.m_ramFast.after(inst);
+                    const bool ramFastLikely = ramFast && RamFastClassifier::isLikelyBranch(inst);
+                    const std::array<bool, 32> ramFastBeforeDelay = ramFast ? cg.m_ramFast.guards() : std::array<bool, 32>{};
+                    const bool delaySlotIsLabel = hasDecodedDelaySlot && internalTargets.contains(delaySlot->address);
+
                     if (hasDecodedDelaySlot && internalTargets.contains(delaySlot->address))
                     {
                         ss << "label_" << std::hex << delaySlot->address << std::dec << ":\n";
+                        if (ramFast)
+                            cg.m_ramFast.label();
                     }
 
                     if (gifDmaKickPlan.valid &&
@@ -174,6 +220,11 @@ namespace ps2recomp
                         gifDmaKickPlan.branchIndex == i &&
                         hasDecodedDelaySlot)
                     {
+                        if (ramFastFast && RamFastClassifier::spGpCheckMask(*delaySlot) != 0u)
+                        {
+                            // The override replaces the delay slot's text, so the writer check would be lost.
+                            throw std::runtime_error("ram_fast = fast: a GIF DMA kick delay slot writes $sp or $gp");
+                        }
                         ss << cg.handleBranchDelaySlots(
                             inst,
                             *delaySlot,
@@ -189,6 +240,21 @@ namespace ps2recomp
 
                     if (hasDecodedDelaySlot)
                     {
+                        if (ramFast)
+                        {
+                            if (!ramFastLikely)
+                            {
+                                cg.m_ramFast.after(*delaySlot);
+                                // A call's delay slot runs before the callee, which may rewrite any register: the
+                                // return address is a resume label today anyway, this keeps it so if that changes.
+                                if (RamFastClassifier::isCall(inst))
+                                    cg.m_ramFast.label();
+                            }
+                            else if (delaySlotIsLabel)
+                                cg.m_ramFast.label(); // fall-through merges with a jump into the delay slot
+                            else
+                                cg.m_ramFast.setGuards(ramFastBeforeDelay); // the delay slot ran only if taken
+                        }
                         ++i; // Skip delay slot instruction (handled inside branch logic)
                     }
                     constantRegisters.clear();
@@ -204,6 +270,17 @@ namespace ps2recomp
                     {
                         const size_t slot = gifDmaKickPlan.slotFor(i);
                         emitGifDmaCapture(ss, gifDmaKickPlan, slot, "    ");
+                        if (ramFastFast)
+                        {
+                            // A captured instruction is not translated, so it gets the writer check here.
+                            const uint32_t check = RamFastClassifier::spGpCheckMask(inst);
+                            for (unsigned reg : {28u, 29u})
+                            {
+                                if ((check >> reg) & 1u)
+                                    ss << "    RAMFAST_CHECK_BASE(" << reg << ", 0x" << std::hex << inst.address << std::dec
+                                       << "u);\n";
+                            }
+                        }
 
                         if (gifDmaKickPlan.completesAt(i))
                         {
@@ -214,6 +291,8 @@ namespace ps2recomp
                         }
 
                         updateConstantRegisters(inst, constantRegisters);
+                        if (ramFast)
+                            cg.m_ramFast.after(inst);
                         continue;
                     }
 
@@ -228,6 +307,8 @@ namespace ps2recomp
                     ss << "\n";
 
                     updateConstantRegisters(inst, constantRegisters);
+                    if (ramFast)
+                        cg.m_ramFast.after(inst);
                 }
             }
             catch (const std::exception &e)
@@ -249,8 +330,92 @@ namespace ps2recomp
             ss << "    ctx->pc = 0x" << std::hex << function.end << "u;\n"
                << std::dec;
         }
+        };
 
+        auto emitHead = [&](std::ostream &out)
+        {
+            out << "void " << sanitizedName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+            out << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
+            out << "    PS_LOG_ENTRY(\"" << sanitizedName << "\");\n";
+            out << "#endif\n";
+            out << "\n";
+        };
+
+        if (!ramFastFast)
+        {
+            emitHead(ss);
+            emitEntry(ss);
+            emitBody(ss);
+            ss << "}\n";
+            return ss.str();
+        }
+
+        // ramfast-1210 stage 2, option B1. The checked copy first: it is today's code (plus option A) and records,
+        // per FN base register, the offset range of the FN accesses it emitted checked.
+        std::stringstream checkedBody;
+        emitBody(checkedBody);
+        const std::array<CodeGenerator::RamFastFnRange, 32> ranges = cg.m_ramFastFnRanges;
+        bool anyFn = false;
+        bool spanOk = true;
+        for (const auto &range : ranges)
+        {
+            anyFn = anyFn || range.used;
+            // Ps2RamfastRangeIsPlainRam needs span < 0x10000000 (16-bit offsets give at most 0x1000E).
+            if (range.used && static_cast<int64_t>(range.maxEnd) - range.minOffset >= 0x10000000ll)
+                spanOk = false;
+        }
+        if (anyFn && !spanOk && cg.m_reporter)
+            cg.m_reporter->warning("ram_fast", "B1 refused for " + function.name + ": FN offset span >= 0x10000000");
+        const bool b1 = anyFn && spanOk && !cg.m_ramFastNoFnCopy.contains(function.start);
+
+        std::string guard;
+        if (b1)
+        {
+            // FN bases are never written in the function (leaf, no write by the disassembly or the encoding), so the
+            // value the guard reads at the top is the value every FN access uses, from any entry (the resume switch
+            // sits after the guard, in both copies).
+            const std::string fastName = sanitizedName + "__ramfast_b1";
+            for (uint32_t reg = 0; reg < 32; ++reg)
+            {
+                const auto &range = ranges[reg];
+                if (!range.used)
+                    continue;
+                const uint32_t span = static_cast<uint32_t>(range.maxEnd - range.minOffset);
+                guard += fmt::format("{}Ps2RamfastRangeIsPlainRam(ADD32(GPR_U32(ctx, {}), {}), 0x{:X}u)",
+                                     guard.empty() ? "" : " &&\n        ", reg,
+                                     static_cast<uint32_t>(range.minOffset), span);
+            }
+            std::stringstream fastBody;
+            cg.m_ramFastFastCopy = true;
+            emitBody(fastBody);
+            cg.m_ramFastFastCopy = false;
+
+            ss << "// ramfast B1 fast copy: FN accesses unchecked; entered only through the guard in " << sanitizedName
+               << ".\n";
+            ss << "static void " << fastName << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
+            emitEntry(ss);
+            ss << fastBody.str();
+            ss << "}\n\n";
+            emitHead(ss);
+            ss << "    // ramfast B1 guard: every FN access of this function lies in one plain-RAM region\n";
+            ss << "    if (" << guard << ")\n";
+            ss << "    {\n";
+            ss << "        " << fastName << "(rdram, ctx, runtime);\n";
+            ss << "        return;\n";
+            ss << "    }\n";
+        }
+        else
+        {
+            emitHead(ss);
+        }
+        emitEntry(ss);
+        ss << checkedBody.str();
         ss << "}\n";
+        // Proven zero windows of $sp / $gp in this function: the run-time checks accept a zero value at these pcs only.
+        for (const auto &[reg, lo, hi] : cg.m_ramFastZeroWindows)
+        {
+            ss << fmt::format("RAMFAST_ZERO_WINDOW({}u, 0x{:X}u, 0x{:X}u);\n", reg, lo, hi);
+        }
         return ss.str();
     }
 }
