@@ -14,6 +14,7 @@
   <a href="#getting-started">Getting started</a> ·
   <a href="#questions">Questions</a> ·
   <a href="docs/PLAYING.md">Playing</a> ·
+  <a href="docs/ULTRAWIDE.md">Ultrawide</a> ·
   <a href="docs/BUILDING.md">Building</a> ·
   <a href="CHANGELOG.md">Changes</a>
 </p>

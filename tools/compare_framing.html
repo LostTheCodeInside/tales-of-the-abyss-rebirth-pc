@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Abyss · Display comparison</title>
+<style>
+* { box-sizing: border-box }
+body { width: min(94%, 1340px); margin: 4vh auto; background: #101820; color: #f4ecd9; font: 16px/1.5 system-ui }
+h1 { font: clamp(26px, 4vw, 42px) Georgia, serif; margin: 0 }
+p { color: #bdccd5 }
+form, footer { display: flex; align-items: center; flex-wrap: wrap; gap: 1em; margin: 1em 0 }
+label { display: grid; gap: .25em }
+input, select, button { font: inherit; accent-color: #f4d69b; max-width: 100% }
+button, select, input::file-selector-button { color: inherit; background: #203244; border: 1px solid #45617b; border-radius: 5px; padding: .45em .75em; cursor: pointer }
+button[aria-pressed=true] { background: #f4d69b; color: #101820 }
+section { display: grid; place-items: center; position: relative; background: black; aspect-ratio: 43/18; overflow: hidden }
+img { position: absolute; height: 100% }
+#guides { position: absolute; inset: 0 22.093%; border-inline: 1px dashed #ffe6a4 }
+footer label { display: block }
+output { color: #f4d69b }
+</style>
+<h1>Tales of the Abyss</h1>
+<p>Choose two raw PNG captures of the same scene. This preview fits each to a 3440 × 1440 screen.
+Use the movie setting for frames saved by the native player after it trims the black rows.
+Files stay on your device.</p>
+<form>
+  <label>Original 4:3 <input id="original" type="file" accept="image/png"></label>
+  <label>Ultrawide <input id="wide" type="file" accept="image/png"></label>
+  <label>Scene <select id="scene">
+    <option value="world">Gameplay or menu</option>
+    <option value="movie">Movie</option>
+  </select></label>
+</form>
+<section>
+  <span id="empty">Choose a capture to begin</span>
+  <img id="picture" hidden alt="">
+  <div id="guides" hidden></div>
+</section>
+<footer>
+  <button id="before">Original 4:3</button>
+  <button id="after">Ultrawide</button>
+  <label><input type="checkbox" id="toggle"> Show 4:3 guides</label>
+  <output id="size"></output>
+</footer>
+<script>
+const el = id => document.getElementById(id);
+const image = el('picture');
+const sources = {};
+let current = 'original';
+function fit() {
+  const movie = el('scene').value === 'movie';
+  const rows = image.naturalHeight * 512 / image.naturalWidth;
+  const ratio = movie ? (4/3) * 448 / rows : current === 'wide' ? 64/27 : 4/3;
+  const height = Math.min(1440, 3440 / ratio);
+  const width = ratio * height;
+  image.style.width = width / 3440 * 100 + '%';
+  image.style.height = height / 1440 * 100 + '%';
+  el('size').textContent = Math.round(width) + ' × ' + Math.round(height) + ' px';
+}
+image.onload = () => {
+  fit();
+  image.hidden = false;
+  el('empty').hidden = true;
+};
+image.onerror = () => {
+  el('empty').textContent = 'Cannot read this capture';
+  el('empty').hidden = false;
+};
+function show(id) {
+  current = id;
+  el('before').setAttribute('aria-pressed', id === 'original');
+  el('after').setAttribute('aria-pressed', id === 'wide');
+  image.hidden = true;
+  el('size').textContent = '';
+  el('empty').hidden = false;
+  el('empty').textContent = sources[id] ? 'Loading…' : 'Choose a capture for this view';
+  if (sources[id]) {
+    image.alt = el(id).files[0].name;
+    image.src = sources[id];
+  } else {
+    image.removeAttribute('src');
+  }
+}
+for (const id of ['original', 'wide']) {
+  el(id).onchange = () => {
+    if (sources[id]) URL.revokeObjectURL(sources[id]);
+    const file = el(id).files[0];
+    sources[id] = file && URL.createObjectURL(file);
+    show(id);
+  };
+}
+el('scene').onchange = () => { if (!image.hidden) fit(); };
+el('toggle').onchange = () => el('guides').hidden = !el('toggle').checked;
+el('before').onclick = () => show('original');
+el('after').onclick = () => show('wide');
+show('original');
+</script>
+</html>
