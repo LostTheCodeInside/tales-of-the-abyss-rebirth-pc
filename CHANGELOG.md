@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.7.0 - 2026-12-21
+
+### Added
+- Side-quest markers: the Port panel (F1) has a new Side quests tab, and a short note tells you when a side quest opens
+  or is about to close (Off / Missable only / All).
+- The Port panel also has new Audio and Game tabs: change the music, sound effect and voice volume while you play, and
+  turn Quick character switch, Title menu extras, Second artes page and Skip intro on or off (the last two from the next
+  start).
+- Battle subtitles: lines at the start of a fight, fonic arte chants, FOF changes, Mystic Artes, short talks and victory
+  lines now show their words on screen in English (#11, #15).
+
+### Changed
+- The autosave notice now shows every time you start the game with Autosave on, and closes by itself after two seconds.
+- Skip cutscenes: a skipped scene now reaches its end sooner, about one to one and a half seconds faster, so a skip
+  takes about two seconds instead of three.
+- With 60 FPS in towns and dungeons turned on, the game drops back to 30 FPS less often when a conversation starts or
+  ends.
+- With 60 FPS in towns and dungeons turned on, a short drop to 30 no longer looks choppy: in-between frames keep the
+  picture smooth.
+- Movies look sharper and cleaner: they are upscaled with Anime4K on the native renderer (Vulkan).
+- New Game+: Very Hard and Unknown can now be picked in the Config menu from the start, in a New Game+ started after
+  this update.
+- The native renderer (Vulkan) spends less CPU time building each picture, so busy places such as Grand Chokmah
+  keep a steadier frame rate at high FPS settings.
+- High frame rates (native renderer, Vulkan): far fewer in-between frames are dropped outside battles, so walking
+  around towns and fields looks smoother (up to 144 pictures per second on a 144 Hz screen), and each picture reaches
+  the screen sooner after your input. Battles run at the game's own 60 frames per second without in-between frames,
+  with less input delay than before.
+- In-between frames (high frame rates) cost less CPU and GPU: the wait before each one now sleeps instead of
+  spinning, and the window is no longer cleared to black when the picture fills it.
+
+### Fixed
+- With 60 FPS in towns and dungeons turned on, a short sound hiccup (seen with some USB headsets) no longer drops the
+  game to 30 for the rest of the map, and after a short slowdown it comes back to 60 within a few seconds (#20).
+- With 60 FPS in towns and dungeons turned on, a character no longer runs on the spot in some cutscenes (for example
+  Mieu's), which kept the scene from going on.
+- Continue after an autosave made at the start of a cutscene or battle no longer puts Luke in the wrong spot (for
+  example falling out of the map in Baticul) (#29).
+- The game no longer closes when an autosave happens right before the Behemoth battle in Inista Marsh, or right after
+  the Albiore's first flight scene (#25).
+- Saving and loading no longer fail or close the game when the game's folder has letters outside English in its
+  path (for example an accented Windows user name).
+- Skipping a movie (Start, or holding Triangle) no longer makes its last picture shrink to a small box with black
+  bars for a moment: it stays full screen until the game shows its own picture.
+- With 60 FPS in towns and dungeons on, the Albiore no longer flies, turns, speeds up and slows down twice as fast on
+  the world map.
+- Battle camera cuts (for example during Mystic Artes) no longer flash a picture without the caption, hit counter or
+  banner on the Vulkan renderer.
+- Launcher settings now take effect even when toa.ini has the same section twice (for example after editing it by
+  hand).
+- Skits (Select button) no longer look stretched on ultrawide screens: with Widescreen set to 21:9 or 32:9 they are
+  shown at 16:9 with black bars at the sides. Field, battles and menus keep the full wide view (#24).
+
 ## 0.6.1 - 2026-12-20
 
 ### Changed

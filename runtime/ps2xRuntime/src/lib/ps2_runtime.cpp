@@ -225,6 +225,7 @@ namespace ps2_host_display
 {
     std::atomic<float> displayAspect{4.0f / 3.0f};
     std::atomic<float> windowAspect{4.0f / 3.0f};
+    std::atomic<float> aspectCapValue{0.0f};
     std::atomic<bool> fitWindow{false};
     bool startMaximized = false;
     bool startFullscreen = false;
@@ -237,9 +238,21 @@ namespace ps2_host_display
 
     float aspect()
     {
-        return fitWindow.load(std::memory_order_relaxed)
-                   ? windowAspect.load(std::memory_order_relaxed)
-                   : displayAspect.load(std::memory_order_relaxed);
+        const float a = fitWindow.load(std::memory_order_relaxed)
+                            ? windowAspect.load(std::memory_order_relaxed)
+                            : displayAspect.load(std::memory_order_relaxed);
+        const float cap = aspectCapValue.load(std::memory_order_relaxed);
+        return cap > 0.0f && a > cap ? cap : a;
+    }
+
+    void setAspectCap(float cap)
+    {
+        aspectCapValue.store(cap > 0.0f ? cap : 0.0f, std::memory_order_relaxed);
+    }
+
+    float aspectCap()
+    {
+        return aspectCapValue.load(std::memory_order_relaxed);
     }
 
     void setFitWindow(bool enabled)

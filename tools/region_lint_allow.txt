@@ -97,9 +97,14 @@ src/widescreen.h 001BC650 USA handler layout, used only as lengths (layout check
 src/widescreen.h 001BC910 USA handler layout, used only as lengths (layout checked against TOA_A entries)
 src/widescreen.h 001BCBE0 USA handler layout, used only as lengths (layout checked against TOA_A entries)
 src/widescreen.h 001BCE98 USA handler layout, used only as lengths (layout checked against TOA_A entries)
+src/widescreen.h 01FFFFFF 32 MB EE RAM mask of a guest pointer, same in both releases
 src/wm_music.cpp 01FFFFFF KSEG mask of a guest pointer, not an address
 src/cutscene_skip.cpp 01FFFFFF KSEG mask of a guest pointer, not an address
 src/overlay/panel_raster.cpp * sRGB colour constants of the Port panel (hex(0xRRGGBB)), not addresses
+src/overlay/port_overlay.cpp 00F0AA5A side-quest status colour of the Side quests tab (RGB), not an address
+src/overlay/port_overlay.cpp 00DCC878 side-quest status colour of the Side quests tab (RGB), not an address
+src/overlay/port_overlay.cpp 00AAC8AA side-quest status colour of the Side quests tab (RGB), not an address
+src/overlay/port_overlay.cpp 008C8C8C side-quest status colour of the Side quests tab (RGB), not an address
 src/undub_talk.cpp * USA undub talk copy (SLUS_213.86 word, USA function); not compiled into toa_jp (HEADER_FILE_ONLY, undub_talk_jp.cpp)
 src/undub_talk.cpp sub_00244550 USA talk command, no JP alias needed: file not compiled into toa_jp
 src/autosave.cpp 01FFFFFF RAM mask
@@ -115,9 +120,15 @@ src/title_menu.cpp sub_002B1240 USA file, no JP alias needed: not compiled into 
 src/title_menu.cpp sub_002B13D0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
 src/title_menu.cpp sub_002B1380 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
 src/title_menu.cpp sub_003A90F0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
+src/title_menu.cpp sub_0037D090 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
 src/mult_cheats.cpp * USA battle multipliers (issue 4); not compiled into toa_jp (HEADER_FILE_ONLY, mult_cheats_jp.cpp)
 src/mult_cheats.cpp sub_002301B0 USA Grade add, no JP alias needed: file not compiled into toa_jp
 src/mult_cheats.cpp sub_00289C40 USA arte use count, no JP alias needed: file not compiled into toa_jp
 src/mult_cheats.cpp sub_002BB140 USA enemy contact test, no JP alias needed: file not compiled into toa_jp
 src/extra_artes.cpp * USA extra artes wrappers (issue 12); not compiled into toa_jp (HEADER_FILE_ONLY, extra_artes_jp.cpp)
 src/l2_switch.cpp * USA L2 + D-pad switch; not compiled into toa_jp (HEADER_FILE_ONLY, l2_switch_jp.cpp)
+src/battle_subs.cpp * USA battle subtitles; not compiled into toa_jp (HEADER_FILE_ONLY, battle_subs_jp.cpp)
+src/battle_subs.cpp sub_002D96B0 USA battle voice start, no JP alias needed: file not compiled into toa_jp
+src/battle_subs.cpp sub_002A6500 USA window lookup, no JP alias needed: file not compiled into toa_jp
+src/battle_subs.cpp sub_002A4680 USA window text state, no JP alias needed: file not compiled into toa_jp
+src/side_quests.cpp * USA side-quest marker reader (sq-markers-070); not compiled into toa_jp (HEADER_FILE_ONLY, side_quests_jp.cpp)

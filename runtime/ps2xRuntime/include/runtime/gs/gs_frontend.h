@@ -306,6 +306,11 @@ private:
 
     static constexpr int kMaxVerts = 6;
     GSVertex m_vtxQueue[kMaxVerts];
+    // gscost-1219 lever 1: a vertex-only PACKED tag's primitives, gathered by vertexKick and sent in one SubmitSpan.
+    bool m_spanOn = false;
+    std::vector<GSVertex> m_spanVerts;
+    uint32_t m_spanPrims = 0;
+    GSPrimitiveBatch m_spanBatch{}; // the tag's state; vertices of the current primitive (display-source rule)
     int m_vtxCount = 0;
     int m_vtxIndex = 0;
 

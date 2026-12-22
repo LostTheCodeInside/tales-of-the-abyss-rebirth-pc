@@ -94,6 +94,10 @@ public:
     // Runs job on the active back end's GS thread and waits for it (through the queue, after everything enqueued before
     // it). For the main thread while the EE is held (overlay-1212 re-presents); false when no threaded back end is alive.
     static bool RunOnActiveWorker(const std::function<void(GSRasterBackend &)> &job);
+    // play-hang-1221: the same without the wait: the main thread owns the window and must keep pumping its messages while the EE is
+    // held (a GS or show thread that needs the window's thread would never end otherwise). At most one job is out: false while the
+    // last one has not run yet (or when no threaded back end is alive); the caller tries again later. Main thread only.
+    static bool PostToActiveWorker(std::function<void(GSRasterBackend &)> job);
 
     // PS2X_GS_PACKET_LOCK=1 (gif-lock-1123, default off): while one of these lives, the thread that made it holds the
     // producer mutex of `backend` (when that is the threaded back end the knob was read for), so the ops it enqueues
@@ -197,6 +201,9 @@ private:
     class GSPcsx2Backend *m_pcsx2 = nullptr; // m_inner when it is PCSX2's GS (PS2X_FRAME_TIMES vsync_age_ms)
     std::atomic<uint64_t> m_vsyncsQueued{0u};      // vsync ops enqueued (game thread)
     uint64_t m_vsyncsDone = 0u;                      // vsync ops executed (GS thread; PS2X_FRAME_RATE's wait probe)
+    std::function<void(GSRasterBackend &)> m_postedJob; // PostToActiveWorker: written by the main thread while m_postedOut is false
+    std::function<void()> m_postedRelay;                // what Op::Call runs (set once)
+    std::atomic<bool> m_postedOut{false};
     mutable std::atomic<uint32_t> m_syncWaiters{0u}; // game thread calls waiting for the GS thread (RunOnWorker)
     std::atomic<bool> m_producerWaiting{false};      // the game thread waits for room in the queue
     // The inner back end presents on the host window (AttachPresentWindow): Present enqueues and returns; at most one

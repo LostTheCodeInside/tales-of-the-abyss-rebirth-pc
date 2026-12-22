@@ -62,15 +62,36 @@ if [ "$run" = 1 ]; then
                 print r
             }'
     }
-    mkdir -p "$ROOT/build/remote"
+    mkdir -p "$ROOT/build/remote/waiting"
+    # 12-19 FIFO: every waiter (this script and gamehost.py) leaves build/remote/waiting/<pid>; only the oldest live
+    # waiter (file mtime, ns) may take a slot, so a chain that ends one job and starts the next at once no longer jumps
+    # the queue. A waiter whose process is gone is removed by whoever sees it.
+    waitf="$ROOT/build/remote/waiting/$$"
+    printf '%s %s %s\n' "$$" "$(date '+%Y-%m-%d %H:%M:%S')" "$label" > "$waitf" 2>/dev/null || waitf=""
+    trap '[ -n "$waitf" ] && rm -f "$waitf"' EXIT
+    trap 'exit 130' INT TERM HUP
+    my_turn() {
+        [ -n "$waitf" ] || return 0
+        for w in $(ls -1tr "$ROOT/build/remote/waiting" 2>/dev/null); do
+            case "$w" in *[!0-9]*) continue ;; esac
+            if [ "$w" = "$$" ]; then return 0; fi
+            if kill -0 "$w" 2>/dev/null; then return 1; fi
+            rm -f "$ROOT/build/remote/waiting/$w"
+        done
+        return 0
+    }
     waited=0
     while :; do
         n=0
+        if ! my_turn; then n=$slots; fi
         while [ "$n" -lt "$slots" ]; do
             slot="$ROOT/build/remote/run-slot-$n.lock"
             exec 8<>"$slot"
             if flock -n 8; then
                 printf '%s %s %s\n' "$$" "$(date '+%Y-%m-%d %H:%M:%S')" "$label" > "$slot"
+                [ -n "$waitf" ] && rm -f "$waitf"
+                waitf=""
+                trap - EXIT INT TERM HUP  # holding the slot: signals behave as before the FIFO
                 waited=0
                 while why=$(host_busy) && [ -n "$why" ]; do
                     if [ "$waited" -ge "$wait_max" ]; then

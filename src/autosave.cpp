@@ -1,4 +1,6 @@
 #include "autosave.h"
+#include "l2_switch.h"
+#include "render/warp_show_link.h"
 
 #include "runtime/ps2_save_state.h"
 #include "ps2_runtime_macros.h"
@@ -38,11 +40,17 @@ namespace
         Off,
         On,
         Log,
+        Pending, // off; a live "on" from the panel waits for the next map change
     };
+
+    // The mode in force (read by autosave_card on its own thread too). One atomic for the live switch as well, so a
+    // panel "off" and the EE taking a pending "on" can never cross (compare-exchange): autosave never starts in the
+    // middle of a map (sq-markers-070 Game tab).
+    std::atomic<Mode> g_mode{Mode::Off};
+    bool active(Mode m) { return m == Mode::On || m == Mode::Log; }
 
     struct State
     {
-        Mode mode = Mode::Off;
         uint32_t lastMap = 0xFFFFFFFFu; // last real map or the title
         bool armed = false;             // a map change waits for its settle
         uint32_t settle = 0u;           // play time of free control so far, in vblanks
@@ -95,8 +103,11 @@ namespace
 
     void tick(uint64_t field, const uint8_t *rdram)
     {
+        toa::l2_switch::fieldTick(rdram); // the runtime has one field hook: the L2 switch's battle-start latch rides here
         const uint32_t game = load32(rdram, kGamePtr);
         const uint32_t play = game != 0u ? load32(rdram, game + 0x3B8u) : 0u;
+        // blk60-1220: battle (mode 8) for the frame-rate wrapper's battle lock (no in-betweens in battle)
+        toa::render::gameInBattle().store(game != 0u && (load32(rdram, game + 0x3ACu) & 0xFFFu) == 8u, std::memory_order_relaxed);
         // A state load moves play time and the map: start over (no autosave right after the player loaded one).
         const uint32_t loads = ps2x::savestate::loadCount();
         if (loads != g.loadSeen)
@@ -112,6 +123,27 @@ namespace
         }
 
         const uint32_t map = load32(rdram, kCurMap);
+        Mode mode = g_mode.load(std::memory_order_acquire);
+        if (!active(mode))
+        {
+            // Off: only follow the map. A live "on" takes effect at a change from one real map to another, and that
+            // change arms the first save as any map change does.
+            Mode pending = Mode::Pending;
+            if (mode == Mode::Pending && realMap(map) && map != g.lastMap && realMap(g.lastMap) &&
+                g_mode.compare_exchange_strong(pending, Mode::On, std::memory_order_acq_rel))
+            {
+                mode = Mode::On;
+                std::fprintf(stderr, "[autosave] live: on from this map change (map %u -> %u)\n", g.lastMap, map);
+            }
+            else
+            {
+                if (map == kTitleMap || realMap(map))
+                    g.lastMap = map;
+                g.armed = false;
+                g.settle = 0u;
+                return;
+            }
+        }
         if (map == kTitleMap)
         {
             g.armed = false; // another game starts from here
@@ -122,7 +154,7 @@ namespace
             // From one real map to another. The ids in between (0xFFFFFF while the world map and a field map change over,
             // 649 for a scripted battle) are no maps: the next real one is compared with the one before them.
             const bool real = realMap(g.lastMap);
-            if (g.mode == Mode::Log)
+            if (mode == Mode::Log)
                 std::fprintf(stderr, "[autosave] map %u -> %u%s\n", g.lastMap, map, real ? " (armed)" : "");
             g.armed = g.armed || real;
             g.lastMap = map;
@@ -172,7 +204,7 @@ void eventSaved()
 
 void askAgain()
 {
-    if (g.mode == Mode::Off)
+    if (!active(g_mode.load(std::memory_order_acquire)))
         return;
     g.armed = true;
     g.settle = 0u;
@@ -181,32 +213,51 @@ void askAgain()
 
 void install(const std::string &setting)
 {
+    Mode mode = Mode::On;
     if (setting == "0" || setting == "off")
-        g.mode = Mode::Off;
+        mode = Mode::Off;
     else if (setting == "log")
-        g.mode = Mode::Log;
-    else
-    {
-        if (!setting.empty() && setting != "1" && setting != "on")
-            std::fprintf(stderr, "[autosave] Autosave=%s is not on or off: on\n", setting.c_str());
-        g.mode = Mode::On;
-    }
-    if (g.mode == Mode::Off)
+        mode = Mode::Log;
+    else if (!setting.empty() && setting != "1" && setting != "on")
+        std::fprintf(stderr, "[autosave] Autosave=%s is not on or off: on\n", setting.c_str());
+    g_mode.store(mode, std::memory_order_release);
+    // Bound also when off: the panel can turn it on for the next map change (the tick only follows the map while off).
+    ps2x::savestate::registerFieldHook(&tick);
+    // the save icon while the card write runs (the runtime's icon also covers its own state writes, F5)
+    ps2x::savestate::setIconSource(&writing);
+    if (mode == Mode::Off)
     {
         std::fprintf(stderr, "[autosave] off\n");
         return;
     }
-    ps2x::savestate::registerFieldHook(&tick);
-    // the save icon while the card write runs (the runtime's icon also covers its own state writes, F5)
-    ps2x::savestate::setIconSource(&writing);
     std::fprintf(stderr, "[autosave] on: after a map change and %u s of free control (at most one per %u s of play), and at the start of an event\n",
                  kSettleVblanks / 60u, kMinGapVblanks / 60u);
 }
 
 bool enabled()
 {
-    return g.mode != Mode::Off;
+    return active(g_mode.load(std::memory_order_acquire));
 }
+
+void setLive(bool on)
+{
+    if (!on)
+    {
+        // off at once: nothing new starts (a card write already running finishes, as at a close of the game list)
+        const Mode was = g_mode.exchange(Mode::Off, std::memory_order_acq_rel);
+        std::fprintf(stderr, "[autosave] live: off%s\n", active(was) ? "" : was == Mode::Pending ? " (the waiting on is dropped)" : " (was off)");
+        return;
+    }
+    Mode off = Mode::Off;
+    if (!g_mode.compare_exchange_strong(off, Mode::Pending, std::memory_order_acq_rel))
+    {
+        std::fprintf(stderr, "[autosave] live: on (%s)\n", off == Mode::Pending ? "already waiting for the next map change" : "was on");
+        return;
+    }
+    std::fprintf(stderr, "[autosave] live: on from the next map change\n");
+}
+
+bool livePending() { return g_mode.load(std::memory_order_acquire) == Mode::Pending; }
 
 void setWriter(const Writer &writer)
 {

@@ -2,6 +2,7 @@
 #include "runtime/ps2_hold.h"
 #include "runtime/ps2_fast_forward.h"
 #include "field60_rules.h"
+#include "field60_talk.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -11,6 +12,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 #include "render/native_frame_timing.h"
 #include "render/thread_cpu.h"
+#include "render/warp_show_link.h"
 
 #include <algorithm>
 #include <array>
@@ -136,7 +138,8 @@ namespace
     // l27 transients: the first kEntrySettle field frames after a map entry or a load do not count toward the 30-tick
     // window (the load's own work); the first kStepSettle frames after a step up are judged only by a hard rule (3 frames
     // in a row over twice the late limit: a real stall), and teach nothing.
-    constexpr int kEntrySettle = 60, kStepSettle = 30;
+    constexpr int kEntrySettle = 20, kStepSettle = 30;
+    static_assert(rules::kSceneGap == kStepSettle + 2 * 60, "field60_talk.h: kSceneGap = the step settle + two full windows");
     int g_entrySettle = 0, g_stepSettle = 0, g_settleConsec = 0;
     double g_stepCpuR = 1.0; // the CPU ratio the current 60 run stepped up with
     // The calling (EE) thread's CPU time in ms: the hold's EE work per tick at 30 is the CPU time over the window / ticks
@@ -188,7 +191,6 @@ namespace
     double g_holdJoin0 = 0.0, g_holdJoinMs = 0.0; // l29: IOP join wait over the 30-tick window (an unseen map's join estimate)
     Clock::time_point g_warmUntil{}; // l29: the warm-up after a state load / map entry ends here (field60_rules.h)
     rules::Visit g_visit;             // l30: this map visit's warm-up counters
-    constexpr double kWarmRetryS = 5.0; // l29: the hold after a warm-up fall-back
     double g_holdCpu0 = 0.0;   // thread CPU ms at the hold window's start
     double g_winCpu0 = 0.0;    // thread CPU ms at the 60-tick window's start
     double g_winJoin0 = 0.0;   // l26: IOP join wait at the window's start
@@ -281,7 +283,7 @@ namespace
     double g_holdS = 15.0;
     // Calmer policy (PC run 1: 7 switches in 70 s): first hold 15 s, doubling up to 120 s; the second fall-back on one
     // map parks it (relock-1217, field60_rules.h): the next try comes after 60 s, then twice as long after each failed one.
-    constexpr double kHoldFirst = 15.0, kHoldMax = 120.0;
+    constexpr double kHoldFirst = rules::kQuickS; // f60-flower: was 15 s, doubling up to 120 s (rules::quickNext now)
     constexpr int kFallsPerMap = 2;
     uint32_t g_map = 0xFFFFFFFFu;
     int g_mapFalls = 0;
@@ -306,7 +308,7 @@ namespace
             return {};
         return {true, static_cast<double>(g.flightNs.load(std::memory_order_relaxed)) / 1e6, static_cast<double>(g.presentNs.load(std::memory_order_relaxed)) / 1e6};
     }
-    GpuMs g_holdGpu0{}, g_tryGpu0{};
+    GpuMs g_holdGpu0{}, g_tryGpu0{}, g_winGpu0{}; // g_winGpu0: f60-flower, the guard window's start
     double g_roomMax = rules::kRoomMax; // PS2X_FIELD_60_TRY_ROOM=<share> (test): the room limit of a try
     // A try's record, from its step up to its end (a fall-back) or its last strict window.
     Clock::time_point g_tryAt{};
@@ -356,12 +358,13 @@ namespace
         g_tryAt = {};
     }
     // A fall that parks the map: the time of the next try; three in a session keep it for the next one.
-    void park(uint32_t map, Clock::time_point now)
+    void park(uint32_t map, Clock::time_point now, bool soon)
     {
         if (!parkOf(map))
             g_parks[map] = rules::Park{};
         rules::Park &p = g_parks[map];
-        const bool keep = rules::parkFall(p, seconds(now), gpuMs().known);
+        const bool keep = rules::parkFall(p, seconds(now), gpuMs().known, soon);
+        rules::parkAtLeast(p, seconds(now), g_holdS); // a plain hold's backoff carries into the park
         if (keep)
             learn::lock(g_learn, map);
         g_calmWindows = 0;
@@ -489,6 +492,7 @@ namespace
     bool g_guardAudio = true;
     bool g_audArmed = false;            // a window's audio is judged only after one whole window at 60 (not across a load)
     ps2_audio::HealthSnapshot g_aud0{}; // the audio totals at the current window's start
+    int g_audUnder = 0;                 // f60-flower: underruns in the last judged window
     constexpr uint64_t kSteerMax = 2400u; // 50 ms of pitched-down frames in a window
     constexpr double kAudioSpeedMin = 0.97;
     uint64_t g_audioFalls = 0u;
@@ -539,9 +543,11 @@ namespace
         g_aud0 = h;
         const bool armed = g_audArmed;
         g_audArmed = true;
+        g_audUnder = 0;
         if (!g_guardAudio || !armed)
             return {};
         char why[160];
+        g_audUnder = static_cast<int>(std::min<uint64_t>(h.underruns - a.underruns, 1000u));
         if (h.underruns > a.underruns)
             std::snprintf(why, sizeof why, "%llu underrun(s)", static_cast<unsigned long long>(h.underruns - a.underruns));
         else if (h.stretchStarts > a.stretchStarts)
@@ -559,11 +565,18 @@ namespace
     bool guardDecide(bool field, uint32_t map);
     bool guardTick(bool field, uint32_t map, bool hold)
     {
+        // f60-talk-1219 (issue 20, field60_talk.h): read every frame, so the held / skip branches below keep the baseline
+        static rules::SceneEdge sceneEdge;
+        const bool sceneChanged = rules::sceneEdge(sceneEdge, field, g_scene);
         if (field && hold)
         {
             // GitHub #23 (rules::hold30): a scripted scene that needs 30 runs at 30 with no guard window, try or
             // lesson; the guard's next field frame after it counts as a new visit (the gap re-arms the warm-up).
             tryDropped(); // a try that ran into the scene: no result
+            g_sumMs = 0.0; // f60-flower: the open window starts again after the scene (its GPU / CPU start would span it)
+            g_waitSumMs = 0.0;
+            g_count = 0;
+            g_late = 0;
             g_prevAllow = false;
             g_leftAt60 = false;
             return false;
@@ -613,6 +626,28 @@ namespace
                 g_entrySettle = kEntrySettle;
             g_prevAllow = false;
             return false;
+        }
+        if (rules::sceneSettles(sceneEdge, sceneChanged, field && map == g_map && ps2x::savestate::loadCount() == g_guardLoads && !g_fallback && g_prevAllow))
+        {
+            // f60-talk-1219: a dialogue / scene starts or ends at 60: settle as after a step up (only a stall falls) and start
+            // the open window again, as the skip branch above does. The field stays at 60, so what runs across the edge stays
+            // The slow-frame run (a stall over the edge is a stall: the settle's run goes on from the
+            // open window's run, which starts again with each window as before; at a window's or a settle's last frame it is 0),
+            // a forced try's late frames (on through the settle, as after a step up; its double frames start with the next
+            // window, as after a step up), and the late-window history (a slow dialogue is judged by the windows after the
+            // settle). Not on a map change or a state load frame: the entry takes that frame, the gap stays.
+            if (g_stepSettle <= 0)
+                g_settleConsec = g_count > 0 ? g_consec : 0;
+            g_sumMs = 0.0;
+            g_waitSumMs = 0.0;
+            g_count = 0;
+            if (!g_forced)
+            {
+                g_late = 0;
+                g_hitches = 0;
+            }
+            g_stepSettle = kStepSettle;
+            std::fprintf(stderr, "[field60] guard: talk/scene %s at 60 (map %u): settle %d frames, open window restarted\n", g_scene ? "starts" : "ends", map, kStepSettle);
         }
         g_prevAllow = guardDecide(field, map);
         if (field)
@@ -738,7 +773,7 @@ namespace
         if (g_fallback)
         {
             // The forced try's calm windows, next to the windows of the prediction: 60 field frames at 30 each.
-            if (!field || !had || ms > 1000.0 || g_scene || g_entrySettle > 0)
+            if (!field || !had || ms > 1000.0 || g_entrySettle > 0) // f60-flower: a scene no longer stops the forced try's calm windows
                 g_calm30 = {};
             else
             {
@@ -752,7 +787,7 @@ namespace
                 }
             }
         }
-        if (g_fallback && parked && g_scene && (waits || (parked->kept && !parked->held)))
+        if (g_fallback && parked && rules::sceneStopsTry(g_scene, waits, *parked)) // f60-flower: never now (kSceneStopsTry)
         {
             g_holdN = 0; // an event, a dialogue or the map's intro: no try, its windows do not count
             g_holdWorkMs = 0.0;
@@ -786,6 +821,7 @@ namespace
                 g_settleConsec = 0;
                 g_lateHist = 0u;
                 g_fastAt = now;
+                g_retryAt = now; // f60-flower: a fall soon after this step up backs off too
                 if (parked && !parked->held && g_entryKind != rules::Entry::Resume)
                     tryStarts(now, parked, true);
                 std::fprintf(stderr, "[field60] guard: fast entry at 60 (map %u, %s, EE need at 60 %.2f ms, under %.1f), %.2f s after the entry%s\n", map,
@@ -863,7 +899,7 @@ namespace
                     std::fprintf(stderr, "[field60] guard: try waits (map %u, %d of 60 frames over %.0f ms at 30, GPU share %.2f + present %.2f%s)\n", map, g_holdLate,
                                  rules::kCalm30Ms, g_gpuFlight, g_gpuPresent, room ? "" : ": no room for 60");
                 }
-                if (!force && (now < g_holdUntil || g_calmWindows < rules::kTryCalm))
+                if (!force && (now < g_holdUntil || g_calmWindows < rules::kQuickCalm)) // f60-flower: one calm window (was kTryCalm)
                 {
                     g_holdN = 0; // the next window
                     g_holdWorkMs = 0.0;
@@ -968,6 +1004,7 @@ namespace
             if (g_entry)
             {
                 g_entry = false;
+                g_retryAt = now; // f60-flower: a fall soon after this step up backs off too
                 std::fprintf(stderr, "[field60] guard: entry steps up to 60 (map %u, EE work at 30 %.2f ms per tick, under %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out), %s, %.2f s after the entry%s\n", map, holdWork,
                              limit, ranAt60 ? "known map" : "probe", cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin, entryName(),
                              std::chrono::duration<double>(now - g_enterAt).count(), g_soundText);
@@ -1008,6 +1045,7 @@ namespace
                 g_fallback = true;
                 g_holdWorkMs = 0.0;
                 g_holdN = 0;
+                g_holdS = rules::quickNext(g_holdS, true); // f60-flower: right after a step up = soon, so a settle loop backs off
                 g_holdUntil = now + std::chrono::milliseconds(static_cast<int64_t>(g_holdS * 1000.0));
                 ++g_falls;
                 std::fprintf(stderr, "[field60] guard: fall back to 30 (settle: %d frames in a row over %.1f ms right after the step up; teaches nothing), hold %d s, fall-back #%llu\n",
@@ -1018,7 +1056,7 @@ namespace
                 else if (parked)
                 {
                     tryEnded(map, now, false);
-                    park(map, now);
+                    park(map, now, true);
                     learnSave();
                 }
                 return false;
@@ -1035,6 +1073,7 @@ namespace
         {
             g_winCpu0 = eeWorkMs();
             g_winJoin0 = joinWaitMs();
+            g_winGpu0 = gpuMs();
             g_consec = 0;
             g_hitches = 0;
         }
@@ -1080,7 +1119,10 @@ namespace
         win.audio = !audio.empty();
         win.warm = now < g_warmUntil;
         win.underrun = audio.find("underrun") != std::string::npos;
+        win.underruns = win.underrun ? g_audUnder : 0;
         win.speed = ps2_audio::health().speed;
+        if (const GpuMs gpu = gpuMs(); gpu.known && g_winGpu0.known)
+            win.gpu = (gpu.flight - g_winGpu0.flight + gpu.present - g_winGpu0.present) / (frames > 1 ? frames - 1 : 1); // the start is read after the window's first frame
         rules::Verdict verdict = rules::judge(g_lateHist, win, g_visit);
         const bool underrun = g_strict > 0 && g_guardAudio && ps2_audio::health().underruns > g_tryUnder;
         if (underrun && audio.empty())
@@ -1138,16 +1180,17 @@ namespace
                 std::fprintf(stderr, "[field60] guard: warm-up window ignored (%d of %d frames over %.1f ms, mean %.2f ms; EE need %.2f = CPU %.2f + IOP join %.2f%s%s)\n",
                              late, frames, g_limitMs, mean, need, cpu60, join60, audio.empty() ? "" : "; audio: ", audio.c_str());
             else
-                std::fprintf(stderr, "[field60] guard: late window ignored (%d of %d frames over %.1f ms, mean %.2f ms; EE need %.2f = CPU %.2f + IOP join %.2f; %d of the last %d windows late)\n",
-                             late, frames, g_limitMs, mean, need, cpu60, join60, lateRecent, rules::kSustainSpan);
+                std::fprintf(stderr, "[field60] guard: late window ignored (%d of %d frames over %.1f ms, mean %.2f ms; EE need %.2f = CPU %.2f + IOP join %.2f; %d of the last %d windows late%s%s)\n",
+                             late, frames, g_limitMs, mean, need, cpu60, join60, lateRecent, rules::kSustainSpan,
+                             audio.empty() ? "" : "; on time, audio: ", audio.c_str());
             return true; // neither good nor a fall-back: teaches nothing
         }
         if (verdict.kind == rules::Kind::Good && win.warm)
             return true; // l29: a good warm-up window teaches nothing either (its CPU is not the map's)
         if (verdict.kind == rules::Kind::Good)
         {
-            if (g_retryAt != Clock::time_point{} && now - g_retryAt > std::chrono::seconds(60))
-                g_holdS = kHoldFirst; // stable for a minute: the next fall-back starts from the first hold again
+            if (g_retryAt != Clock::time_point{} && now - g_retryAt > std::chrono::duration<double>(rules::kSoonS))
+                g_holdS = kHoldFirst; // f60-flower: calm for kSoonS (was a minute): the next fall-back starts from the first hold again
             // A good 60 window: the measured CPU ratio, the map's IOP join, and the ratio decays toward the real need.
             if (g_stepPred > 0.5 && !g_forced) // a forced try: only once it held (forcedHeld)
             {
@@ -1161,9 +1204,11 @@ namespace
             }
             return true;
         }
-        const bool soon = g_retryAt != Clock::time_point{} && now - g_retryAt < std::chrono::seconds(60);
-        g_holdS = verdict.why == rules::Why::WarmUnderrun ? kWarmRetryS // l29: a short hold; the retry still needs a prediction under the limit
-                  : soon ? (g_holdS * 2.0 > kHoldMax ? kHoldMax : g_holdS * 2.0) : kHoldFirst;
+        // f60-flower quick retry: kQuickS after a fall-back, doubled (up to kQuickMaxS) when it falls within kSoonS of the
+        // last step up (was 15 s / 60 s / 120 s, and 5 s after a warm-up underrun); the retry still needs a calm window and a
+        // prediction under the limit.
+        const bool soon = g_retryAt != Clock::time_point{} && now - g_retryAt < std::chrono::duration<double>(rules::kSoonS);
+        g_holdS = rules::quickNext(g_holdS, soon);
         const bool eeStage = verdict.eeStage;
         // A confirmed fall-back (sustained or with a consequence, not a stall) counts toward the map's lock; one for the
         // EE (its need over the frame) teaches the ratio by at most a capped step (field60_learn.h).
@@ -1209,7 +1254,7 @@ namespace
         else if (parks)
         {
             tryEnded(map, now, false);
-            park(map, now);
+            park(map, now, soon);
         }
         learnSave();
         return false;
@@ -1536,7 +1581,12 @@ namespace
             g_scene = fm != 0u && (load32(rdram, fm + 0x264u) != 0u || (load32(rdram, fm + 8u) & 1u) != 0u);
             const uint32_t map = load32(rdram, kCurrentMap);
             const uint32_t vars = load32(rdram, kVarTable);
-            const bool hold = field && vars != 0u && rules::hold30(map, load32(rdram, vars + kStoryVar * 8u + 4u));
+            static const bool holdScenes = []
+            {
+                const char *v = std::getenv("PS2X_FIELD_60_HOLD30"); // =0 (tests): the listed scenes run at 60 too
+                return !v || std::string_view(v) != "0";
+            }();
+            const bool hold = field && holdScenes && vars != 0u && rules::hold30(map, load32(rdram, vars + kStoryVar * 8u + 4u));
             static bool held = false;
             if (hold != held)
             {
@@ -1645,7 +1695,11 @@ namespace
         g_active.store(active, std::memory_order_relaxed);
         g_ownTick = active && (remapped || (gameMode(rdram) == 9u && g_ownN.load(std::memory_order_relaxed)));
         if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
+        {
+            if (g_level != 0)
+                toa::render::fieldAt30Ticks().store(field && !active, std::memory_order_relaxed);
             g_restTick = !g_restTick; // the frame's own call only: the field may set the timing a second time in a tick
+        }
         if (g_level != 0 && sys != 0u)
         {
             uint8_t &unit = rdram[(sys + kEffectUnit) & kRamMask];
@@ -1732,20 +1786,25 @@ namespace
     // World map (FIELD overlay field_sub_00685FF0): each tick the party moves by the stick velocity turned by the
     // camera yaw in sub 0x6BC100 (called from 0x6885DC), then the result is added to the party position (M+0x5C8 /
     // 0x5D0, M+0x574 / 0x57C). At 60 ticks the turned step is halved, so the party keeps its 30-tick wall-clock speed.
-    constexpr uint32_t kWmTurn = TOA_A(0x6BC100u), kWmMoveReturn = TOA_A(0x6885E4u);
+    // The Albiore and the ship (M+0x550 = 1 / 2) step the same way: their velocity M+0x614..0x61C turned by their yaw
+    // M+0x59C in 0x6BC100, called from 0x68A8C8 and 0x68CE58, then added to M+0x574..0x57C; those steps are halved too
+    // (their turn: wmCraftTurn).
+    constexpr uint32_t kWmTurn = TOA_A(0x6BC100u), kWmMoveReturn = TOA_A(0x6885E4u), kWmCraftReturnA = TOA_A(0x68A8D0u),
+                       kWmCraftReturnB = TOA_A(0x68CE60u);
     PS2Runtime::RecompiledFunction g_wmTurnOrig = nullptr;
-    std::atomic<uint64_t> g_wmHalved{0};
+    std::atomic<uint64_t> g_wmHalved{0}, g_wmCraftHalved{0};
     void wmTurn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t out = GPR_U32(ctx, 4);
-        const bool site = ctx->pc == kWmTurn && GPR_U32(ctx, 31) == kWmMoveReturn;
+        const uint32_t out = GPR_U32(ctx, 4), ra = GPR_U32(ctx, 31);
+        const bool walk = ra == kWmMoveReturn, craft = ra == kWmCraftReturnA || ra == kWmCraftReturnB;
+        const bool site = ctx->pc == kWmTurn && (walk || craft);
         g_wmTurnOrig(rdram, ctx, runtime);
         if (!site || out == 0u || !g_active.load(std::memory_order_relaxed) || gameMode(rdram) != 9u)
             return;
         for (uint32_t i = 0; i < 3u; ++i)
             storeF(rdram, out + 4u * i, 0.5f * loadF(rdram, out + 4u * i));
-        if (g_wmHalved.fetch_add(1u, std::memory_order_relaxed) == 0u)
-            std::fprintf(stderr, "[field60] world map: party step halved at 60 (first time)\n");
+        if ((walk ? g_wmHalved : g_wmCraftHalved).fetch_add(1u, std::memory_order_relaxed) == 0u)
+            std::fprintf(stderr, "[field60] world map: %s step halved at 60 (first time)\n", walk ? "party" : "ship / Albiore");
     }
 
     bool bindField(uint32_t address, PS2Runtime::RecompiledFunction fn, PS2Runtime::RecompiledFunction &orig)
@@ -1785,6 +1844,55 @@ namespace
         return g_active.load(std::memory_order_relaxed) && gameMode(rdram) == 9u && load32(rdram, kWmMgr) != 0u;
     }
 
+    // The Albiore / ship turn: each tick M+0x59C += turn rate M+0x630 (degrees, (-180, 180]); the same tick copies it to
+    // M+0x5A8 and to the model's facing (camera slot + 0x1B4 = yaw + 180). At 60 the tick's turn is halved, so the craft
+    // turns at its 30-tick wall-clock rate. Larger changes (> 20 degrees: a set, not a turn) are left alone.
+    float wmWrap(float a)
+    {
+        if (a <= -180.0f)
+            a += 360.0f;
+        if (a > 180.0f)
+            a -= 360.0f;
+        return a;
+    }
+    std::atomic<uint64_t> g_wmCraftTurns{0};
+    void wmCraftTurn(uint8_t *rdram, uint32_t m, float before)
+    {
+        const float after = loadF(rdram, m + 0x59Cu), d = wmWrap(after - before);
+        if (!(d != 0.0f && d >= -20.0f && d <= 20.0f))
+            return;
+        const float mid = wmWrap(before + 0.5f * d);
+        storeF(rdram, m + 0x59Cu, mid);
+        if (loadF(rdram, m + 0x5A8u) == after)
+            storeF(rdram, m + 0x5A8u, mid);
+        const uint32_t idx = load32(rdram, m + 0x158u), face = m + idx * 0x138u + 0x1B4u;
+        if (idx < 16u && loadF(rdram, face) == wmWrap(after + 180.0f))
+            storeF(rdram, face, wmWrap(mid + 180.0f));
+        if (g_wmCraftTurns.fetch_add(1u, std::memory_order_relaxed) == 0u)
+            std::fprintf(stderr, "[field60] world map: ship / Albiore turn halved at 60 (first time)\n");
+    }
+
+    // The craft speeds up, brakes and starts / stops turning by a fixed amount per tick: velocity M+0x614..0x61C moves
+    // toward its target in 0x6BB9C0, the turn rate M+0x630 (degrees) in 0x6BB5D0. At 60 the tick's change of each is
+    // halved, so the craft reaches top speed, stops and swings into a turn at its 30-tick wall-clock rate. Called before
+    // wmCraftTurn, so the halved turn rate's change is in place when the yaw step is halved.
+    std::atomic<uint64_t> g_wmCraftRamps{0};
+    void wmCraftRamp(uint8_t *rdram, uint32_t m, const float before[4])
+    {
+        bool changed = false;
+        for (uint32_t i = 0; i < 4u; ++i)
+        {
+            const uint32_t at = m + (i < 3u ? 0x614u + 4u * i : 0x630u);
+            const float now = loadF(rdram, at);
+            if (now == before[i] || !(now - before[i] == now - before[i])) // unchanged, or NaN / inf
+                continue;
+            storeF(rdram, at, before[i] + 0.5f * (now - before[i]));
+            changed = true;
+        }
+        if (changed && g_wmCraftRamps.fetch_add(1u, std::memory_order_relaxed) == 0u)
+            std::fprintf(stderr, "[field60] world map: ship / Albiore speed-up and braking halved at 60 (first time)\n");
+    }
+
     void wmParty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const bool on = wmAt60(rdram);
@@ -1796,7 +1904,17 @@ namespace
                          static_cast<unsigned long long>(g_wmSymRuns.exchange(0u)), static_cast<unsigned long long>(g_wmSymRests.exchange(0u)),
                          static_cast<unsigned long long>(g_wmSpawnRuns.exchange(0u)), static_cast<unsigned long long>(g_wmSpawnRests.exchange(0u)));
         const uint32_t walk = on ? load32(rdram, m + 0x100Cu) : 0u, grace = on ? load32(rdram, m + 0x56Cu) : 0u;
+        const uint8_t craft = on ? rdram[(m + 0x550u) & kRamMask] : 0u;
+        const float yaw = on ? loadF(rdram, m + 0x59Cu) : 0.0f;
+        float ramp[4] = {}; // velocity M+0x614..0x61C, turn rate M+0x630
+        for (uint32_t i = 0; on && i < 4u; ++i)
+            ramp[i] = loadF(rdram, m + (i < 3u ? 0x614u + 4u * i : 0x630u));
         g_wmPartyOrig(rdram, ctx, runtime);
+        if ((craft == 1u || craft == 2u) && rdram[(m + 0x550u) & kRamMask] == craft)
+        {
+            wmCraftRamp(rdram, m, ramp);
+            wmCraftTurn(rdram, m, yaw);
+        }
         if (!odd)
             return;
         const uint32_t w = load32(rdram, m + 0x100Cu), g = load32(rdram, m + 0x56Cu);
@@ -1998,6 +2116,9 @@ void setLearnFile(const std::filesystem::path &path)
     g_exeId = learn::exeIdentity();
 }
 
+bool sceneOn() { return g_scene; }
+bool at60() { return g_active.load(std::memory_order_relaxed); }
+
 void install(PS2Runtime &runtime)
 {
     const char *value = std::getenv("PS2X_FIELD_60");
@@ -2045,6 +2166,9 @@ void install(PS2Runtime &runtime)
         g_diag = true;
         std::fprintf(stderr, "[field60] guard window lines on (PS2X_FIELD_60_GUARD_DIAG=1)\n");
     }
+    if (g_guard)
+        std::fprintf(stderr, "[field60] guard: quick retry, %.0f s after a fall-back, doubled up to %.0f s on a fall within %.0f s of a step up, %.0f s at 60 resets it\n",
+                     rules::kQuickS, rules::kQuickMaxS, rules::kSoonS, rules::kSoonS);
     if (const char *g = std::getenv("PS2X_FIELD_60_TRY_ROOM"); g && *g)
     {
         const double v = std::atof(g);
@@ -2127,5 +2251,7 @@ void install(PS2Runtime &runtime)
     std::fprintf(stderr, "[field60] on: %s at 60 game ticks, %zu actor class(es) with halved per-call moves, guard %s (%.1f ms)%s%s\n",
                  g_level >= 2 ? "towns, dungeons and the world map" : "towns and dungeons", g_halve.size(), g_guard ? "on" : "off", g_limitMs,
                  t ? "" : " (timing NOT bound: off)", i ? "" : " (integrator NOT bound)");
+    if (g_guard && g_altS <= 0.0)
+        std::fprintf(stderr, "[field60] talk settle on: a talk / scene flag change at 60 settles %d frames (at most once per %d field frames)\n", kStepSettle, rules::kSceneGap);
 }
 } // namespace toa::field60

@@ -12,4 +12,7 @@ void install(PS2Runtime &runtime);
 // l26: the guard's learning file (data folder); before install(). The running exe's size and write time name the build
 // (another exe or an update = learn again).
 void setLearnFile(const std::filesystem::path &path);
+// EE thread. sceneOn: field60 is on and an event / dialogue holds the field; at60: this field tick is a 60-rate tick.
+bool sceneOn();
+bool at60();
 }

@@ -29,6 +29,7 @@
 #include "npc_unstick.h"
 #include "extra_artes.h"
 #include "l2_switch.h"
+#include "battle_subs.h"
 #include "hle.h"
 #include "button_icons_data.h"
 #include "overlays.h"
@@ -36,6 +37,7 @@
 #include "cheats.h"
 #include "overlay/port_overlay.h"
 #include "cutscene_skip.h"
+#include "side_quests.h"
 
 #include "ps2_runtime.h"
 #include "ps2_host_backend.h"
@@ -118,7 +120,7 @@ static int frameRateForDefaults(int rateNow, double monitorHz)
         return rateNow;
     // Whole Hz rounded down with a 0.1 Hz allowance: 59.94 -> 60, 143.98 -> 144, and Windows' fallback (no exact rate from
     // QueryDisplayConfig: dmDisplayFrequency + 0.5, display_auto.h) 60.5 -> 60, 144.5 -> 144. Rounding to nearest made the
-    // fallback's 60.5 a 61 and put the above-60 group on at 60 Hz (Codex, hz-over-1218).
+    // fallback's 60.5 a 61 and put the above-60 group on at 60 Hz.
     const int hz = static_cast<int>(monitorHz + 0.1);
     return rateNow < hz ? rateNow : hz;
 }
@@ -345,7 +347,8 @@ namespace
         const bool vsyncFromEnvironment = environment("PS2X_PCSX2_VSYNC") != nullptr;
         setDefault("PS2X_PCSX2_VSYNC", get("Display", "Vsync"));               // 0 off, 1 FIFO, 2 mailbox
         setDefault("PS2X_ASPECT", get("Display", "Aspect"));                   // 4:3, 16:9, stretch
-        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 32:9 (widescreen-1212)
+        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 43:18, 32:9
+        setDefault("TOA_MOVIE_ULTRAWIDE", get("Display", "MovieUltrawide"));   // native renderer: crop the movie picture to the gameplay wide ratio
         // Towns, dungeons and the world map at 60 game ticks (field60): experimental, off by default since GitHub issue 25 (the
         // launcher's [Game] Field60 = 1 turns it on as PS2X_FIELD_60=2; the load guard goes back to 30 where the computer is too
         // slow). No key, 0 or anything else: off. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) does not
@@ -638,12 +641,35 @@ namespace
             // show at all is shown in the next free slot instead of never reaching the screen (PC packet engeve-gate-1213, Engeve
             // with field60 forced: real frames/s 22.8 -> 51.0 at 144, 26.5 -> 51.9 at 120, 44.1 -> 51.2 at 240, present p99
             // 493 -> 44 ms; inert where the GS thread keeps up; game fields/s 1-3 % lower there). =0 in the environment turns it off.
-            if (rateDefault > 60)
+            const auto warpDefaults = [&]
+            {
                 for (const char *knob : {"PS2X_FRAME_RATE_COOKED60=1", "PS2X_FRAME_RATE_OBSERVE_MEDIAN=1", "PS2X_FRAME_RATE_WARP_FORCE=1",
                                          "PS2X_FRAME_RATE_WARP_DIRECT=1", "PS2X_NATIVE_PRESENT_SLOTS=6", "PS2X_FRAME_RATE_WARP_SHOWTHREAD=1",
                                          "PS2X_FRAME_RATE_WARP_SHOWREFILL=1", "PS2X_FRAME_RATE_WARP_LATESKIP=1", "PS2X_GS_FLIP_INBAND=3",
                                          "PS2X_FRAME_RATE_WARP_SHOW_UNSHOWN=1"})
                     setKnob(knob);
+            };
+            if (rateDefault > 60)
+                warpDefaults();
+#ifndef __APPLE__
+            // f60-60ib-1220 (PS2X_FIELD_60_FALLBACK_BETWEEN, default on; =0 off): at FrameRate 60 with field60 on, the same warp group, so
+            // the field at 30 game ticks gets in-between frames (gs_native_frame_rate.cpp fieldBetweenArmed60); at 60 ticks, in battle and
+            // in menus the wrapper presents each field plainly as before. Level B and the submit chunks stay off at 60.
+            else if (rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0))
+            {
+                const char *field = environment("PS2X_FIELD_60");
+                const char *between = environment("PS2X_FIELD_60_FALLBACK_BETWEEN");
+                const char *sim = environment("PS2X_FRAME_RATE_SIM");
+                if (field && (std::strcmp(field, "1") == 0 || std::strcmp(field, "2") == 0) &&
+                    (!between || std::strcmp(between, "0") != 0) && !environment("PS2X_GS_RECORD") && (!sim || !std::atoi(sim)))
+                {
+                    // At 60 Hz this path can skip real presents while trying to synthesize the 30-tick
+                    // fallbacks, which feels slower than showing the original frames. Leave interpolation
+                    // opt-in through its environment knobs at this rate.
+                    std::fprintf(stderr, "[gs] field 30-tick fallback at 60: original frames (warp interpolation opt-in)\n");
+                }
+            }
+#endif
             // C1nd (c1nd2-default-1127, on the user's word): L1's submits every 1 ms of recording together with every draw recorded
             // at once (scope defer off), at the resolved Scale 3 and below and a resolved frame rate above 60: the GPU gets the field
             // while the GS thread still records it (PC at 120, c1nd-sweep-1127: flush to end 1.9-5.1 ms shorter, presents/s +10..+29
@@ -704,13 +730,14 @@ namespace
         // 195 at 120). RT_SCALE=1 is there for the glow at a Scale above 1 (glowDefaults; 2026-12-16, on the user's word). The VU
         // job pool and PRESENT_AT_VSYNC (slower there) stay off. VIF_UNPACK_WIDE, FLIP_INBAND=3 and the frame-rate defaults as on
         // the PC (mac-k37, 2026-12-18, on the user's word). One knob per entry; the environment still wins. Sharp scaling and HD
-        // button icons as above.
+        // button icons as above. The SDL3 window as the Mac launcher sets it, so a run without the launcher presents with the
+        // renderer too (the movie crop and upscale live on that present).
         else if (renderer.empty() && nativeChosen)
         {
             presentSharpDefault();
             if (hdIcons != "0")
                 setDefault("PS2X_NATIVE_HD_ICONS", "1");
-            for (const char *knob : {"PS2X_GS_WAKE_BATCH=1", "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1",
+            for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_GS_WAKE_BATCH=1", "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1",
                                      "PS2X_NATIVE_SWAP_KEEP=1", "PS2X_GS_PACKET_LOCK=1", "PS2X_NATIVE_RT_SCALE=1",
                                      "PS2X_VIF_UNPACK_WIDE=1", "PS2X_GS_FLIP_INBAND=3"})
                 setKnob(knob);
@@ -745,6 +772,7 @@ namespace
         setDefault("TOA_NGPLUS_GRADE", get("Game", "NewGamePlusGrade")); // Grade the New Game+ shop shows (empty: 10000)
         setDefault("PS2X_EXTRA_ARTES", get("Game", "ExtraArtes"));  // 1: a second page of artes, L1 in battle (issue 12); empty: off
         setDefault("PS2X_L2_SWITCH", get("Game", "L2Switch"));     // 1: L2 + D-pad left / right changes the character in battle (Moon Selector); empty: off
+        setDefault("PS2X_SIDEQUEST_MARKERS", get("Game", "SideQuestMarkers")); // off | missable (empty) | all; toa_jp: always off
         // Save format: one file per save (savedata/SLUS-21386, with save-NN.json) is the default since 2026-11-17.
         // [Game] SaveFormat = card keeps the card file memcards/Mcd001.ps2 (hidden option: no row in the launcher);
         // toasave is the same as no key. Anything else is the default. The environment still wins.
@@ -907,17 +935,15 @@ int main(int argc, char *argv[])
         panelStart.sharp = sharp && *sharp == '1';
         panelStart.texUpscale = tex && *tex ? tex : "off";
         {
-            // The one-time notice while Autosave is on and toa.ini has not got AutosaveNotice=shown
+            // The notice at every start while Autosave is on (v0.7.0; it was once only, toa.ini AutosaveNotice=shown: that
+            // key is no longer read or written, an old toa.ini that has it still loads)
             const char *autosave = environment("TOA_AUTOSAVE");
             const std::string value = autosave ? autosave : "";
-            const auto game = settings.find("Game");
-            const std::string seen = game != settings.end() && game->second.count("AutosaveNotice") ? game->second.at("AutosaveNotice") : "";
             const bool on = value != "0" && value != "off" && ps2x::toasave::enabled(); // card format: no autosaves
             const char *cardDir = environment("PS2X_MEMCARD_DIR"); // as paths.mcRoot below
             panelStart.autosaveSlotTaken = on && toa::autosave_card::slotHoldsOtherSave(cardDir && *cardDir ? std::filesystem::path(cardDir) : exeDir / TOA_S("memcards"));
-            const bool shown = seen == (panelStart.autosaveSlotTaken ? "taken" : "shown");
-            const char *noticeEnv = environment("TOA_AUTOSAVE_NOTICE"); // 0: never (test runs), 1: always
-            panelStart.autosaveNotice = on && (noticeEnv && *noticeEnv ? *noticeEnv == '1' : !shown);
+            const char *noticeEnv = environment("TOA_AUTOSAVE_NOTICE"); // 0: never (test runs), 1: always (the default)
+            panelStart.autosaveNotice = on && (noticeEnv && *noticeEnv ? *noticeEnv == '1' : true);
         }
         toa::overlay::install(panelStart);
     }
@@ -1255,6 +1281,8 @@ int main(int argc, char *argv[])
         toa::undub_talk::install(runtime); // undubbed image: the skits' talk keeps its voice
         toa::extra_artes::install(runtime);   // PS2X_EXTRA_ARTES=1: second arte / shortcut page (issue 12)
         toa::l2_switch::install(runtime);     // PS2X_L2_SWITCH=1: change the character with L2 + D-pad in battle
+        toa::battle_subs::install(runtime);   // subtitles for victory talks and Mystic Arte lines (issues 11, 15)
+        toa::side_quests::install(runtime);   // side-quest toasts / area notes, the panel's Side quests tab (USA)
         toa::state_image::install(runtime); // a save state of another disc image is refused, not loaded
         {
             const char *autosave = std::getenv("TOA_AUTOSAVE");

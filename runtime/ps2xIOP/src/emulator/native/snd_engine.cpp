@@ -21,6 +21,7 @@ namespace ps2x::iop::detail
         std::array<std::atomic<float>, 2> g_admaGain{1.0f, 1.0f};
         std::atomic<bool> g_admaGainKnown{false}; // set by the first render (a gain may be negative: an inverted phase)
         std::atomic<bool> g_admaReverb{false};
+        std::atomic<bool> g_quietMix{false}; // cri::setQuietMix: a cutscene skip runs, its sound is muted
         std::array<std::atomic<uint64_t>, 2> g_admaStarts{}, g_admaNonZero{};
         // core 0's non-zero ADMA transfers: distinct contents (FNV-1a of the bytes), up to 4096 kept (IOP thread only)
         std::vector<uint64_t> g_admaDistinct;
@@ -1229,8 +1230,17 @@ namespace ps2x::iop::detail
         std::array<CoreMix, kCores> mix{};
         prepareMix(mix);
         publishAdmaGain(mix);
-        auto put = [this](int16_t *dst, const std::array<int32_t, 2> &v)
+        const bool quiet = g_quietMix.load(std::memory_order_relaxed);
+        if (quiet) // the voices still step (what the sound driver reads), without their samples
+            for (auto &m : mix)
+                m.audible.fill(false);
+        auto put = [this, quiet](int16_t *dst, const std::array<int32_t, 2> &v)
         {
+            if (quiet)
+            {
+                dst[0] = dst[1] = 0;
+                return;
+            }
             if (m_headroom)
             {
                 const std::array<int16_t, 2> o = m_limiter.process(v[0], v[1]);
@@ -1272,6 +1282,7 @@ namespace ps2x::iop::cri
 {
     float admaOutputGain(uint32_t side) noexcept { return ps2x::iop::detail::g_admaGain[side & 1u].load(std::memory_order_relaxed); }
     bool admaReverbRouted() noexcept { return ps2x::iop::detail::g_admaReverb.load(std::memory_order_relaxed); }
+    void setQuietMix(bool on) noexcept { ps2x::iop::detail::g_quietMix.store(on, std::memory_order_relaxed); }
     bool admaGainKnown() noexcept { return ps2x::iop::detail::g_admaGainKnown.load(std::memory_order_acquire); }
     uint64_t admaDistinctCore0() noexcept { return ps2x::iop::detail::g_admaDistinctCount.load(std::memory_order_relaxed); }
     uint64_t admaTransfers(uint32_t core, bool nonZero) noexcept

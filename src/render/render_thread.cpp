@@ -997,6 +997,14 @@ namespace toa::render
                 return m_core->snap.phases;
             }
 
+            // PS2X_MOVIE_UPSCALE is not carried over this thread (movieUpscaleReady stays false): one line at the first movie
+            void movieUpscaleBegin() override
+            {
+                static bool said = false;
+                if (!said)
+                    said = true, std::fprintf(stderr, "[movie-upscale] off with PS2X_NATIVE_RENDER_THREAD=1: movies are shown as before (bilinear)\n");
+            }
+
         private:
             static constexpr size_t kFlushBytes = size_t(256) << 10;    // a batch goes to the render thread at this size
             static constexpr uint32_t kChunkVertices = (4u << 20u) / sizeof(GpuVertex); // a vertex chunk: 4 MB at least

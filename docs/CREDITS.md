@@ -7,6 +7,7 @@
 | [PCSX2](https://github.com/PCSX2/pcsx2) | the GS renderer, `thirdparty/pcsx2` (commit `2954ebe`) | GPL-3.0, `thirdparty/pcsx2/COPYING.GPLv3`; bundled libraries' licences in their folders |
 | [DirectX-Headers](https://github.com/microsoft/DirectX-Headers) | Direct3D 12 headers, `thirdparty/directx-headers` | MIT |
 | [xBRZ](https://sourceforge.net/projects/xbrz/) 1.9 (Zenju) | the native renderer's texture upscaling, `thirdparty/xbrz` (unmodified) | GPL-3.0 with the author's exception, `thirdparty/xbrz/License.txt` |
+| [Anime4K](https://github.com/bloc97/Anime4K) (bloc97), commit `7684e95` | the native renderer's movie upscaling, `src/render/anime4k` (its GLSL networks ported to HLSL, weights unchanged) | MIT, `licenses/Anime4K-MIT.txt` |
 | ELFIO, toml11, fmt, rabbitizer; libdwarf | the recompiler (fetched by `cmake/deps.cmake`) | MIT; LGPL-2.1 |
 | raylib, SDL3, Dear ImGui, rlImGui | the runtime's window, controllers and debug UI (fetched by `cmake/deps.cmake`) | zlib, zlib, MIT, zlib; SDL3 `licenses/SDL3-zlib.txt` |
 | [hidapi](https://github.com/libusb/hidapi) (Alan Ott, Signal 11 Software), bundled in SDL3 | SDL3's HID controller drivers (PlayStation, Switch and other pads) | BSD-3-Clause option of its licence, `licenses/SDL3-hidapi-BSD.txt` |

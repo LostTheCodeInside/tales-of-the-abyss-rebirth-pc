@@ -28,6 +28,8 @@ namespace toa::render
     void panelSet(bool on);
     void panelSubmit(std::shared_ptr<const OverlayList> list);
     bool panelArea(uint32_t &width, uint32_t &height); // the last present's area since panelSet(true); false: none yet
+    // play-hang-1221: presents so far that carried the panel's list and were Shown (a submit is seen once this moves past it).
+    uint64_t panelShownCount();
 
     class NativePresenter
     {
@@ -55,8 +57,14 @@ namespace toa::render
         // PS2X_FRAME_HASH=1: the rows hash the picture, which the GPU merge does not bring back.
         bool hashing() const { return m_hash; }
         // The rows of a movie that plays now (count 0: none). The back end merges only these (presentMerged's height
-        // then is theirs); the CPU path's picture is cut in present().
-        ps2_movie_view::Rows movieRows(uint64_t vsyncTick) { return m_movieNow = m_movie.read(vsyncTick); }
+        // then is theirs); the CPU path's picture is cut in present(). width x height: the picture's (a stopped movie's
+        // rows stay while it keeps a movie frame's layout and nothing new is drawn, ps2_movie_view::Reader).
+        ps2_movie_view::Rows movieRows(uint64_t vsyncTick, uint32_t width, uint32_t height)
+        {
+            return m_movieNow = ps2_movie_view::ultrawideCrop(m_movie.read(vsyncTick, width, height, m_draws));
+        }
+        // The renderer's draw count so far, noted by the back end before each picture (movieRows).
+        void noteDraws(uint64_t draws) { m_draws = draws; }
 
     private:
         // The window's area and the fit rectangle in it; false when minimized or empty.
@@ -68,6 +76,7 @@ namespace toa::render
         Device &m_device;
         ps2_movie_view::Reader m_movie;
         ps2_movie_view::Rows m_movieNow; // movieRows() of the picture being presented
+        uint64_t m_draws = 0;            // noteDraws()
         float m_movieAspect = 0.0f; // the shape of the movie picture last presented or kept for the warp; 0: the game's
         bool m_attached = false;
         uint32_t m_vsync = 0;

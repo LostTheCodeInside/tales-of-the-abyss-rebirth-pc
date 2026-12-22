@@ -4,6 +4,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -53,6 +54,15 @@ namespace
     constexpr uint32_t kSfx = 0x6AD320u;
 
     PS2Runtime::RecompiledFunction g_frame = nullptr, g_rotate = nullptr, g_hudCopy = nullptr, g_clearAi = nullptr;
+
+    // The switch: wanted (the panel, any thread) and in force (EE thread). The one in force follows the wanted one only
+    // at the start of a battle: the first battle frame after a field with no battle (battle pointer 0, seen by
+    // fieldTick), or after a state load (sq-markers-070). A battle menu keeps the battle pointer: no change there.
+    std::atomic<bool> g_want{false};
+    std::atomic<bool> g_bound{false}; // the wrapper is in the battle table
+    bool g_active = false;
+    bool g_outside = true;   // EE thread: a field without a battle since the last battle frame
+    uint32_t g_latchLoads = 0u; // state loads seen by the last battle frame (the switch's latch)
 
     // EE thread only
     uint32_t g_hidden = 0u; // D-pad bits taken by the shortcut and still held
@@ -231,6 +241,26 @@ namespace
         }
         else if (ctx->pc == kFrame)
         {
+            const uint32_t loads = ps2x::savestate::loadCount();
+            if (g_outside || loads != g_latchLoads) // a new battle (or a loaded state): take the switch now
+            {
+                const bool want = g_want.load(std::memory_order_acquire);
+                if (want != g_active)
+                {
+                    g_active = want;
+                    g_hidden = 0u;
+                    std::fprintf(stderr, "[l2-switch] %s from this battle\n", want ? "on" : "off");
+                }
+                else
+                    std::fprintf(stderr, "[l2-switch] battle start (%s)\n", want ? "on" : "off"); // once a battle
+            }
+            g_outside = false;
+            g_latchLoads = loads;
+            if (!g_active)
+            {
+                g_frame(rdram, ctx, runtime);
+                return;
+            }
             const __m128i a0 = ctx->r[4], ra = ctx->r[31];
             const bool switched = shortcut(rdram, ctx, runtime);
             ctx->r[4] = a0, ctx->r[31] = ra;
@@ -259,11 +289,19 @@ namespace
     }
 }
 
+void fieldTick(const uint8_t *rdram)
+{
+    if (load32(rdram, kBattlePtr) == 0u)
+        g_outside = true;
+}
+
 void install(PS2Runtime &)
 {
     const char *value = std::getenv("PS2X_L2_SWITCH");
-    if (!(value && std::strcmp(value, "1") == 0))
-        return; // default off: nothing bound
+    const bool on = value && std::strcmp(value, "1") == 0;
+    g_want.store(on, std::memory_order_release);
+    g_active = on;
+    // Bound also when off (the panel can turn it on for the next battle); off, the wrapper only calls the frame.
     PS2Runtime::RecompiledFunction *slot = btlSlot(kFrame), *rotate = btlSlot(kRotate), *hud = btlSlot(kHudCopy),
                                    *clear = btlSlot(kClearAi), *sfx = btlSlot(kSfx);
     if (!slot || !*slot || *slot == &frame || !rotate || !*rotate || !hud || !*hud || !clear || !*clear || !sfx || !*sfx)
@@ -273,7 +311,19 @@ void install(PS2Runtime &)
     }
     g_rotate = *rotate, g_hudCopy = *hud, g_clearAi = *clear, g_frame = *slot;
     *slot = &frame;
+    g_bound.store(true, std::memory_order_release);
+    if (!on)
+        return;
     std::fprintf(stderr, "[l2-switch] on: in battle, L2 + D-pad left / right plays as the previous / next "
                          "character (needs the Moon Selector)\n");
 }
+
+void setLive(bool on)
+{
+    g_want.store(on, std::memory_order_release);
+    std::fprintf(stderr, "[l2-switch] live: %s from the next battle%s\n", on ? "on" : "off",
+                 g_bound.load(std::memory_order_acquire) ? "" : " (not bound: no effect)");
+}
+
+bool available() { return g_bound.load(std::memory_order_acquire); }
 }

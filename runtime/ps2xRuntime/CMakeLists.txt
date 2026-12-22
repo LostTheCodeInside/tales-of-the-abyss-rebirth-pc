@@ -83,6 +83,21 @@ else()
         GIT_PROGRESS TRUE
     )
     FetchContent_MakeAvailable(raylib)
+    if(MSVC AND TARGET raylib)
+        # raylib 5.5 undefines PlaySound after miniaudio includes Windows headers. Restore the rename
+        # immediately afterward: otherwise consumers reference ToaRaylibPlaySound while raudio exports
+        # PlaySound, which also collides with winmm.lib. Patch the fetched source once per checkout.
+        set(_toa_raudio_path "${raylib_SOURCE_DIR}/src/raudio.c")
+        file(READ "${_toa_raudio_path}" _toa_raudio_source)
+        if(NOT _toa_raudio_source MATCHES "#define PlaySound ToaRaylibPlaySound")
+            string(REGEX REPLACE "(#undef PlaySound[^\r\n]*)" "\\1\n#define PlaySound ToaRaylibPlaySound" _toa_raudio_patched "${_toa_raudio_source}")
+            if(_toa_raudio_patched STREQUAL _toa_raudio_source)
+                message(FATAL_ERROR "raylib raudio.c no longer has the expected PlaySound undef")
+            endif()
+            file(WRITE "${_toa_raudio_path}" "${_toa_raudio_patched}")
+        endif()
+        target_compile_definitions(raylib PUBLIC CloseWindow=ToaRaylibCloseWindow PlaySound=ToaRaylibPlaySound)
+    endif()
 
     # SDL3 for the controllers (ps2_host_gamepads.cpp: PCSX2's "SDL-<n>" numbering, vibration, PlayStation controllers
     # without Steam/DS4Windows) and, from n3 step S2 on, the host window behind PS2X_HOST_WINDOW=sdl3 (the window stays
@@ -671,7 +686,7 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
 endif()
 
 # Work around WinAPI vs raylib symbol clash for CloseWindow on x64
-if(MSVC)
+if(MSVC AND TOA_FORCE_MULTIPLE)
     target_link_options(ps2EntryRunner PRIVATE "/FORCE:MULTIPLE")
 endif()
 

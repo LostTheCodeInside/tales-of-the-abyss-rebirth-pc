@@ -1,4 +1,4 @@
-// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:9 | 21:9 | 32:9, default off) and the census probe
+// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:9 | 21:9 | 43:18 | 32:9, default off) and the census probe
 // (PS2X_WIDESCREEN_PROBE=1). Header-only, included once by main.cpp.
 //
 // S1 camera: the game's per-frame camera setup sub_0032DF90 sets the main RwCamera's view window from a horizontal FOV
@@ -27,7 +27,10 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
+#include "runtime/ps2_widescreen.h"
 #include "ps2x/state_io.h"
+#include "runtime/ps2_display_options.h"
+#include "runtime/gs/gs_flip_hold.h"
 
 #include <atomic>
 #include <cstdint>
@@ -60,6 +63,7 @@ void sub_00193658_0x193658(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 void sub_00193D70_0x193d70(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // parallel viewMatrix builder
 void sub_001B1E28_0x1b1e28(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // TransformPoint worker (VU0)
 void sub_0018FD90_0x18fd90(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // TransformPoint worker (generic)
+void sub_0018BAF0_0x18baf0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // RwMatrixMultiply (leaf)
 
 namespace toa::widescreen
 {
@@ -81,7 +85,63 @@ namespace detail
     constexpr uint32_t kViewBuildPersp = TOA_A(0x193658u), kViewBuildPar = TOA_A(0x193D70u), kWorkerSky = TOA_A(0x1B1E28u), kWorkerGeneric = TOA_A(0x18FD90u), kXfRet = TOA_A(0x18F958u);
 
     inline float g_k = 1.0f;
+    // Boot logos and movies use the game's original camera width. Skits keep wide scenery
+    // when the scene-matrix hook is available; TOA_SKIT_WIDE=0 retains the whole-frame 4:3 fallback.
+    inline float g_kNow = 1.0f;
+    constexpr uint32_t kGamePtr = TOA_A(0x5D7808u); // g_Game; +0x3AC the mode word (low 12 bits 0xB: a skit)
+    inline bool g_fourThreeCap = false;
+    inline bool g_skitWide = false;
     inline bool g_probe = false;
+    inline float asFloat(uint32_t v);
+    inline uint32_t asBits(float f);
+
+    // sub_002CDF00 sets bit 0x80 of the Rt2d flags around the whole skit scene (324E28), then
+    // clears it before returning. All its shapes, cached geometry and expression layers call
+    // 308D60 to build a camera-relative matrix. At 308EBC that matrix is multiplied by the
+    // camera's LTM. Normalize its camera-space x column before that multiply, including translation,
+    // so every portrait keeps the 4:3 layout inside the wide view. Rt2d caches the viewport dimensions
+    // at skit initialization (308900); use those, not the current display ratio. A save state may
+    // contain a skit initialized at a different aspect, and the wide camera already handles projection.
+    // Text outside this scope and
+    // scenery use their own existing paths. The scope flag lives in guest RAM, so yields and
+    // state loads preserve it without host-side lifetime tracking.
+    inline void skitMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = GPR_U32(ctx, 31), matrix = GPR_U32(ctx, 5);
+        if (ra != 0x308EC4u || g_k <= 1.0f || !(READ32(TOA_A(0x5D65A8u)) & 0x80u))
+            return sub_0018BAF0_0x18baf0(rdram, ctx, runtime);
+        const uint32_t game = READ32(kGamePtr) & 0x1FFFFFFu;
+        if (!game || game + 0x3B0u > 0x2000000u || (READ32(game + 0x3ACu) & 0xFFFu) != 0xBu)
+            return sub_0018BAF0_0x18baf0(rdram, ctx, runtime);
+        const float viewWidth = asFloat(READ32(0x6165E4u)), viewHeight = asFloat(READ32(0x6165E8u));
+        const float layoutK = viewWidth > 0.0f && viewHeight > 0.0f ? viewWidth / (viewHeight * (4.0f / 3.0f)) : 1.0f;
+        static bool noted = false;
+        if (g_skitWide && !noted)
+        {
+            noted = true;
+            std::fprintf(stderr, "[widescreen] skit scene projection active: cached layout x / %.6f, display k %.6f\n", layoutK, g_k);
+        }
+        uint32_t saved[4];
+        for (uint32_t i = 0; i < 4u; ++i)
+        {
+            saved[i] = READ32(matrix + i * 16u);
+            if (g_skitWide)
+                WRITE32(matrix + i * 16u, asBits(asFloat(saved[i]) / layoutK));
+        }
+        static const bool trace = [] {
+            const char *v = std::getenv("TOA_SKIT_MATRIX_TRACE");
+            return v && v[0] == '1';
+        }();
+        static unsigned lines = 0;
+        if (trace && lines++ < 32u)
+            std::fprintf(stderr, "[skit-matrix] wide %u display-k %.6f layout-k %.6f x %.6f %.6f %.6f %.6f\n",
+                         g_skitWide, g_k, layoutK, asFloat(saved[0]), asFloat(saved[1]), asFloat(saved[2]), asFloat(saved[3]));
+        // This generated leaf has no calls or scheduling points: the cache is restored before
+        // any other guest work can run, while its output contains the corrected matrix.
+        sub_0018BAF0_0x18baf0(rdram, ctx, runtime);
+        for (uint32_t i = 0; i < 4u; ++i)
+            WRITE32(matrix + i * 16u, saved[i]);
+    }
 
     // 4:3 shadow of the widened main camera's viewMatrix (all EE-thread state: the recompiled EE code, guest threads
     // included, runs on the one EE host thread). setViewWindow keeps the exact view window bits knob-off would have
@@ -321,13 +381,31 @@ namespace detail
         if (!entry || ctx->pc != ra) // a resume inside, or the call did not finish here: leave it
             return;
         const bool mainCam = cam == mainCamera(rdram, ctx, runtime);
+        if (mainCam && g_k > 1.0f)
+        {
+            // Pick the camera width from the current mode, including the first skit frame.
+            const uint32_t game = READ32(kGamePtr) & 0x1FFFFFFu;
+            const uint32_t mode = game != 0u && game + 0x3B0u <= 0x2000000u ? READ32(game + 0x3ACu) & 0xFFFu : ~0u;
+            g_kNow = mode == 0u || mode == 5u || (mode == 0xBu && !g_skitWide) ? 1.0f : g_k;
+        }
+#if !defined(TOA_REGION_JP) || !TOA_REGION_JP
+        // Map 103 (Luke's room) has detached exterior scenery beyond the black walls.
+        // Limit the native renderer's edge treatment to this field, never a battle.
+        if (mainCam && g_k > 1.0f)
+        {
+            const uint32_t game = READ32(TOA_A(0x5D7808u));
+            const bool room = game && READ32(TOA_A(0x5D7AE0u)) == 103u &&
+                              (READ32(ADD32(game, 0x3ACu)) & 0xFFFu) == 6u;
+            ps2_widescreen::roomEdges.store(room, std::memory_order_relaxed);
+        }
+#endif
         bool widened = false;
         if (mainCam && g_k != 1.0f)
             for (const uint32_t w : kWidenRa)
                 if (ra == w)
                 {
                     g_recip43 = READ32(ADD32(cam, 0x70u)); // the bits knob-off keeps
-                    const float x = asFloat(READ32(ADD32(cam, 0x68u))) * g_k;
+                    const float x = asFloat(READ32(ADD32(cam, 0x68u))) * g_kNow;
                     WRITE32(ADD32(cam, 0x68u), asBits(x));
                     g_recipWide = asBits(1.0f / x);
                     WRITE32(ADD32(cam, 0x70u), g_recipWide);
@@ -800,7 +878,7 @@ namespace detail
             rec->used = false;
         else
             for (uint32_t i = 0; i < n; ++i)
-                WRITE32(verts + i * 0x40u, asBits(c + (asFloat(saved[i]) - c) / g_k));
+                WRITE32(verts + i * 0x40u, asBits(c + (asFloat(saved[i]) - c) / g_kNow));
         kOrig(rdram, ctx, runtime);
         if (!wide)
             finishCall(rdram, ctx, runtime, rec, gen);
@@ -875,7 +953,7 @@ namespace detail
                 for (int j = 0; j < i; ++j)
                     dup = dup || ptr[j] == ptr[i];
                 if (!dup)
-                    WRITE32(ptr[i], asBits(c + (asFloat(saved[i]) - c) / g_k));
+                    WRITE32(ptr[i], asBits(c + (asFloat(saved[i]) - c) / g_kNow));
             }
         kOrig(rdram, ctx, runtime);
         if (squeeze)
@@ -914,12 +992,36 @@ namespace detail
         g_rdram = rdram;
         if (ctx->pc == kFrameEnd)
             trace("FE%u ", 0u);
+        if (g_k > 1.0f)
+        {
+            const uint32_t game = READ32(kGamePtr) & 0x1FFFFFFu;
+            const uint32_t mode = game != 0u && game + 0x3B0u <= 0x2000000u ? READ32(game + 0x3ACu) & 0xFFFu : ~0u;
+            const bool fourThree = mode == 0u || mode == 5u || (mode == 0xBu && !g_skitWide);
+            g_kNow = fourThree ? 1.0f : g_k;
+            ps2_host_display::setAspectCap(fourThree ? 4.0f / 3.0f : 0.0f);
+            if (fourThree != g_fourThreeCap)
+            {
+                g_fourThreeCap = fourThree;
+                std::fprintf(stderr, "[widescreen] %s\n", fourThree ? "logo, movie or skit: shown at 4:3" : "wide view again");
+            }
+        }
         sub_0032DEF0_0x32def0(rdram, ctx, runtime);
+    }
+
+    // cutgone-1220: the flip hold's frame count (ps2x::fliphold), every show-raster call. Bound on its own while the
+    // wide view's hooks are off; showRaster below counts too.
+    inline void flipHoldShow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kShowRaster)
+            ps2x::fliphold::noteFrameShown();
+        sub_00194270_0x194270(rdram, ctx, runtime);
     }
 
     inline void showRaster(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_rdram = rdram;
+        if (ctx->pc == kShowRaster)
+            ps2x::fliphold::noteFrameShown(); // cutgone-1220
         const bool mainShow = ctx->pc == kShowRaster && g_k != 1.0f && GPR_U32(ctx, 4) == mainCamera(rdram, ctx, runtime);
         if (mainShow && g_win)
         {
@@ -954,15 +1056,8 @@ namespace detail
 
     inline float parseK(const char *v)
     {
-        if (!v || !*v)
-            return 1.0f;
-        if (!std::strcmp(v, "16:9"))
-            return (16.0f / 9.0f) / (4.0f / 3.0f);
-        if (!std::strcmp(v, "21:9"))
-            return (64.0f / 27.0f) / (4.0f / 3.0f);
-        if (!std::strcmp(v, "32:9"))
-            return (32.0f / 9.0f) / (4.0f / 3.0f);
-        return 1.0f;
+        const float ratio = v ? ps2_widescreen::aspect(v) : 0.0f;
+        return ratio ? ratio / (4.0f / 3.0f) : 1.0f;
     }
 } // namespace detail
 
@@ -986,10 +1081,11 @@ inline void install(PS2Runtime &runtime)
     using namespace detail;
     const char *mode = std::getenv("PS2X_WIDESCREEN");
     g_k = parseK(mode);
+    g_kNow = g_k;
     const char *probe = std::getenv("PS2X_WIDESCREEN_PROBE");
     g_probe = probe && !std::strcmp(probe, "1");
     if (mode && *mode && g_k == 1.0f && std::strcmp(mode, "off") && std::strcmp(mode, "0"))
-        std::fprintf(stderr, "[widescreen] PS2X_WIDESCREEN=%s not known (off | 16:9 | 21:9 | 32:9): off\n", mode);
+        std::fprintf(stderr, "[widescreen] PS2X_WIDESCREEN=%s not known (off | 16:9 | 21:9 | 43:18 | 32:9): off\n", mode);
     {
         // The state file extension in every mode: a file saved with calls held is put right even when loaded with the
         // wide view off (an empty chunk is written then).
@@ -1000,8 +1096,19 @@ inline void install(PS2Runtime &runtime)
         g_im2dRam = runtime.memory().getRDRAM();
         ps2x::savestate::registerExtension("toa.widescreen.im2d", &saveHeld, &loadHeld);
     }
+    if (ps2x::fliphold::enabled() && !runtime.replaceFunction(kShowRaster, &flipHoldShow)) // cutgone-1220
+        std::fprintf(stderr, "[gs] flip hold: the show-raster hook is not bound: off\n");
     if (g_k == 1.0f && !g_probe)
         return;
+#if !defined(TOA_REGION_JP) || !TOA_REGION_JP
+    if (g_k > 1.0f)
+    {
+        const bool matrixBound = runtime.replaceFunction(0x18BAF0u, &skitMatrix);
+        const char *v = std::getenv("TOA_SKIT_WIDE");
+        g_skitWide = matrixBound && !(v && std::strcmp(v, "0") == 0);
+        std::fprintf(stderr, "[widescreen] skits: %s\n", g_skitWide ? "wide scenery, 4:3 scene projection" : "whole frame at 4:3");
+    }
+#endif
     bool bound = runtime.replaceFunction(kSetViewWindow, &setViewWindow);
     bound = runtime.replaceFunction(kTransform, &transformPoint) && bound;
     bound = runtime.replaceFunction(kViewBuildPersp, &viewBuild<kViewBuildPersp, &sub_00193658_0x193658, true>) && bound;
@@ -1012,9 +1119,10 @@ inline void install(PS2Runtime &runtime)
     {
         bound = runtime.replaceFunction(kBeginUpdate, &beginUpdate) && bound;
         bound = runtime.replaceFunction(k2DList, &list2d) && bound;
-        bound = runtime.replaceFunction(kFrameEnd, &frameEnd) && bound;
         bound = runtime.replaceFunction(kShowRaster, &showRaster) && bound;
     }
+    if (g_probe || g_k > 1.0f) // census counters; the skit check
+        bound = runtime.replaceFunction(kFrameEnd, &frameEnd) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BACF0u), &im2dPtrHandler<TOA_A(0x1BACF0u), &sub_001BACF0_0x1bacf0, 2>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BAE58u), &im2dPtrHandler<TOA_A(0x1BAE58u), &sub_001BAE58_0x1bae58, 3>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB008u), &im2dHandler<TOA_A(0x1BB008u), &sub_001BB008_0x1bb008, false>) && bound;

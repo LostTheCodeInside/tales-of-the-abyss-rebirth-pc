@@ -64,6 +64,19 @@ Keys and controllers work as on Windows.
 The programs are not signed by Apple: before the first start, run the `xattr` command from README.txt once on the
 unpacked folder.
 
+## Ultrawide on the US release
+
+Choose **Settings > Screen > Widescreen > 21:9** for a wider camera with the original vertical framing.
+On Windows you can also copy [Play-Abyss.cmd](https://github.com/Slackjaw1431/tales-of-the-abyss-rebirth-pc/blob/main/Play-Abyss.cmd) beside `toa.exe` and double-click it for
+one session. Run the normal launcher first to select your disc. The script writes a dated log in `logs`
+and leaves your saved display settings alone. From a source checkout, it also accepts `TOA_GAME_DIR`
+or finds a local Release build.
+
+The title and camp controls stay centered at their 4:3 size. Some backgrounds extend across the display.
+Small interiors can show space outside the walls. The native movie player trims the black rows of recognized
+letterboxed clips and fits the picture to the screen. Side bars protect the picture from cropping. The
+ending stays in 4:3 to keep the credits visible.
+
 ## Settings in toa.ini
 
 All but the last are also in the launcher's Settings page.

@@ -9,7 +9,7 @@ import { parseBinding, keyLabel, padLabel, padFamily, firstPad } from './input.j
 const SCALE_HINTS = { 1: 'PS2 resolution', 2: '≈ 720p', 3: '≈ 1080p', 4: '≈ 1440p', 5: '≈ 1800p', 6: '≈ 4K', 7: '≈ 2520p', 8: '≈ 5K' };
 const ASPECTS = [['4:3', '4:3'], ['16:9', '16:9'], ['stretch', 'Fill window']];
 // Hor+ wide view (toa.exe PS2X_WIDESCREEN): the game shows more to the sides and sets the picture's shape itself, so Aspect ratio waits while it is on.
-const WIDESCREENS = [['off', 'Off'], ['16:9', '16:9'], ['21:9', '21:9'], ['32:9', '32:9']];
+const WIDESCREENS = [['off', 'Off'], ['16:9', '16:9'], ['21:9', '21:9'], ['43:18', '3440×1440'], ['32:9', '32:9']];
 const WIDESCREEN_HINT = "Shows more of the world to the sides. Menus keep their size. Pick your screen's shape. Experimental.";
 // The Japanese release has 16:9 only for now: toa_jp reads a wider value (kept from the USA disc) as off, and so does this page.
 const jpDisc = () => state.disc?.release?.id === 'jp';
@@ -47,7 +47,7 @@ const ANISOTROPY = [['0', 'Off'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16
 // Environment variables that win over a setting (launcher.cpp kOverrides).
 const OVERRIDES = {
   'Game.ExtraArtes': 'PS2X_EXTRA_ARTES', 'Game.L2Switch': 'PS2X_L2_SWITCH', 'Game.Field60': 'PS2X_FIELD_60',
-  'Display.Scale': 'PS2X_GS_SCALE', 'Display.FrameRate': 'PS2X_FRAME_RATE', 'Display.Vsync': 'PS2X_PCSX2_VSYNC', 'Display.Aspect': 'PS2X_ASPECT', 'Display.Widescreen': 'PS2X_WIDESCREEN',
+  'Display.Scale': 'PS2X_GS_SCALE', 'Display.FrameRate': 'PS2X_FRAME_RATE', 'Display.Vsync': 'PS2X_PCSX2_VSYNC', 'Display.Aspect': 'PS2X_ASPECT', 'Display.Widescreen': 'PS2X_WIDESCREEN', 'Display.MovieUltrawide': 'TOA_MOVIE_ULTRAWIDE',
   'Display.FXAA': 'PS2X_PCSX2_FXAA', 'Display.Anisotropy': 'PS2X_PCSX2_ANISOTROPY', 'Display.FpsCounter': 'PS2X_SHOW_FPS',
   'Display.NativeFXAA': 'PS2X_NATIVE_FXAA', 'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
   'Display.NativeTexFilter': 'PS2X_NATIVE_TEX_FILTER', 'Display.NativeTexUpscale': 'PS2X_NATIVE_TEX_UPSCALE', 'Display.NativeTexCacheMB': 'PS2X_NATIVE_TEX_CACHE_MB',
@@ -388,7 +388,7 @@ function rendererNote() {
 // steps get finer with the internal resolution and soften with FXAA; the circle turns into an ellipse when the
 // aspect setting stretches the picture. It follows the slider while it is dragged.
 // Widescreen in the preview: picture width at the 4:3 picture's height (140 px), fitted into the screen's 252 px inside.
-const WIDE_RATIOS = { '16:9': 16 / 9, '21:9': 21 / 9, '32:9': 32 / 9 };
+const WIDE_RATIOS = { '16:9': 16 / 9, '21:9': 64 / 27, '43:18': 43 / 18, '32:9': 32 / 9 };
 const wideNote = (wide) => (wide === '16:9' ? 'fills a 16:9 screen' : 'letterboxed on a 16:9 screen');
 const ASPECT_NOTES = { '4:3': 'bars at the sides', '16:9': 'stretched to 16:9', stretch: 'stretched to the window' };
 let preview = null;
@@ -915,6 +915,9 @@ export function renderSettings(section) {
         ? row('Display.Aspect', 'Aspect ratio', 'Set by Widescreen.', group('Display.Aspect', ASPECTS, true, null), { disabled: true })
         : row('Display.Aspect', 'Aspect ratio', 'The game draws 4:3. 16:9 and Fill window stretch it.',
           group('Display.Aspect', ASPECTS, builtin), { disabled: builtin }),
+      row('Display.MovieUltrawide', 'Movie framing', 'Full picture removes only the encoded black bars and keeps every image row. Fill screen crops the image to the gameplay ratio. Neither stretches the movie.',
+        group('Display.MovieUltrawide', [['0', 'Original'], ['1', 'Full picture'], ['2', 'Fill screen']], !isNative() || !widescreenOn()),
+        { disabled: !isNative() || !widescreenOn() }),
       frameRateRow(builtin),
       row('Game.Field60', '60 FPS in towns and dungeons',
         'Experimental. Towns, dungeons and the world map run at 60 frames a second instead of 30. Smoother, but it can make the game crash in some situations.',

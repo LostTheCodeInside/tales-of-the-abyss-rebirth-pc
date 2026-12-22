@@ -19,6 +19,16 @@ struct PanelRow {
     bool nextStart = false;           // shows the "NEXT START" tag after the label
     bool disabled = false;            // greyed; note says why
     std::string note;                 // e.g. "Native renderer only" (shown in place of hint when set)
+    // A side-quest list row (sq-markers-070): "[ ]" / "[x]" on the left, label = the quest, hint = the town under it,
+    // status on the right in statusColor (0xRRGGBB); stripe = the list's alternate row shade.
+    bool quest = false, done = false, stripe = false;
+    std::string status;
+    uint32_t statusColor = 0;
+    // The look of the Audio / Game / Side quests tabs (sq-markers-070 mockups): M3 = the Settings rows above;
+    // Chips = bold label, hint, the options as outlined chips on the right; Show = "label" then the chips inline;
+    // Slider = bold label, hint, a 0..100 slider (value) with the number at the right.
+    enum class Look : uint8_t { M3, Chips, Show, Slider } look = Look::M3;
+    std::string extra; // Chips: a small amber third line ("applies on next start")
 };
 
 struct PanelModel {
@@ -29,6 +39,17 @@ struct PanelModel {
     int dividerBefore = -1; // draw the divider line before this row index (-1 none)
     int selected = 0;
     std::string status; // right side of the footer, e.g. "saved to toa.ini" or "Pausing\xE2\x80\xA6"
+    // Tab strip under the subtitle (empty: none). selected == -1: the strip has the focus (left / right change the tab).
+    std::vector<std::string> tabs;
+    int tab = 0;
+    float minRowsBottom = 0; // 1080p units: the footer starts no higher (panelRowsBottom of the other tab)
+    float rowsTopGap = 0;    // 1080p units between the tab strip and the first row (the Audio mockup: 7)
+    std::string info;        // a small line at the bottom of the rows area, above the footer line (empty: none)
+    // A scrolled list: rows from listFirst on are a window of `total` entries starting at entry `offset` (a thin bar on
+    // the right shows where). listFirst -1: no list.
+    struct List {
+        int listFirst = -1, offset = 0, total = 0;
+    } list;
 };
 
 struct PanelImage {
@@ -53,6 +74,24 @@ struct NoticeModel {
     bool ring = true; // the save icon's ring above the text
 };
 PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t areaHeight, double seconds);
+
+// A side-quest toast or area-entry note (sq-markers-070), as mockup C: the boot notice's look (parchment, brown / gold
+// double frame, corner diamonds, Noto Serif) as a small card sized to its two lines (bold title, body), 1080p units scaled
+// by areaHeight/1080. Toast (Available / LastChance): top-left corner; last chance = rust title + a thin rust bar on the
+// left. Note: top centre. Lines too long are cut with an ellipsis to fit 90 % of the area's width. Same rules as
+// renderPanel.
+enum class QuestCard : uint8_t { Available, LastChance, Note };
+PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::string &body, uint32_t areaWidth, uint32_t areaHeight);
+
+// How many side-quest list rows fit between the end of `head`'s rows (its info line included; its divider too when
+// dividerBefore == rows.size(), i.e. before the list) and `bottom` (1080p units).
+int panelListRowsFit(const PanelModel &head, float bottom);
+
+// Where the rows of a model end (1080p units, before the footer): for minRowsBottom.
+float panelRowsBottom(const PanelModel &model);
+
+// true: every character of the UTF-8 text has a glyph in the panel's font and in the card's (both hold Latin-1).
+bool panelCovers(const std::string &utf8);
 
 // The cutscene skip's plate (cutscene-skip-1214) at the area's bottom right, 1080p units scaled by areaHeight/1080, in
 // the notice card's look: a progress ring (0..1) around the button's glyph and "Hold to skip", or "Skipping..." once

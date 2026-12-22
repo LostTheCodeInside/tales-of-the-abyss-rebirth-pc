@@ -9,6 +9,7 @@
 #include "../warp_show_link.h"
 #include "../gs_tex_upscale.h" // texUpscalePresentedShow: the show thread feeds the texture network's frame budget
 #include "../live_knobs.h" // overlay-1212: PS2X_NATIVE_PRESENT_SHARP switched while the game runs
+#include "../movie_upscale.h" // PS2X_MOVIE_UPSCALE (anime4k-build-1219)
 #include "runtime/ps2_display_options.h" // fps-cap-1214 D3: noteSelfPresent from the show thread
 #include "ps2_host_backend.h"                // fps-cap-1214: hostDisplayRefreshHz (present interval lines)
 #include "show_presenter.h"
@@ -194,6 +195,7 @@ namespace toa::render
     X(vkDestroySampler) \
     X(vkFreeDescriptorSets) \
     X(vkCmdDispatch) \
+    X(vkCmdDispatchIndirect) \
     X(vkResetDescriptorPool) \
     X(vkCreateQueryPool) \
     X(vkDestroyQueryPool) \
@@ -508,6 +510,8 @@ namespace toa::render
         };
         static_assert(sizeof(MergeConstants) == 100, "gs_present.hlsl's Constants");
 
+#include "vk_movie_upscale.h" // PS2X_MOVIE_UPSCALE's state (anime4k-build-1219)
+
         class VulkanDevice final : public Device
         {
         public:
@@ -801,6 +805,26 @@ namespace toa::render
                 std::unique_ptr<VkTexture> scratch;
             };
             FxaaState m_fxaa;
+            // PS2X_MOVIE_UPSCALE (anime4k-build-1219, vk_movie_upscale.inc): made at the first movie frame, never before
+            std::unique_ptr<MovieUpscaleState> m_a4k;
+            bool m_a4kWindow = false;
+            bool m_a4kReattach = false;
+            uint64_t m_a4kSubmitFails = 0; // submissions that failed (their deferred timing reads would see old results)
+        public:
+            bool movieUpscaleReady(uint32_t w1, uint32_t h1, uint32_t scale) override;
+            void movieUpscaleBegin() override;
+            void movieUpscaleEnd() override;
+        private:
+            void a4kOff(const std::string &why);
+            void a4kBuild();               // the worker thread: module, layouts, pipelines
+            bool a4kResources(uint32_t w1, uint32_t h1, uint32_t scale);
+            void a4kFreeImages(bool movieEnd = false);
+            void a4kReadSlot(uint32_t q, const GpuBuffer &control, uint64_t movie, uint64_t fails); // deferred: a done submission's timing
+            void a4kSummary(const char *what, bool idle = false);
+            bool a4kTargetSet(VkTexture &target, VkDescriptorSet &set); // before recording
+            void a4kRecord(VkDescriptorSet targetSet);                  // in m_cmd, after the merge into m_a4k->merged
+            void a4kTeardown();
+            void a4kExitLine(const char *what, bool idle = true);
             bool fxaaScratch(uint32_t width, uint32_t height, VkTexture *&scratch); // scratch null: not built in (the plain merge)
             void fxaaBind(VkDescriptorSet set, VkTexture &scratch, VkTexture &image);
             void fxaaPass(VkDescriptorSet set, VkTexture &scratch, uint32_t width, uint32_t height); // in m_cmd, after the merge
@@ -1053,6 +1077,17 @@ namespace toa::render
             bool m_showLogged = false, m_showStampSet = false;
             std::mutex m_queueMu;
             ShowPresenter m_show;
+            WarpBetweenPace m_betweenPace; // pace-b-1220: GS thread
+            // pace-lite-1220 probe (log only, with the GPU timestamps on): 4 stamps per present slot inside slot.cmd (start, after the
+            // warp, before the final blit (the swapchain clear and the sharp pass between), end); read when the slot is recorded again. Sums by in-between / real show.
+            struct LiteStamps
+            {
+                VkQueryPool pool = VK_NULL_HANDLE;
+                bool tried = false;
+                bool pending[kMaxSlots] = {}, warp[kMaxSlots] = {};
+                double warpMs[2] = {}, sharpMs[2] = {}, restMs[2] = {}, allMs[2] = {}; // [0] real (copy), [1] in-between (warp)
+                uint64_t n[2] = {}, clearsSkipped = 0, clears = 0;
+            } m_lite;
             std::vector<VkSemaphore> m_acqSems, m_acqGarbage; // acquire semaphores by id; signalled by an acquire and never waited (freed with the device idle)
             std::vector<uint32_t> m_acqFree;
             std::mutex m_acqMu;
@@ -1131,6 +1166,8 @@ namespace toa::render
             if (m_device)
             {
                 stopShowThread();
+                if (m_a4k && m_a4k->worker.joinable())
+                    m_a4k->worker.join(); // PS2X_MOVIE_UPSCALE: its pipelines use the pipeline cache closed below
                 if (m_recording)
                 {
                     vk.vkCmdEndRendering(m_cmd);
@@ -1233,6 +1270,7 @@ namespace toa::render
                     vk.vkDestroyDescriptorSetLayout(m_device, m_warp.setLayout, nullptr);
                 m_warp.ring[0].reset(), m_warp.ring[1].reset(), m_warp.luma[0].reset(), m_warp.luma[1].reset(), m_warp.coarse.reset(),
                     m_warp.fine.reset(), m_warp.fineMed.reset();
+                a4kTeardown();
                 m_fxaa.scratch.reset();
                 if (m_fxaa.pipe)
                     vk.vkDestroyPipeline(m_device, m_fxaa.pipe, nullptr);
@@ -1283,6 +1321,9 @@ namespace toa::render
                     vk.vkDestroyFence(m_device, m_fence, nullptr);
                 if (m_timingPool)
                     vk.vkDestroyQueryPool(m_device, m_timingPool, nullptr);
+                if (m_lite.pool)
+                    vk.vkDestroyQueryPool(m_device, m_lite.pool, nullptr);
+                m_lite.pool = VK_NULL_HANDLE;
                 if (m_pool)
                     vk.vkDestroyCommandPool(m_device, m_pool, nullptr);
                 for (const LbPooled &e : m_lbPool) // level B
@@ -2467,7 +2508,7 @@ namespace toa::render
                     }
                 }
                 else
-                    ok = fail("submit", r);
+                    ok = fail("submit", r), ++m_a4kSubmitFails; // PS2X_MOVIE_UPSCALE: its timing reads are not trusted
                 m_stampLast = -1;
                 // This flight goes to its seat; recording goes on in the oldest one, once its submission is done.
                 Flight &done = m_flights[m_flight];
@@ -4290,7 +4331,11 @@ namespace toa::render
                 return false;
             }
             if (m_surface)
+            {
+                m_a4kReattach = true; // PS2X_MOVIE_UPSCALE: not the game's end
                 detachPresent();
+                m_a4kReattach = false;
+            }
             VkResult r = VK_ERROR_EXTENSION_NOT_PRESENT;
 #ifdef _WIN32
             if (window.kind == PresentWindow::Kind::Win32 && window.window && m_createWin32Surface)
@@ -4362,6 +4407,7 @@ namespace toa::render
             pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
             pci.queueFamilyIndex = m_queueFamily;
             VkResult r = vk.vkCreateCommandPool(m_device, &pci, nullptr, &m_presentPool);
+            m_a4kWindow = true; // PS2X_MOVIE_UPSCALE: this device presents (its exit line)
             if (r != VK_SUCCESS)
                 return fail("vkCreateCommandPool (present)", r);
             for (PresentSlot &slot : m_slots)
@@ -4456,7 +4502,9 @@ namespace toa::render
             if (!m_device || (!m_surface && !m_presentPool))
                 return;
             stopShowThread();
-            vk.vkDeviceWaitIdle(m_device);
+            const bool idle = vk.vkDeviceWaitIdle(m_device) == VK_SUCCESS;
+            if (!m_a4kReattach)
+                a4kExitLine("window detach", idle); // PS2X_MOVIE_UPSCALE: the game's end or a new window (the process may not destroy the device)
             retireSwapchains(true);
             destroyAcqSems();
             if (m_showLogged)
@@ -4481,6 +4529,19 @@ namespace toa::render
                              m_showCounters.submitCalls ? m_showCounters.submitMicros / 1000.0 / static_cast<double>(m_showCounters.submitCalls) : 0.0,
                              static_cast<unsigned long long>(m_showCounters.submitCalls), m_showCounters.submitMaxMicros / 1000.0,
                              static_cast<unsigned long long>(m_showCounters.stops), static_cast<unsigned long long>(m_showCounters.fallbacks));
+                if (m_betweenPace.decided)
+                    std::fprintf(stderr, "[gs] in-between pacing: %llu in-betweens paced, %.1f ms total wait, %llu posted at once (no spare GS time); hold CPU %.1f ms (PS2X_PACE_LITE %s)\n",
+                                 static_cast<unsigned long long>(m_betweenPace.paced), m_betweenPace.waitMs,
+                                 static_cast<unsigned long long>(m_betweenPace.noRoom), m_betweenPace.holdCpuMs, paceLiteOn() ? "on" : "off");
+                {
+                    const LiteStamps &l = m_lite;
+                    const auto mean = [](double v, uint64_t n) { return n ? v / static_cast<double>(n) : 0.0; };
+                    std::fprintf(stderr, "[gs] pace-lite GPU per show (slot stamps): in-between %llu: warp %.3f, clear+sharp %.3f, blit+rest %.3f, all %.3f ms; "
+                                 "real %llu: clear+sharp %.3f, blit+rest %.3f, all %.3f ms; swapchain clears %llu, skipped (picture covers the image) %llu\n",
+                                 static_cast<unsigned long long>(l.n[1]), mean(l.warpMs[1], l.n[1]), mean(l.sharpMs[1], l.n[1]), mean(l.restMs[1], l.n[1]),
+                                 mean(l.allMs[1], l.n[1]), static_cast<unsigned long long>(l.n[0]), mean(l.sharpMs[0], l.n[0]), mean(l.restMs[0], l.n[0]),
+                                 mean(l.allMs[0], l.n[0]), static_cast<unsigned long long>(l.clears), static_cast<unsigned long long>(l.clearsSkipped));
+                }
                 if (t.gridHeld.load())
                     std::fprintf(stderr, "[gs] native show thread: %llu shows held to one present spacing after the previous one (PS2X_PRESENT_GRID)\n",
                                  static_cast<unsigned long long>(t.gridHeld.load()));
@@ -4950,6 +5011,7 @@ namespace toa::render
             if (!m_show.running())
                 return;
             warpShowPredict() = nullptr;
+            warpBetweenPace() = nullptr;
             const std::vector<ShowImage> left = m_show.stop();
             for (const ShowImage &l : left)
                 taintAcqSem(l.sem);
@@ -4981,10 +5043,12 @@ namespace toa::render
             {
                 const char *v = std::getenv("PS2X_PRESENT_QUEUE_CAP");
                 if (!v || !*v)
-                    return 2u;
+                    return 2u; // blk60c-1220: the default, below
                 const int n = std::atoi(v);
                 return static_cast<uint32_t>(std::clamp(n, 0, 6));
             }();
+            // blk60c-1220: default 2 everywhere (blk60b-1220 PC: in-between pacing with cap 2 shows as many pictures as cap 4, field 141.5 against
+            // 143.5 shows/s, at far lower delay: post to present p50 2.3 against 17.3 ms). blk60-1220's cap 4 with in-betweens is the knob's 4.
             return cap;
         }
 
@@ -5065,6 +5129,8 @@ namespace toa::render
                 cpuMs = threadCpuMs(cpuFrom, threadCpuNow());
                 m_showLastWall.store(static_cast<uint64_t>(wallMs * 1000.0), std::memory_order_relaxed);
                 m_showLastCpu.store(static_cast<uint64_t>(cpuMs * 1000.0), std::memory_order_relaxed);
+                if (job.panel && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+                    panelShownPresents().fetch_add(1, std::memory_order_relaxed); // play-hang-1221
                 if (r == VK_SUCCESS)
                     return ShowPresentResult::Ok;
                 if (r == VK_SUBOPTIMAL_KHR)
@@ -5100,6 +5166,12 @@ namespace toa::render
             m_showQueueLock = !m_showSecondQueue;
             warpShowThreadActive().store(true);
             warpShowPredict() = [this](double gapMs) { return m_show.predictStart(gapMs); }; // fps-cap-1214 h (b)
+            // pace-b-1220: with only one picture in the ring even an in-between is a real copy (m_warpCopy).
+            m_betweenPace.canWait = [this](double now, double spacing)
+            {
+                return m_warp.count >= 2 && m_show.canPaceBetween(now, spacing);
+            };
+            warpBetweenPace() = &m_betweenPace;
             if (!m_showLogged)
             {
                 m_showLogged = true;
@@ -5153,9 +5225,9 @@ namespace toa::render
             ShowImage img;
             // boss-delay-1217 (GS thread): 100 ms for a waiting show, none right after a timeout while the presenter has not ended a present
             // call since (the fallback of a frame whose show timed out does not wait for the same stuck display a second time).
-            // cap 0: 100 ms every time, as before the cap (codex rb1218 #4).
+            // cap 0: 100 ms every time, as before the cap.
             const uint32_t cap = presentQueueCap();
-            // the count before this show's wait: a present call that ends during the wait never makes the stamp below stricter (codex v9)
+            // the count before this show's wait: a present call that ends during the wait never makes the stamp below stricter
             const uint64_t ends0 = m_show.stats.callEnds.load(std::memory_order_relaxed);
             const double waitBudget = cap > 0u && ends0 == g_showTimedOutAt ? 0.0 : 100.0;
             if (m_showNoWait)
@@ -5338,13 +5410,32 @@ namespace toa::render
             const auto phase0 = PhaseClock::now();
             PresentSlot &slot = m_slots[m_slot];
             if (!slotReady(slot, merge.width, merge.height))
+            {
+                if (merge.movieUpscale && m_a4k && !slot.submitted) // the slot's fence was fine: its 2x images failed
+                {
+                    a4kOff("the 2x picture could not be made");
+                    a4kFreeImages(); // give the memory back for the old size
+                    m_error.clear(); // not the renderer's failure: this present is skipped, the next one is the old size
+                    return PresentResult::Skipped;
+                }
                 return PresentResult::Failed;
+            }
             const auto phase1 = PhaseClock::now();
             m_phases.slot = ms(phase0, phase1);
             VkTexture *scratch = nullptr; // PresentMerge::fxaa: the merge writes it, fxaaPass the picture
-            if (merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
+            // PS2X_MOVIE_UPSCALE: the merge writes the movie at the renderer's scale into the pass's own image, the pass the picture
+            VkDescriptorSet a4kSet = VK_NULL_HANDLE;
+            const bool a4k = merge.movieUpscale && m_a4k && m_a4k->set && m_a4k->w1 * 2u == merge.width && m_a4k->h1 * 2u == merge.height &&
+                             m_a4k->scale == std::max(merge.scale, 1u);
+            if (merge.movieUpscale && !a4k)
+                return PresentResult::Skipped; // not ready for this size (the back end asks movieUpscaleReady first): not expected
+            const uint32_t mergeW = a4k ? m_a4k->w1 * m_a4k->scale : merge.width, mergeH = a4k ? m_a4k->h1 * m_a4k->scale : merge.height;
+            if (!a4k && merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
                 return PresentResult::Failed;
-            const uint32_t setCount = scratch ? 2u : 1u;
+            const bool fxaaOn = scratch != nullptr;
+            if (a4k)
+                scratch = m_a4k->merged.get();
+            const uint32_t setCount = fxaaOn ? 2u : 1u;
             if (m_texelsSets + 2u * setCount > kTexelsSets && (m_site = WaitSite::PresentTexelsSets, !drain())) // the pool is reset when the submission is done
                 return PresentResult::Failed;
             const VkDescriptorSetLayout setLayouts[2] = {m_mergeSetLayout, m_mergeSetLayout};
@@ -5371,8 +5462,10 @@ namespace toa::render
             wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wr.pImageInfo = images;
             vk.vkUpdateDescriptorSets(m_device, 1, &wr, 0, nullptr);
-            if (scratch)
+            if (fxaaOn)
                 fxaaBind(sets[1], *scratch, image);
+            if (a4k && !a4kTargetSet(image, a4kSet))
+                return PresentResult::Skipped; // said once; the next present is the plain one
 
             MergeConstants k{};
             auto circuitConstants = [](const MergeCircuit &c, int32_t *rect, uint32_t *div)
@@ -5392,10 +5485,10 @@ namespace toa::render
             k.origin[1] = merge.y0;
             k.origin[2] = merge.hstep;
             k.origin[3] = merge.vstep;
-            k.size[0] = merge.width;
-            k.size[1] = merge.height;
+            k.size[0] = mergeW;
+            k.size[1] = mergeH;
             k.size[2] = std::max(merge.scale, 1u);
-            k.size[3] = (merge.mmod ? 1u : 0u) | (merge.slbg ? 2u : 0u) | ((merge.alp & 0xFFu) << 8);
+            k.size[3] = merge.modeBits();
             k.bgcolor = merge.bgcolor;
 
             // After the frames that drew the targets, in m_cmd: one submission (and the read-back when asked).
@@ -5417,9 +5510,11 @@ namespace toa::render
             vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipeline);
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
-            vk.vkCmdDispatch(m_cmd, (merge.width + 7u) / 8u, (merge.height + 7u) / 8u, 1);
-            if (scratch)
+            vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
+            if (fxaaOn)
                 fxaaPass(sets[1], *scratch, merge.width, merge.height);
+            if (a4k)
+                a4kRecord(a4kSet);
             barrier(m_cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             if (sources[1] != sources[0])
                 barrier(m_cmd, *sources[1], VK_IMAGE_ASPECT_COLOR_BIT, layout1);
@@ -5810,6 +5905,7 @@ namespace toa::render
         {
             if (m_warp.ring[0] && m_warp.width == width && m_warp.height == height)
                 return true;
+            m_warp.width = m_warp.height = 0; // a remake that fails half way is never taken for a whole set
             const VkImageUsageFlags storage = VK_IMAGE_USAGE_STORAGE_BIT;
             for (int i = 0; i < 2; ++i)
             {
@@ -5882,16 +5978,34 @@ namespace toa::render
                 sources[0] = sources[1];
             if (!sources[1])
                 sources[1] = sources[0];
-            if (!warpInit() || !warpImages(merge.width, merge.height))
+            const bool warpReady = warpInit();
+            if (!warpReady || !warpImages(merge.width, merge.height))
             {
+                if (warpReady && merge.movieUpscale && m_a4k)
+                {
+                    a4kOff("the 2x warp pictures could not be made");
+                    a4kFreeImages(); // give the memory back for the old size
+                    m_error.clear(); // not the renderer's failure: this present is skipped, the next one is the old size
+                    return PresentResult::Skipped;
+                }
                 if (m_error.empty())
                     m_error = "Vulkan: the warp images could not be made";
                 return PresentResult::Failed;
             }
             VkTexture *scratch = nullptr; // PresentMerge::fxaa: the merge writes it, fxaaPass the picture
-            if (merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
+            // PS2X_MOVIE_UPSCALE: the merge writes the movie at the renderer's scale into the pass's own image, the pass the picture
+            VkDescriptorSet a4kSet = VK_NULL_HANDLE;
+            const bool a4k = merge.movieUpscale && m_a4k && m_a4k->set && m_a4k->w1 * 2u == merge.width && m_a4k->h1 * 2u == merge.height &&
+                             m_a4k->scale == std::max(merge.scale, 1u);
+            if (merge.movieUpscale && !a4k)
+                return PresentResult::Skipped; // not ready for this size (the back end asks movieUpscaleReady first): not expected
+            const uint32_t mergeW = a4k ? m_a4k->w1 * m_a4k->scale : merge.width, mergeH = a4k ? m_a4k->h1 * m_a4k->scale : merge.height;
+            if (!a4k && merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
                 return PresentResult::Failed;
-            const uint32_t setCount = scratch ? 2u : 1u;
+            const bool fxaaOn = scratch != nullptr;
+            if (a4k)
+                scratch = m_a4k->merged.get();
+            const uint32_t setCount = fxaaOn ? 2u : 1u;
             if (m_texelsSets + 2u * setCount > kTexelsSets && (m_site = WaitSite::PresentTexelsSets, !drain()))
                 return PresentResult::Failed;
             const VkDescriptorSetLayout setLayouts[2] = {m_mergeSetLayout, m_mergeSetLayout};
@@ -5924,8 +6038,10 @@ namespace toa::render
             wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wr.pImageInfo = images;
             vk.vkUpdateDescriptorSets(m_device, 1, &wr, 0, nullptr);
-            if (scratch)
+            if (fxaaOn)
                 fxaaBind(sets[1], *scratch, image);
+            if (a4k && !a4kTargetSet(image, a4kSet))
+                return PresentResult::Skipped; // said once; the next present is the plain one
 
             MergeConstants k{};
             auto circuitConstants = [](const MergeCircuit &c, int32_t *rect, uint32_t *div)
@@ -5945,10 +6061,10 @@ namespace toa::render
             k.origin[1] = merge.y0;
             k.origin[2] = merge.hstep;
             k.origin[3] = merge.vstep;
-            k.size[0] = merge.width;
-            k.size[1] = merge.height;
+            k.size[0] = mergeW;
+            k.size[1] = mergeH;
             k.size[2] = std::max(merge.scale, 1u);
-            k.size[3] = (merge.mmod ? 1u : 0u) | (merge.slbg ? 2u : 0u) | ((merge.alp & 0xFFu) << 8);
+            k.size[3] = merge.modeBits();
             k.bgcolor = merge.bgcolor;
 
             if (!commands())
@@ -5970,9 +6086,11 @@ namespace toa::render
             vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipeline);
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
-            vk.vkCmdDispatch(m_cmd, (merge.width + 7u) / 8u, (merge.height + 7u) / 8u, 1);
-            if (scratch)
+            vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
+            if (fxaaOn)
                 fxaaPass(sets[1], *scratch, merge.width, merge.height);
+            if (a4k)
+                a4kRecord(a4kSet);
             if (sources[1] != sources[0])
                 barrier(m_cmd, *sources[1], VK_IMAGE_ASPECT_COLOR_BIT, layout1);
             barrier(m_cmd, *sources[0], VK_IMAGE_ASPECT_COLOR_BIT, layout0);
@@ -6043,7 +6161,16 @@ namespace toa::render
             const auto phase0 = PhaseClock::now();
             PresentSlot &slot = m_slots[m_slot];
             if (!slotReady(slot, merge.width, merge.height))
+            {
+                if (merge.movieUpscale && m_a4k && !slot.submitted) // the slot's fence was fine: its 2x images failed
+                {
+                    a4kOff("the 2x picture could not be made");
+                    a4kFreeImages(); // give the memory back for the old size
+                    m_error.clear(); // not the renderer's failure: this present is skipped, the next one is the old size
+                    return PresentResult::Skipped;
+                }
                 return PresentResult::Failed;
+            }
             const auto phase1 = PhaseClock::now();
             m_phases.slot = ms(phase0, phase1);
             m_warpCopy = merge.warpT >= 0.999f || m_warp.count < 2;
@@ -6122,6 +6249,32 @@ namespace toa::render
                 vmaFlushAllocation(m_allocator, slot.staging.allocation, 0, VK_WHOLE_SIZE);
             }
 
+            // pace-lite-1220 probe: the stamps of this slot's last show (its fence is done: the slot is recorded again)
+            const uint32_t liteSlot = static_cast<uint32_t>(&slot - m_slots);
+            if (!m_lite.tried && m_timingPool)
+            {
+                m_lite.tried = true;
+                VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+                qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+                qi.queryCount = 4u * kMaxSlots;
+                if (vk.vkCreateQueryPool(m_device, &qi, nullptr, &m_lite.pool) != VK_SUCCESS)
+                    m_lite.pool = VK_NULL_HANDLE;
+            }
+            if (m_lite.pool && m_lite.pending[liteSlot])
+            {
+                m_lite.pending[liteSlot] = false;
+                uint64_t t[4] = {};
+                if (vk.vkGetQueryPoolResults(m_device, m_lite.pool, 4u * liteSlot, 4u, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                {
+                    const auto d = [&](int a, int b) { return static_cast<double>((t[b] - t[a]) & m_timingMask) * m_timingPeriod / 1e6; };
+                    const int k = m_lite.warp[liteSlot] ? 1 : 0;
+                    ++m_lite.n[k];
+                    m_lite.warpMs[k] += d(0, 1);
+                    m_lite.sharpMs[k] += d(1, 2);
+                    m_lite.restMs[k] += d(2, 3);
+                    m_lite.allMs[k] += d(0, 3);
+                }
+            }
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             if ((r = vk.vkBeginCommandBuffer(slot.cmd, &bi)) != VK_SUCCESS)
@@ -6129,6 +6282,12 @@ namespace toa::render
                 fail("vkBeginCommandBuffer (present)", r);
                 showEntryLost(slot);
                 return PresentResult::Failed;
+            }
+            const bool liteStamp = m_lite.pool != VK_NULL_HANDLE && m_warpMode == 2;
+            if (liteStamp)
+            {
+                vk.vkCmdResetQueryPool(slot.cmd, m_lite.pool, 4u * liteSlot, 4u);
+                vk.vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_lite.pool, 4u * liteSlot);
             }
             if (drawOverlay)
                 drawOverlay = overlayUpload(slot, *overlay);
@@ -6149,6 +6308,8 @@ namespace toa::render
                 vk.vkCmdPushConstants(slot.cmd, m_warp.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
                 vk.vkCmdDispatch(slot.cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1);
             }
+            if (liteStamp)
+                vk.vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_lite.pool, 4u * liteSlot + 1u);
             if (rgba)
             {
                 source.layout = VK_IMAGE_LAYOUT_UNDEFINED; // its last contents are not needed
@@ -6181,13 +6342,6 @@ namespace toa::render
                 di.pImageMemoryBarriers = &b;
                 vk.vkCmdPipelineBarrier2(slot.cmd, &di);
             };
-            targetBarrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
-            const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-            const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            vk.vkCmdClearColorImage(slot.cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
-            targetBarrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
             // The fit rectangle is in the area's pixels; the swapchain can differ from the area for a moment (a resize
             // between the size read and the swapchain): scaled to it, then clipped.
             auto scaled = [](int32_t v, uint32_t to, uint32_t from)
@@ -6196,6 +6350,20 @@ namespace toa::render
             const int32_t y0 = std::clamp(scaled(dst.y0, m_swapExtent.height, areaHeight), 0, int32_t(m_swapExtent.height));
             const int32_t x1 = std::clamp(scaled(dst.x1, m_swapExtent.width, areaWidth), 0, int32_t(m_swapExtent.width));
             const int32_t y1 = std::clamp(scaled(dst.y1, m_swapExtent.height, areaHeight), 0, int32_t(m_swapExtent.height));
+            targetBarrier(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                          VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            // pace-lite-1220 G3: a picture that covers the whole image (no bars) leaves nothing of the clear: no clear then.
+            if (paceLiteOn() && x0 == 0 && y0 == 0 && x1 == int32_t(m_swapExtent.width) && y1 == int32_t(m_swapExtent.height))
+                ++m_lite.clearsSkipped;
+            else
+            {
+                ++m_lite.clears;
+                const VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+                const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vk.vkCmdClearColorImage(slot.cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &whole);
+                targetBarrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                              VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            }
             if (x1 > x0 && y1 > y0)
             {
                 // PS2X_NATIVE_PRESENT_REDUCE=1 (test, default off): a LINEAR blit of more than 2:1 reads only 2x2 texels per output pixel and skips the rest
@@ -6311,6 +6479,8 @@ namespace toa::render
                         std::fprintf(stderr, "[gs] native present: reducing %ux%u into %ux%u by halving (PS2X_NATIVE_PRESENT_REDUCE)\n", width, height, dw, dh);
                     }
                 }
+                if (liteStamp)
+                    vk.vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_lite.pool, 4u * liteSlot + 2u);
                 VkImageBlit blit{};
                 blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 blit.srcOffsets[1] = {int32_t(rw), int32_t(rh), 1};
@@ -6334,6 +6504,11 @@ namespace toa::render
             else
                 targetBarrier(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                               VK_ACCESS_2_NONE);
+            if (liteStamp)
+            {
+                vk.vkCmdWriteTimestamp2(slot.cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_lite.pool, 4u * liteSlot + 3u);
+                m_lite.warp[liteSlot] = !m_warpCopy;
+            }
             if ((r = vk.vkEndCommandBuffer(slot.cmd)) != VK_SUCCESS)
             {
                 fail("vkEndCommandBuffer (present)", r);
@@ -6366,12 +6541,15 @@ namespace toa::render
             if (r != VK_SUCCESS)
             {
                 fail("vkQueueSubmit (present)", r);
+                ++m_a4kSubmitFails; // PS2X_MOVIE_UPSCALE: its timing reads are not trusted
                 unsubmittedGarbage(slot);
                 showEntryLost(slot);
                 return PresentResult::Failed;
             }
             if (m_timingPool)
                 m_timingPending[pair] = true;
+            if (liteStamp)
+                m_lite.pending[liteSlot] = (x1 > x0 && y1 > y0); // submitted; stamp 2 sits in the blit branch
             const auto presentFrom = std::chrono::steady_clock::now();
             m_phases.queueSubmit = std::chrono::duration<double, std::milli>(presentFrom - submitFrom).count();
             slot.submitted = true;
@@ -6381,6 +6559,7 @@ namespace toa::render
                 // The presenter thread presents it (at the show's target time, paced); an acquired image is always presented.
                 ShowJob job;
                 job.image = {index, slot.acqSem};
+                job.panel = presentCarriesPanel(); // play-hang-1221
                 const double target = warpShowTarget().exchange(-1.0);
                 job.targetMs = target;
                 job.paced = target > 0.0;
@@ -6486,7 +6665,7 @@ namespace toa::render
             {
                 const char *om = std::getenv("PS2X_FRAME_RATE_OBSERVE_MEDIAN");
                 const char *ws = std::getenv("PS2X_WARP_STAMPS");
-                if (!(ws && *ws == '1') && !(om && *om == '1' && nativeFrameRate() > 60u))
+                if (!(ws && *ws == '1') && !(om && *om == '1' && (nativeFrameRate() > 60u || fieldBetweenArmed60())))
                     return;
             }
             VkPhysicalDeviceProperties p;
@@ -7074,6 +7253,8 @@ namespace toa::render
             m_swapUsage = 0;
             m_overlayWanted = m_overlayOff = false;
         }
+
+#include "vk_movie_upscale.inc" // PS2X_MOVIE_UPSCALE (anime4k-build-1219)
     }
 
     std::unique_ptr<Device> createVulkanDevice(const DeviceOptions &options, std::string &error)

@@ -73,6 +73,18 @@
 
 namespace ps2x::toasave
 {
+    // A path as UTF-8 text, for logs and notes. path::string() converts to the Windows code page there and throws on
+    // a name that page cannot hold (a save folder under a non-ASCII user name, a stray file in it).
+    inline std::string pathText(const std::filesystem::path &path)
+    {
+        const std::u8string text = path.u8string();
+        return std::string(reinterpret_cast<const char *>(text.data()), text.size());
+    }
+    inline bool asciiName(std::string_view name)
+    {
+        return std::all_of(name.begin(), name.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80u; });
+    }
+
     inline constexpr std::string_view kGameCode = TOA_S("SLUS-21386");
     inline constexpr std::string_view kSlotPrefix = TOA_S("BASLUS-21386_TOA_");
     inline constexpr std::string_view kSystemDir = TOA_S("BASLUS-21386_TOASYS");
@@ -1396,7 +1408,7 @@ namespace ps2x::toasave
 #if defined(_WIN32)
         const int fd = _wopen(temporary.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
         if (fd < 0)
-            return why = "create " + temporary.string() + ": " + errnoText(), false;
+            return why = "create " + pathText(temporary) + ": " + errnoText(), false;
         for (size_t at = 0; ok && at < bytes.size();)
         {
             const int done = _write(fd, bytes.data() + at, unsigned((std::min)(bytes.size() - at, size_t{1} << 30)));
@@ -1405,7 +1417,7 @@ namespace ps2x::toasave
         }
         ok = ok && _commit(fd) == 0;
         if (!ok)
-            why = "write " + temporary.string() + ": " + errnoText();
+            why = "write " + pathText(temporary) + ": " + errnoText();
         ok = _close(fd) == 0 && ok;
 #else
         int fd;
@@ -1413,7 +1425,7 @@ namespace ps2x::toasave
             fd = ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         while (fd < 0 && errno == EINTR);
         if (fd < 0)
-            return why = "create " + temporary.string() + ": " + errnoText(), false;
+            return why = "create " + pathText(temporary) + ": " + errnoText(), false;
         for (size_t at = 0; ok && at < bytes.size();)
         {
             const ssize_t done = ::write(fd, bytes.data() + at, bytes.size() - at);
@@ -1428,7 +1440,7 @@ namespace ps2x::toasave
         while (ok && synced != 0 && errno == EINTR);
         ok = ok && synced == 0;
         if (!ok)
-            why = "write " + temporary.string() + ": " + errnoText();
+            why = "write " + pathText(temporary) + ": " + errnoText();
         ok = ::close(fd) == 0 && ok;
 #endif
         std::error_code error;
@@ -1436,13 +1448,13 @@ namespace ps2x::toasave
         {
             std::filesystem::remove(temporary, error); // our own partial temp file
             if (why.empty())
-                why = "close " + temporary.string() + " failed";
+                why = "close " + pathText(temporary) + " failed";
             return false;
         }
         std::filesystem::rename(temporary, path, error);
         if (error)
         {
-            why = "rename " + temporary.string() + ": " + error.message();
+            why = "rename " + pathText(temporary) + ": " + error.message();
             std::filesystem::remove(temporary, error);
             return false;
         }
@@ -1618,7 +1630,7 @@ namespace ps2x::toasave
         std::error_code error;
         std::filesystem::rename(from, to, error);
         if (error)
-            return why = "rename " + from.string() + ": " + error.message(), false;
+            return why = "rename " + pathText(from) + ": " + error.message(), false;
         syncFolder(to.parent_path());
         return true;
     }
@@ -1644,7 +1656,9 @@ namespace ps2x::toasave
         std::filesystem::directory_iterator it(folder, error), end;
         for (; !error && it != end; it.increment(error))
         {
-            const std::string name = it->path().filename().string();
+            const std::string name = pathText(it->path().filename());
+            if (!asciiName(name))
+                continue; // not a name this store writes (all ASCII), and not one to make a path from again
             std::error_code typeError;
             if (name.size() <= kExtension.size() || name.compare(name.size() - kExtension.size(), kExtension.size(), kExtension) != 0 ||
                 !it->is_regular_file(typeError))
@@ -1708,7 +1722,7 @@ namespace ps2x::toasave
     {
         std::error_code error;
         if (!std::filesystem::is_directory(folder, error))
-            return why = folder.string() + " does not exist", false;
+            return why = pathText(folder) + " does not exist", false;
         const std::vector<LoadedSlot> slots = loadSlots(folder, true);
         const std::vector<const LoadedSlot *> good = cardOrder(slots);
         std::vector<const Dir *> dirs;
@@ -1944,7 +1958,7 @@ namespace ps2x::toasave
                 else
                     log("no room on the 8 MB card for %s: the game does not see it (the file is kept)", good[i]->file.c_str());
             }
-            log("%s: %zu save file%s on the card%s", m_folder.string().c_str(), placed, placed == 1u ? "" : "s",
+            log("%s: %zu save file%s on the card%s", pathText(m_folder).c_str(), placed, placed == 1u ? "" : "s",
                 slots.size() > placed ? " (others refused, see above)" : "");
             return std::move(built.image);
         }
@@ -2085,7 +2099,7 @@ namespace ps2x::toasave
                 if (!renameDurable(main, aside, why))
                     return false;
                 log("%s did not check out and the game saved over it: the old file is kept as %s", file.c_str(),
-                    aside.filename().string().c_str());
+                    pathText(aside.filename()).c_str());
                 slot.onDisk = false;
             }
             else if (slot.onDisk && slot.good && (!slot.wroteThisRun || now - slot.lastWrite > kBurst))
@@ -2227,7 +2241,9 @@ namespace ps2x::toasave
             std::error_code error;
             for (std::filesystem::directory_iterator it(m_folder, error), end; !error && it != end; it.increment(error))
             {
-                const std::string name = it->path().filename().string();
+                const std::string name = pathText(it->path().filename());
+                if (!asciiName(name))
+                    continue;
                 if (name.size() <= kParkedExt.size() || name.compare(name.size() - kParkedExt.size(), kParkedExt.size(), kParkedExt) != 0 ||
                     name.compare(0, stem.size(), stem) != 0)
                     continue;
@@ -2249,7 +2265,7 @@ namespace ps2x::toasave
             std::snprintf(card, sizeof(card), "%04u-%02u-%02u %02u:%02u:%02u", unsigned(e[6] | e[7] << 8), unsigned(e[5]), unsigned(e[4]),
                           unsigned(e[3]), unsigned(e[2]), unsigned(e[1]));
             std::string text = "{\n  \"kind\": \"parked\",\n  \"directory\": \"" + dirName + "\",\n  \"source\": \"card\",\n  \"card\": \"" +
-                               m_import.filename().string() + "\",\n  \"card_entry_modified\": \"" + card +
+                               pathText(m_import.filename()) + "\",\n  \"card_entry_modified\": \"" + card +
                                "\",\n  \"parked_at\": \"" + isoTime(importedAt) + "\",\n  \"parked_at_unix\": " +
                                std::to_string(static_cast<long long>(importedAt)) + "\n}\n";
             std::string why;
@@ -2266,8 +2282,10 @@ namespace ps2x::toasave
             if (error || it == std::filesystem::directory_iterator())
                 return true; // missing or empty: nothing to lose
             const std::string stamp = std::to_string(static_cast<long long>(std::time(nullptr)));
-            const std::filesystem::path done = m_folder.parent_path() / (m_folder.filename().string() + ".pre-import-" + stamp);
-            const std::filesystem::path tmp = done.string() + ".tmp";
+            std::filesystem::path done = m_folder.parent_path() / m_folder.filename();
+            done += ".pre-import-" + stamp;
+            std::filesystem::path tmp = done;
+            tmp += ".tmp";
             std::filesystem::remove_all(tmp, error);
             std::filesystem::copy(m_folder, tmp, std::filesystem::copy_options::recursive, error);
             if (error)
@@ -2282,7 +2300,7 @@ namespace ps2x::toasave
                 why = "backup rename: " + error.message();
                 return false;
             }
-            log("import: savedata copied to %s before the first merge write", done.string().c_str());
+            log("import: savedata copied to %s before the first merge write", pathText(done).c_str());
             return true;
         }
 
@@ -2295,7 +2313,7 @@ namespace ps2x::toasave
             std::string why;
             if (!readFile(m_import, image, kImageSize, why) || image.size() != kImageSize)
             {
-                log("%s not imported (%s): the file is left as it is", m_import.string().c_str(),
+                log("%s not imported (%s): the file is left as it is", pathText(m_import).c_str(),
                     why.empty() ? "not an 8 MB card" : why.c_str());
                 return;
             }
@@ -2315,7 +2333,7 @@ namespace ps2x::toasave
             const Decoded card = decodeCard(image.data(), image.size());
             if (!card.formatted)
             {
-                log("%s is not a formatted card: nothing imported; the file is left as it is", m_import.string().c_str());
+                log("%s is not a formatted card: nothing imported; the file is left as it is", pathText(m_import).c_str());
                 return;
             }
             // the saves already in savedata (for "same content")
@@ -2428,7 +2446,7 @@ namespace ps2x::toasave
                     std::filesystem::create_directories(m_folder, error);
                     if (error)
                     {
-                        log("import of %s failed (%s): the card file is left as it is", m_import.string().c_str(),
+                        log("import of %s failed (%s): the card file is left as it is", pathText(m_import).c_str(),
                             error.message().c_str());
                         return;
                     }
@@ -2439,7 +2457,7 @@ namespace ps2x::toasave
                     if (!backupFolder(why))
                     {
                         log("import of %s stopped (%s): savedata is unchanged, the next start tries again",
-                            m_import.string().c_str(), why.c_str());
+                            pathText(m_import).c_str(), why.c_str());
                         return;
                     }
                     backedUp = true;
@@ -2448,7 +2466,7 @@ namespace ps2x::toasave
                 if (!writeAtomic(m_folder / file, encodeFile(dir, where, card.order[i], savedAt), why))
                 {
                     log("import of %s failed at %s (%s): the card file is left as it is, and the next start tries again",
-                        m_import.string().c_str(), file.c_str(), why.c_str());
+                        pathText(m_import).c_str(), file.c_str(), why.c_str());
                     break; // no card marker; the lines of the directories that went in are written below
                 }
                 if (parkedCopy)
@@ -2464,7 +2482,7 @@ namespace ps2x::toasave
                     ++parkedCount;
             }
             for (const std::string &name : card.damaged)
-                log("%s on %s does not read back: not imported", name.c_str(), m_import.string().c_str());
+                log("%s on %s does not read back: not imported", name.c_str(), pathText(m_import).c_str());
             if (foldered)
                 syncFolder(m_folder);
             const bool all = (imported + skipped) == card.dirs.size();
@@ -2472,7 +2490,7 @@ namespace ps2x::toasave
             if (!text.empty() && text.back() != '\n')
                 text += '\n';
             if (all)
-                text += "sha256 " + sha + "\ncard " + m_import.filename().string() + "\ntime " +
+                text += "sha256 " + sha + "\ncard " + pathText(m_import.filename()) + "\ntime " +
                         std::to_string(static_cast<long long>(std::time(nullptr))) + "\nimported " + std::to_string(imported) +
                         " renamed " + std::to_string(renamed) + " skipped " + std::to_string(skipped) + "\n";
             text += newLines;
@@ -2487,7 +2505,7 @@ namespace ps2x::toasave
                     log("import marker not written (%s): the import is checked again at the next start", why.c_str());
             }
             log("merged %zu save director%s from %s (left unchanged) into %s, %zu renamed to a free slot, %zu kept aside (system data), %zu skipped", imported,
-                imported == 1u ? "y" : "ies", m_import.string().c_str(), m_folder.string().c_str(), renamed, parkedCount, skipped);
+                imported == 1u ? "y" : "ies", pathText(m_import).c_str(), pathText(m_folder).c_str(), renamed, parkedCount, skipped);
         }
 
         std::filesystem::path m_folder;

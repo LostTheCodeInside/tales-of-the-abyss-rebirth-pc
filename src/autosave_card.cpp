@@ -262,10 +262,14 @@ namespace
     {
         g_check.store(Check::Runs, std::memory_order_release);
         card::onCardWorker([] {
-            Check answer = Check::Free;
-            if (slotFileThere())
+            Check answer = Check::Players; // a check that fails (it throws) leaves the slot alone, as a save of the player's
+            try
             {
-                answer = fileIsOurs(readNote()) ? Check::Ours : Check::Players;
+                answer = !slotFileThere() ? Check::Free : fileIsOurs(readNote()) ? Check::Ours : Check::Players;
+            }
+            catch (const std::exception &error)
+            {
+                std::fprintf(stderr, "[autosave-card] the slot check failed: %s\n", error.what());
             }
             g_check.store(answer, std::memory_order_release);
         });
@@ -319,6 +323,11 @@ namespace
     constexpr uint32_t kBlockPtr = TOA_A(0x5F4FBCu), kBlockSize = 0x8000u, kGameSize = 0x4DD00u;
     constexpr uint32_t kFieldExtra = TOA_A(0x5E60DCu);
     constexpr uint32_t kTitleMap = 648u, kEventBattleMap = 649u;
+    // The overlay in the shared range (id in its header: 3 = FIELD, also the world map). For a map number of 8000 or more the
+    // builder calls into the FIELD overlay (0x2E40E8: map < 0x1F40, else 0x6BD550 from 0x2E41FC); with the battle or movie
+    // overlay there that call has no target and the game stops. The map is the copy's (the last free control, maybe the map
+    // before the event) or the live one.
+    constexpr uint32_t kOverlayId = TOA_A(0x64B884u), kOverlayField = 3u, kFieldOverlayMaps = 8000u;
     constexpr uint32_t kModeField = 6u, kModeMovie = 5u, kModeBattle = 8u, kModeWorld = 9u;
     constexpr uint32_t kModeGameOver = 12u, kModeGameOverLoad = 13u;
 
@@ -424,7 +433,7 @@ namespace
         if (leader == 0u)
             return;
         uint8_t *game = to.game.data();
-        copyGuest(game + 0x3CCu, leader + 0x18u, 4u);
+        copyGuest(game + 0x3CCu, leader + 0x18u, 12u); // x, y, z (the game copies all three)
         copyGuest(game + 0x3D8u, leader + 0x58u, 4u);
         copyGuest(game + 0x4D848u, rd32(field + 0xC4u), 0x300u);
         copyGuest(game + 0x4DB68u, field + 0xDCu, 0x10u);
@@ -455,8 +464,17 @@ namespace
         else
             g_loadIdle = 0u;
         const uint32_t game = rd32(kGamePtr);
-        if (game == 0u || !g_available || g_cardFailed || !toa::autosave::enabled())
+        if (game == 0u || !g_available || g_cardFailed)
             return;
+        if (!toa::autosave::enabled())
+        {
+            // Off (also switched off live in the panel, sq-markers-070): nothing from before the switch may go into a
+            // save after a later live on (that waits for a map change, then starts from a fresh snapshot).
+            g_before.gameAt = 0u;
+            g_eventDone = true;
+            g_eventWants = false;
+            return;
+        }
         const uint32_t word = rd32(game + 0x3ACu) & 0xFFFFu, mode = word & 0xFFFu, map = rd32(kCurMap), field = rd32(kFieldPtr);
         const bool ready = (word & 0x8000u) != 0u;
         if (map == kTitleMap)
@@ -679,6 +697,14 @@ namespace
         {
             if (g_use.gameAt != 0u)
                 std::fprintf(stderr, "[autosave-card] the game's data moved since the copy before the event: the event's save is not built\n");
+            return false;
+        }
+        uint32_t copyMap = 0u;
+        std::memcpy(&copyMap, g_use.game.data() + 0x3C4u, sizeof copyMap);
+        if ((copyMap >= kFieldOverlayMaps || rd32(kCurMap) >= kFieldOverlayMaps) && rd32(kOverlayId) != kOverlayField)
+        {
+            std::fprintf(stderr, "[autosave-card] map %u / %u needs the field overlay, overlay %u is loaded: the event's save is not built\n",
+                         copyMap, rd32(kCurMap), rd32(kOverlayId));
             return false;
         }
         wr32(object + kBuiltPtr, 0u); // as the job does before its own run

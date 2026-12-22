@@ -69,6 +69,7 @@ namespace toa_region_jp
         {0x0011A288u, 0x001285A8u}, // reloc src/field60.cpp
         {0x0011A2ACu, 0x001285CCu}, // reloc src/cutscene_skip.cpp
         {0x0011A2B8u, 0x001285D8u}, // reloc src/cutscene_skip.cpp
+        {0x0011DA70u, 0x0012BD90u}, // reloc src/cutscene_skip.cpp
         {0x0011FE80u, 0x0012E1A0u}, // reloc tools/gen_local.py
         {0x00189B78u, 0x00197E98u}, // same tools/gen_local.py
         {0x00189C40u, 0x00197F60u}, // reloc tools/gen_local.py
@@ -194,6 +195,7 @@ namespace toa_region_jp
         {0x00203128u, 0x00211448u}, // order src/cri_audio/rna_native.cpp
         {0x00204CC0u, 0x00212FE0u}, // reloc src/cri_audio/cri_audio.cpp
         {0x0020A6A0u, 0x002189C0u}, // reloc src/field60.cpp
+        {0x00215910u, 0x00223C60u}, // reloc src/cutscene_skip.cpp
         {0x00215A30u, 0x00223D80u}, // reloc src/cutscene_skip.cpp
         {0x00216A80u, 0x00224DD0u}, // reloc src/autosave_card.cpp
         {0x00217380u, 0x002256D0u}, // reloc src/fast_load.cpp
@@ -309,6 +311,7 @@ namespace toa_region_jp
         {0x00335810u, 0x00122860u}, // same src/ee_native.cpp
         {0x00335844u, 0x00122894u}, // same src/ee_native.cpp
         {0x00335860u, 0x001228B0u}, // same src/ee_native.cpp
+        {0x00335D50u, 0x00122DA0u}, // reloc src/cutscene_skip.cpp
         {0x00336D00u, 0x00123D50u}, // reloc src/cri_audio/rna_native.cpp
         {0x00337940u, 0x00124990u}, // reloc: play main BGM, j 0x1244F0 with a2 = 0x7F (as USA j 0x3374A0)
         {0x003383F0u, 0x00125440u}, // reloc src/cutscene_skip.cpp (plays a sound effect)
@@ -385,6 +388,8 @@ namespace toa_region_jp
         {0x00685FF0u, 0x006883F0u}, // ovl-field src/field60.cpp
         {0x006875B0u, 0x00689D30u}, // manual src/fmv/sofdec.cpp
         {0x006885E4u, 0x0068A9A4u}, // manual src/field60.cpp
+        {0x0068A8D0u, 0x0068CC90u}, // manual src/field60.cpp (ship / Albiore step, jal 0x6BDB30 at 0x68CC88)
+        {0x0068CE60u, 0x0068F220u}, // manual src/field60.cpp (ship / Albiore step, jal 0x6BDB30 at 0x68F218)
         {0x0068DED8u, 0x00690838u}, // ovl-btl src/se_bank_guard.cpp
         {0x0069DFA0u, 0x006A0290u}, // ovl-field src/field60.cpp
         {0x006A0A40u, 0x006A2D30u}, // ovl-field src/field60.cpp
@@ -479,6 +484,7 @@ namespace toa_region_jp
 #define sub_00117AB0_0x117ab0 sub_00125E90_0x125e90
 #define sub_00118530_0x118530 sub_00126870_0x126870
 #define sub_0011A270_0x11a270 sub_00128590_0x128590
+#define sub_0011DA70_0x11da70 sub_0012BD90_0x12bd90
 #define sub_0018F930_0x18f930 sub_0019DC50_0x19dc50
 #define sub_0018FD90_0x18fd90 sub_0019E0B0_0x19e0b0
 #define sub_00193658_0x193658 sub_001A1978_0x1a1978
@@ -501,6 +507,7 @@ namespace toa_region_jp
 #define sub_001BC910_0x1bc910 sub_001CAC30_0x1cac30
 #define sub_001BCBE0_0x1bcbe0 sub_001CAF00_0x1caf00
 #define sub_001E0958_0x1e0958 sub_001EEC78_0x1eec78
+#define sub_00215910_0x215910 sub_00223C60_0x223c60
 #define sub_00217380_0x217380 sub_002256D0_0x2256d0
 #define sub_0021C320_0x21c320 sub_0022A670_0x22a670
 // no JP function for sub_00244550: left out (region_lint stops the build if code uses it)
@@ -527,6 +534,7 @@ namespace toa_region_jp
 #define sub_00330490_0x330490 sub_0011D440_0x11d440
 #define sub_00335100_0x335100 sub_00122150_0x122150
 #define sub_00335560_0x335560 sub_001225B0_0x1225b0
+#define sub_00335D50_0x335d50 sub_00122DA0_0x122da0
 #define sub_00335560 sub_001225B0
 #define sub_00337940_0x337940 sub_00124990_0x124990
 #define sub_003383F0_0x3383f0 sub_00125440_0x125440

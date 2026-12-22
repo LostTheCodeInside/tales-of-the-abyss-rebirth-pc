@@ -103,7 +103,9 @@ add_executable(toa main.cpp elf_digest.cpp overlays.cpp hle.cpp status.cpp ee_na
 target_sources(toa PRIVATE "${CMAKE_SOURCE_DIR}/launcher/config.cpp")
 target_sources(toa PRIVATE extra_artes.cpp) # second page of artes (issue 12), off by default
 target_sources(toa PRIVATE l2_switch.cpp) # L2 + D-pad character switch in battle, off by default
+target_sources(toa PRIVATE battle_subs.cpp) # subtitles for battle voices, on by default; without generated/battle_subs_text.inc nothing is bound
 target_sources(toa PRIVATE npc_unstick.cpp) # GitHub #23: a held scene's NPC stuck short of its walk target
+target_sources(toa PRIVATE side_quests.cpp) # side-quest markers (toasts, area notes, the panel's Side quests tab)
 # imstb_truetype.h for the panel raster only: the rest of toa (host_ui.cpp, the debug panel) uses the runtime's imgui.h.
 set_source_files_properties(overlay/panel_raster.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/thirdparty/pcsx2/3rdparty/imgui/include")
 if(APPLE)
@@ -199,10 +201,12 @@ endif()
 if(MSVC)
     target_compile_options(toa PRIVATE /fp:precise /W3 /utf-8)
     target_compile_definitions(toa PRIVATE _CRT_SECURE_NO_WARNINGS)
-    # /FORCE:MULTIPLE: raylib's CloseWindow against the Windows API's. Large stack: deep guest call chains run on the
-    # host stack. /DEBUG writes toa.pdb with the function names (the objects carry no other debug information), for
-    # profiling (host-profile) and crash stacks; /OPT:REF keeps the release default /DEBUG turns off.
-    target_link_options(toa PRIVATE /FORCE:MULTIPLE /STACK:16777216 /DEBUG /OPT:REF)
+    # /FORCE:MULTIPLE handles the raylib / WinAPI duplicate symbols. Disable with -DTOA_FORCE_MULTIPLE=OFF to test
+    # whether the current dependencies still require it. /DEBUG keeps function names for profiling and crash stacks.
+    if(TOA_FORCE_MULTIPLE)
+        target_link_options(toa PRIVATE /FORCE:MULTIPLE)
+    endif()
+    target_link_options(toa PRIVATE /STACK:16777216 /DEBUG /OPT:REF)
     target_link_libraries(toa PRIVATE dbghelp winmm)
 else()
     # Linux: the 16 MB stack of the guest's threads is set in main.cpp (pthread_setattr_default_np); the symbol table
@@ -313,8 +317,12 @@ if(TOA_REGION STREQUAL "JP")
     target_sources(toa PRIVATE extra_artes_jp.cpp)
     set_source_files_properties(l2_switch.cpp PROPERTIES HEADER_FILE_ONLY ON) # USA functions too: no-op install()
     target_sources(toa PRIVATE l2_switch_jp.cpp)
+    set_source_files_properties(battle_subs.cpp PROPERTIES HEADER_FILE_ONLY ON) # USA functions too: no-op install()
+    target_sources(toa PRIVATE battle_subs_jp.cpp)
     set_source_files_properties(npc_unstick.cpp PROPERTIES HEADER_FILE_ONLY ON) # USA mover: no-op install()
     target_sources(toa PRIVATE npc_unstick_jp.cpp)
+    set_source_files_properties(side_quests.cpp PROPERTIES HEADER_FILE_ONLY ON) # USA reader and table: no-op stubs
+    target_sources(toa PRIVATE side_quests_jp.cpp)
     # cheats-jp: the CRC guard of the player's .pnach files (a USA file never runs on the Japanese disc).
     target_sources(toa PRIVATE cheats_crc_jp.cpp)
     # The battle multipliers (issue 4) wrap USA functions: not compiled here; mult_cheats_jp.cpp gives the no-op.

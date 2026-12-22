@@ -216,7 +216,18 @@ namespace ps2x::iop::detail
                 w.tasks.pop_front();
                 w.running = true;
                 guard.unlock();
-                task();
+                try
+                {
+                    task(); // a task that throws fails alone: the worker and the game go on
+                }
+                catch (const std::exception &error)
+                {
+                    std::fprintf(stderr, "[memcard] a card task failed: %s\n", error.what());
+                }
+                catch (...)
+                {
+                    std::fprintf(stderr, "[memcard] a card task failed\n");
+                }
                 task = nullptr;
                 guard.lock();
                 w.running = false;
@@ -505,14 +516,22 @@ namespace ps2x::iop::detail
         g_held.store(false, std::memory_order_release);
         onCardWorker([card, pages, save = std::make_shared<toasave::CardSave>(std::move(save))]
                      {
+                         struct Done // the save is over however this ends (also by an exception the worker catches)
+                         {
+                             ~Done() { g_busy.store(false, std::memory_order_release); }
+                         } done;
                          bool ok = false, kept = false;
                          try
                          {
                              ok = card->writePages(*pages, *save, kept);
                          }
-                         catch (const std::exception &error) // no memory: as a disk that refuses
+                         catch (const std::exception &error) // no memory, a path the system cannot name: as a disk that refuses
                          {
                              std::fprintf(stderr, "[memcard] the save was not written: %s\n", error.what());
+                         }
+                         catch (...)
+                         {
+                             std::fprintf(stderr, "[memcard] the save was not written\n");
                          }
                          if (save->failed) // the game still changes the part it left: later commits keep it out too
                              g_keepOut = save->keep;
@@ -524,7 +543,6 @@ namespace ps2x::iop::detail
                          }
                          if (save->after)
                              save->after(ok && !kept && !save->failed, !ok && !save->failed);
-                         g_busy.store(false, std::memory_order_release);
                      });
         if (logCommits())
             std::fprintf(stderr, "[memcard] save handed to the worker: %zu pages, %lld us\n", pages->numbers.size(),
@@ -584,7 +602,7 @@ namespace ps2x::iop::detail
             if (m_stats.failures++ == 0u || logCommits())
                 std::fprintf(stderr, "[memcard] saving to %s failed: %s - the last card changes are only in memory "
                                      "(retried); free disk space or fix the folder's write permission\n",
-                             toasave::folderFor(m_path.parent_path()).string().c_str(), info.error.c_str());
+                             toasave::pathText(toasave::folderFor(m_path.parent_path())).c_str(), info.error.c_str());
             return false;
         }
         ++m_stats.commits;
@@ -752,7 +770,7 @@ namespace ps2x::iop::detail
                 const std::filesystem::path folder = toasave::folderFor(path.parent_path());
                 std::fprintf(stderr, "[memcard] PS2X_SAVE_FORMAT=toasave: memory card 1 is %s (one file per save; "
                                      "%s is only read, to import it when that folder does not exist)\n",
-                             folder.string().c_str(), path.string().c_str());
+                             toasave::pathText(folder).c_str(), toasave::pathText(path).c_str());
                 setStore(this, std::make_unique<toasave::SaveStore>(folder, path));
             }
             else
@@ -848,14 +866,14 @@ namespace ps2x::iop::detail
         m_handle = openNative(m_path);
         if (m_handle == kNoHandle)
         {
-            std::fprintf(stderr, "[memcard] cannot open %s: %s - the card stays unavailable\n", m_path.string().c_str(),
+            std::fprintf(stderr, "[memcard] cannot open %s: %s - the card stays unavailable\n", toasave::pathText(m_path).c_str(),
                          lastError().c_str());
             return false;
         }
         m_image.assign(static_cast<size_t>(kImageSize), uint8_t{0xFFu});
         if (!readAt(m_handle, 0u, m_image.data(), m_image.size()))
         {
-            std::fprintf(stderr, "[memcard] cannot read %s: %s - the card stays unavailable\n", m_path.string().c_str(),
+            std::fprintf(stderr, "[memcard] cannot read %s: %s - the card stays unavailable\n", toasave::pathText(m_path).c_str(),
                          lastError().c_str());
             close();
             return false;
@@ -928,7 +946,7 @@ namespace ps2x::iop::detail
                 if (m_stats.failures++ == 0u || logCommits())
                     std::fprintf(stderr, "[memcard] saving to %s failed: %s - the last card changes are only in memory "
                                          "(retried); free disk space or fix the folder's write permission\n",
-                                 toasave::folderFor(m_path.parent_path()).string().c_str(), info.error.c_str());
+                                 toasave::pathText(toasave::folderFor(m_path.parent_path())).c_str(), info.error.c_str());
                 return false;
             }
             g_jobFailed = false;
@@ -979,7 +997,7 @@ namespace ps2x::iop::detail
             if (m_stats.failures++ == 0u || logCommits())
                 std::fprintf(stderr, "[memcard] saving to %s failed: %s - the last card changes are only in memory "
                                      "(retried); free disk space or fix the folder's write permission\n",
-                             m_path.string().c_str(), lastError().c_str());
+                             toasave::pathText(m_path).c_str(), lastError().c_str());
             return false;
         }
         const size_t pages = m_dirtyPages;

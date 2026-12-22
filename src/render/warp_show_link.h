@@ -99,6 +99,28 @@ namespace toa::render
         static std::function<double(double)> value;
         return value;
     }
+    // pace-b-1220: GS thread only, like warpShowPredict. The device supplies the slow-display check while the presenter runs.
+    struct WarpBetweenPace
+    {
+        std::function<bool(double, double)> canWait;
+        bool decided = false;
+        uint64_t paced = 0;
+        uint64_t noRoom = 0; // pace-b-1220 guard: in-betweens posted at once, no spare GS time in the frame
+        double waitMs = 0.0;
+        double holdCpuMs = 0.0; // pace-lite-1220 probe: GS thread CPU spent inside the holds (log only)
+    };
+    // pace-lite-1220 (PS2X_PACE_LITE, default 1; =0 as before): the in-between hold sleeps to its target instead of spinning
+    // its last 1.5 ms, and the show skips the swapchain clear when its picture covers the whole image.
+    inline bool paceLiteOn()
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_PACE_LITE"); return !(v && *v == '0'); }();
+        return on;
+    }
+    inline WarpBetweenPace *&warpBetweenPace()
+    {
+        static WarpBetweenPace *value = nullptr;
+        return value;
+    }
     // fps-cap-1214 g (log only): why the next ordinary present (no warp target) is posted: 1 no new frame (the last image again), 2 a frame
     // without in-betweens, 3 the warp declined the frame, 4 other; 0 = not from the frame rate path. The wrapper sets it, the device's post
     // takes it (counted per source in the exit line).
@@ -123,6 +145,18 @@ namespace toa::render
         thread_local bool value = false;
         return value;
     }
+    // play-hang-1221: the overlay of this thread's current present holds the in-game panel's list (set by the presenter, read by the
+    // device when it posts the show), and the presents that carried it and reached vkQueuePresentKHR (on either thread).
+    inline bool &presentCarriesPanel()
+    {
+        thread_local bool value = false;
+        return value;
+    }
+    inline std::atomic<uint64_t> &panelShownPresents()
+    {
+        static std::atomic<uint64_t> value{0};
+        return value;
+    }
     // Both counts for the side build's log line: warp shows posted (GS thread), presents the show thread made.
     inline std::atomic<uint64_t> &warpShowPostCount()
     {
@@ -139,6 +173,29 @@ namespace toa::render
     inline std::vector<double> &warpShowLateSkips()
     {
         static std::vector<double> value;
+        return value;
+    }
+    // blk60-1220: the game's mode word says battle (g_Game+0x3AC low 12 bits == 8); written once per field by the EE thread's field hook
+    // (autosave.cpp tick), read by the frame-rate wrapper on the GS thread (a field late at most).
+    inline std::atomic<bool> &gameInBattle()
+    {
+        static std::atomic<bool> value{false};
+        return value;
+    }
+    // f60-60ib-1220: at FrameRate 60 with field60 on, in-betweens while the field runs at 30 game ticks (PS2X_FIELD_60_FALLBACK_BETWEEN,
+    // default on, =0 off); decided once at start, defined in gs_native_frame_rate.cpp (declared here: that header is in every game file).
+    bool fieldBetweenArmed60();
+    // f60-60ib-1220: the game frame's timing call ran the field at 30 ticks (field60.cpp timing, EE thread; read by the wrapper on the GS thread).
+    inline std::atomic<bool> &fieldAt30Ticks()
+    {
+        static std::atomic<bool> value{false};
+        return value;
+    }
+    // blk60-1220: the frame-rate wrapper's last real frame had in-between slots (warp direct with in-betweens on, not the battle lock); set
+    // by the wrapper, read by the device's default present queue cap (4 with in-betweens, 2 without).
+    inline std::atomic<bool> &warpBetweensLive()
+    {
+        static std::atomic<bool> value{false};
         return value;
     }
 } // namespace toa::render

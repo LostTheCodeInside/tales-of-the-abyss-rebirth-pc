@@ -13,4 +13,7 @@ void install(PS2Runtime &)
     if (value && std::strcmp(value, "1") == 0)
         std::fprintf(stderr, "[l2-switch] Japan: not available (USA only for now)\n");
 }
+void setLive(bool) {}
+bool available() { return false; }
+void fieldTick(const uint8_t *) {}
 }

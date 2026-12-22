@@ -175,15 +175,16 @@ namespace toa::config
             {"Game", "Autosave", "on"},       // on | off: a game save into slot 50 after map changes (toa.exe: TOA_AUTOSAVE). No row in the page: toa.ini takes a hand-written off
             {"Game", "TitleMenu", "on"},      // on | off: Continue, New Game+ and Load Game in the title menu. No row in the page: toa.ini takes a hand-written off
             {"Game", "NewGamePlusGrade", "10000"}, // Grade the New Game+ shop shows (0-9999999). No row in the page
-            {"Game", "AutosaveNotice", ""},   // the notice at boot that was confirmed (the in-game card writes it): "shown" autosave is on, "taken" slot 50 holds another save
             {"Game", "ExtraArtes", "0"}, // 1: a second page of artes and shortcuts (toa.exe: PS2X_EXTRA_ARTES; on only when "1"; USA disc)
             {"Game", "L2Switch", "0"}, // 1: L2 + D-pad left / right changes the character in battle (toa.exe: PS2X_L2_SWITCH; on only when "1"; USA disc)
             {"Game", "Field60", "0"}, // 1: towns, dungeons and the world map at 60 game ticks (toa.exe: PS2X_FIELD_60=2; anything else: off). Experimental, default off since GitHub issue 25
+            {"Game", "SideQuestMarkers", "missable"}, // off | missable | all: side-quest toasts and the panel's Side quests tab (toa.exe: PS2X_SIDEQUEST_MARKERS; USA disc; no launcher row)
             {"Game", "SaveFormat", "toasave"}, // toasave (default since 2026-11-17): one file per save in savedata/SLUS-21386 (+ json); card: memcards/Mcd001.ps2. No row in the page: toa.ini still takes a hand-written card
             {"Display", "Scale", "auto"}, // auto = from the monitor (default since disp-auto); an explicit 1-8 in toa.ini stays
             {"Display", "FrameRate", "auto"}, // default auto since 0.5.0: 60 | 120 (in-between frames on any monitor) | auto (from the monitor: 60 / 120 / 144 / 240)
             {"Display", "Aspect", "4:3"},
-            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 32:9: wider view to the sides (toa.exe: PS2X_WIDESCREEN; the game sets the present ratio to it)
+            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 43:18 | 32:9 (toa.exe: PS2X_WIDESCREEN)
+            {"Display", "MovieUltrawide", "0"}, // 0 original, 1 full picture with encoded bars removed, 2 fill gameplay wide ratio (native renderer)
             {"Display", "Vsync", "2"},
             {"Display", "FXAA", "1"},
             {"Display", "Anisotropy", "0"},
@@ -320,6 +321,8 @@ namespace toa::config
             return value.empty() || validIsoPath(value);
         if (section == "Game" && (key == "FastLoad" || key == "SkipIntro" || key == "ExtraArtes" || key == "L2Switch" || key == "Field60"))
             return oneOf(value, {"0", "1"});
+        if (section == "Game" && key == "SideQuestMarkers")
+            return oneOf(value, {"off", "missable", "all"});
         if (section == "Game" && key == "SaveFormat")
             return oneOf(value, {"card", "toasave"});
         if (section == "Game" && (key == "Autosave" || key == "TitleMenu"))
@@ -327,8 +330,6 @@ namespace toa::config
         if (section == "Game" && key == "NewGamePlusGrade")
             return !value.empty() && value.size() <= 7u &&
                    std::all_of(value.begin(), value.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
-        if (section == "Game" && key == "AutosaveNotice")
-            return oneOf(value, {"", "shown", "taken"});
         if (section == "Display")
         {
             if (key == "Scale")
@@ -338,7 +339,9 @@ namespace toa::config
             if (key == "Aspect")
                 return oneOf(value, {"4:3", "16:9", "stretch"});
             if (key == "Widescreen")
-                return oneOf(value, {"off", "16:9", "21:9", "32:9"});
+                return oneOf(value, {"off", "16:9", "21:9", "43:18", "32:9"});
+            if (key == "MovieUltrawide")
+                return oneOf(value, {"0", "1", "2"});
             if (key == "Vsync")
                 return oneOf(value, {"0", "1", "2"});
             if (key == "Anisotropy" || key == "NativeAnisotropy")
@@ -578,7 +581,24 @@ namespace toa::config
                 ++i;
             }
             if (!replaced)
+            {
                 lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(lastContent + 1u), entry);
+                ++end;
+            }
+            // A hand-made toa.ini can have the section twice. toa.exe (and load() above) take the last line of a
+            // key, so the key goes from every later section of the same name: the line written here is the one read.
+            bool same = false;
+            for (size_t i = end; i < lines.size();)
+            {
+                if (const std::string name = sectionOf(lines[i]); !name.empty())
+                    same = name == update.section;
+                else if (same && keyOf(lines[i]) == update.key)
+                {
+                    lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                ++i;
+            }
         }
         std::string text;
         for (const std::string &line : lines)

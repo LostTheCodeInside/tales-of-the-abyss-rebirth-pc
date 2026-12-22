@@ -52,6 +52,8 @@ namespace ps2x::iop::cri
     float admaOutputGain(uint32_t side) noexcept;
     bool admaGainKnown() noexcept;
     bool admaReverbRouted() noexcept;
+    // A cutscene skip runs (src/cutscene_skip.cpp): the native sound engine steps its voices without their samples.
+    void setQuietMix(bool on) noexcept;
     // audio-a: ADMA transfers the IOP started on a core since boot (nonZero: those whose data was not all zero). With the
     // native CRI mix as core 0's input these transfers are not heard; non-zero ones on core 0 would be another sound.
     uint64_t admaTransfers(uint32_t core, bool nonZero) noexcept;

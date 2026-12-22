@@ -10,6 +10,7 @@
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/present_stats.h" // logOn(): PS2X_PRESENT_LOG
 #include "runtime/ps2_display_options.h"
+#include "runtime/ps2_widescreen.h"
 #include "runtime/ps2_save_state.h"
 
 #include <algorithm>
@@ -251,10 +252,14 @@ namespace toa::render
         std::shared_ptr<const OverlayList> overlayForPresent(uint32_t areaWidth, uint32_t areaHeight)
         {
             std::shared_ptr<const OverlayList> host = overlayLatest();
+            presentCarriesPanel() = false;
+            warpShowPostedViaThread() = false;
             if (g_panelOn.load(std::memory_order_relaxed) && areaWidth && areaHeight)
             {
                 g_panelArea.store((uint64_t(areaWidth) << 32) | areaHeight, std::memory_order_relaxed);
+                const std::shared_ptr<const OverlayList> before = host;
                 host = withPanel(host, areaWidth, areaHeight);
+                presentCarriesPanel() = host != before; // the panel's list went in
             }
             const char *text = ps2_host_display::fpsOverlayText();
             if (text && *text && areaWidth && areaHeight)
@@ -262,6 +267,15 @@ namespace toa::render
             if (areaWidth && areaHeight && ps2x::savestate::saveIconVisible())
                 host = withSaveIcon(host, areaWidth, areaHeight);
             return host;
+        }
+
+        // play-hang-1221: after a present that took its overlay from overlayForPresent on this thread. A present posted to the show
+        // thread is only counted there, when its present call is done.
+        void notePanelShown(PresentResult result)
+        {
+            if (result == PresentResult::Shown && presentCarriesPanel() && !warpShowPostedViaThread())
+                panelShownPresents().fetch_add(1, std::memory_order_relaxed);
+            presentCarriesPanel() = false;
         }
         int envInt(const char *name, int fallback)
         {
@@ -307,9 +321,9 @@ namespace toa::render
                                    return;
                                const std::string mode(value);
                                const bool stretch = mode == "stretch";
-                               // 21:9 = 64:27 (as widescreen.h parseK), 32:9: the wide view modes (widescreen-1212)
-                               const char *name = mode == "16:9" ? "16:9" : mode == "21:9" ? "21:9" : mode == "32:9" ? "32:9" : "4:3";
-                               const float ratio = mode == "16:9" ? 16.0f / 9.0f : mode == "21:9" ? 64.0f / 27.0f : mode == "32:9" ? 32.0f / 9.0f : 4.0f / 3.0f;
+                               const float wide = ps2_widescreen::aspect(mode);
+                               const char *name = wide ? mode.c_str() : "4:3";
+                               const float ratio = wide ? wide : 4.0f / 3.0f;
                                ps2_host_display::setFitWindow(stretch);
                                if (!stretch)
                                    ps2_host_display::setAspect(ratio);
@@ -396,8 +410,12 @@ namespace toa::render
             return false; // no acquire, no present (the field still counts)
         // The fit of the main loop's DrawTexturePro (ps2_runtime.cpp): the display aspect (the window's own with
         // [Display] FitWindow), centred, the rest black. Stretch (PS2X_ASPECT): the whole area, its size now.
-        // A movie keeps its own shape under every aspect choice but stretch.
-        const float aspect = g_stretch.load(std::memory_order_relaxed) ? 0.0f : m_movieAspect > 0.0f ? m_movieAspect : ps2_host_display::aspect();
+        // A movie keeps its own shape; the temporary 4:3 cap also applies when gameplay is set to stretch.
+        const float cap = ps2_host_display::aspectCap();
+        const float aspect = m_movieAspect > 0.0f ? m_movieAspect
+                             : cap > 0.0f           ? cap
+                             : g_stretch.load(std::memory_order_relaxed) ? 0.0f
+                                                                           : ps2_host_display::aspect();
         float dstW = static_cast<float>(area.width), dstH = static_cast<float>(area.height);
         if (aspect > 0.0f)
         {
@@ -455,6 +473,13 @@ namespace toa::render
         g_panel.swap(list);
     }
 
+    uint64_t panelShownCount()
+    {
+        // PS2X_PANEL_TEST_UNSEEN=1 (test): as if no present with the panel ever reached the screen
+        static const bool unseen = envInt("PS2X_PANEL_TEST_UNSEEN", 0) != 0;
+        return unseen ? 0u : panelShownPresents().load(std::memory_order_relaxed);
+    }
+
     bool panelArea(uint32_t &width, uint32_t &height)
     {
         const uint64_t area = g_panelArea.load(std::memory_order_relaxed);
@@ -481,6 +506,7 @@ namespace toa::render
             const std::shared_ptr<const OverlayList> overlay = overlayForPresent(merge.areaWidth, merge.areaHeight);
             merge.overlay = overlay.get();
             const PresentResult result = m_device.presentMerged(merge);
+            notePanelShown(result);
             if (result == PresentResult::Shown)
                 ps2_host_display::noteSelfPresent();
             return result != PresentResult::Failed;
@@ -497,6 +523,7 @@ namespace toa::render
         const std::shared_ptr<const OverlayList> overlay = overlayForPresent(out.areaWidth, out.areaHeight);
         out.overlay = overlay.get();
         const PresentResult result = m_device.present(out);
+        notePanelShown(result);
         if (result == PresentResult::Shown)
             ps2_host_display::noteSelfPresent();
         return result != PresentResult::Failed;
@@ -507,7 +534,7 @@ namespace toa::render
         if (!m_attached || !frame || frame.pixels.size() < static_cast<size_t>(frame.width) * frame.height * 4u)
             return; // nothing shown: the window keeps its last image
         // A movie: only the rows that hold its picture.
-        const ps2_movie_view::Rows movie = movieRows(vsyncTick);
+        const ps2_movie_view::Rows movie = movieRows(vsyncTick, frame.width, frame.height);
         const bool cut = movie.count && movie.count < ps2_movie_view::kFrameRows && frame.height == ps2_movie_view::kFrameRows &&
                          movie.top + movie.count <= frame.height;
         const uint32_t rows = cut ? movie.count : frame.height;
@@ -533,6 +560,7 @@ namespace toa::render
         const auto fieldEnd = GSThreadedBackend::FieldEnd(vsyncTick);
         const auto started = std::chrono::steady_clock::now();
         const PresentResult result = m_device.present(out);
+        notePanelShown(result);
         const auto ended = std::chrono::steady_clock::now();
         if (result == PresentResult::Failed)
         {
@@ -559,7 +587,7 @@ namespace toa::render
         // A movie's picture in its own shape; a show of the warp's ring (2) has the shape its pictures were kept with.
         if (merge.warp != 2)
             m_movieAspect = m_movieNow.count == 0u ? 0.0f
-                                                   : ps2_movie_view::aspect(merge.height == m_movieNow.count * merge.scale ? m_movieNow.count
+                                                   : ps2_movie_view::aspect(merge.height == m_movieNow.count * (merge.movieUpscale ? 2u : merge.scale) ? m_movieNow.count
                                                                                                                           : ps2_movie_view::kFrameRows);
         if (!m_attached || !merge.width || !merge.height || !fit(merge.areaWidth, merge.areaHeight, merge.dst))
         {
@@ -591,6 +619,7 @@ namespace toa::render
         const auto started = std::chrono::steady_clock::now();
         toa::render::warpShowPostedViaThread() = false; // fps-cap-1214 D3: set by the device when it posts to the show thread
         const PresentResult result = m_device.presentMerged(merge);
+        notePanelShown(result);
         const auto ended = std::chrono::steady_clock::now();
         if (result == PresentResult::Failed)
         {

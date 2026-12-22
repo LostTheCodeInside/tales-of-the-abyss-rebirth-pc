@@ -223,6 +223,9 @@ namespace toa::render
         uint32_t height() const { return m_mainHeight * m_scale; }
         uint32_t scale() const { return m_scale; }
         const Stats &stats() const { return m_stats; }
+        // Draw calls so far into the colour targets at this frame buffer (block, width in 64-pixel units); a target made
+        // again starts from 0. A stopped movie's frame left on screen keeps its rows until the game draws (ps2_movie_view.h).
+        uint64_t drawsInto(uint32_t block, uint32_t bw) const;
         size_t targetCount() const { return m_targets.size(); }
         // Where each target sits in GS memory (diagnostics: shadow mode's comparison per target).
         struct TargetInfo
@@ -398,6 +401,7 @@ namespace toa::render
             std::bitset<512> stale;           // its pages written through GS memory since (refresh: GS memory into it)
             uint64_t used = 0;                // m_field when last drawn or read
             uint64_t id = 0, version = 0;     // which target, and a count of its content changes (textures made from it)
+            uint64_t draws = 0;               // draw calls into it (drawsInto)
         };
         static constexpr uint32_t kTexelSources = 4; // n4-b b7: targets one texture is made from at most
         struct CachedTexture
@@ -670,6 +674,22 @@ namespace toa::render
         uint32_t m_mainWidth = 0, m_mainHeight = 0;
         bool m_haveMain = false;
         std::map<std::vector<uint64_t>, CachedTexture> m_textures;
+        // gscost-1219 lever 2 (PS2X_NATIVE_TEX_MEMO, default on, =0 off; =2 also runs the plain path and stops on a difference):
+        // texture()'s page set per (psm, tbp0, tbw, w, h) memoised with its page list (GSMemory::pagesOf is a pure function
+        // of them), the write count taken over that list only, and the key built in a kept vector (no allocation).
+        struct PagesMemo
+        {
+            uint64_t tag = 0;
+            bool valid = false;
+            uint8_t count = 0; // pages in list; 0xFF: more than kMemoPages (version() over the bit set)
+            static constexpr uint32_t kMemoPages = 32;
+            uint16_t list[kMemoPages] = {};
+            std::bitset<512> pages;
+        };
+        std::array<PagesMemo, 64> m_pagesMemo{};
+        std::vector<uint64_t> m_keyKept;
+        uint32_t m_textureDepth = 0;
+        const PagesMemo &pagesMemo(uint8_t psm, uint32_t tbp0, uint32_t tbw, uint32_t w, uint32_t h);
         size_t m_textureBytes = 0;
         GSDrawState m_state{};
         bool m_haveState = false;
@@ -738,6 +758,7 @@ namespace toa::render
         // only, T y only); a Gouraud sprite with two colours stays one quad. A covered triangle is cut at those centres into up to
         // 3 x 3 cells (convex polygons, fanned), S and T on its plane at the position clamped into the centres' range.
         bool m_spriteCover = false;
+        bool m_wideCover = false;
         uint64_t m_coverSprites = 0, m_coverEmpty = 0, m_coverLeft = 0, m_coverTriangles = 0, m_coverBands = 0;
         uint64_t m_coverPlain = 0, m_coverSame = 0, m_coverPieces = 0; // rev4: one piece (no texture / the same texels), pieces of the edge bands
         uint32_t m_textureScale = 1;     // CachedTexture::scale of the texture texture() last returned (1 with the knob off)

@@ -9,6 +9,8 @@
 namespace toa::autosave
 {
 void install(const std::string &) {}
+void setLive(bool) {} // the panel's row is blocked on this disc (sq-markers-070)
+bool livePending() { return false; }
 }
 
 namespace toa::autosave_card
@@ -24,4 +26,5 @@ void install(PS2Runtime &, const std::filesystem::path &)
 namespace toa::title_menu
 {
 void install(PS2Runtime &, const std::filesystem::path &) {}
+void setLive(bool) {} // the panel's row is blocked on this disc (sq-markers-070)
 }

@@ -41,6 +41,7 @@ namespace toa::render
         bool paced = false;     // a warp show: also at least minGap after the previous present
         double gapMs = -1.0;    // fps-cap-1214 D1: paced, also at least this after the previous show's time (< 0: minGap only)
         bool endGrid = false;   // fps-cap-1214 N1b: the spacing also from the previous present call's end (less the usual call time)
+        bool panel = false;     // play-hang-1221: its picture holds the in-game panel (counted once presented)
         double postMs = 0.0;    // when the GS thread posted it (stamped by post(); for the stamp file)
     };
 
@@ -109,6 +110,8 @@ namespace toa::render
             m_lastEnd = -1.0e18;
             m_gridAt = -1.0;
             m_startedGrid = -1.0;
+            m_callStart = -1.0;
+            m_callWall = -1.0;
             m_waiting = false;
             m_lastShownEnd = -1.0;
             m_dirty.store(false);
@@ -232,7 +235,15 @@ namespace toa::render
             return go;
         }
 
-        // boss-delay-1217, the GS thread, before an in-between (which never waits): false = skip it, cap + 1 shows already wait.
+        // pace-b-1220: no extra hold on a blocking display. Check the current call too, excluding the presenter's own pacing.
+        bool canPaceBetween(double nowMs, double spacingMs) const
+        {
+            std::unique_lock<std::mutex> lk(m_mu, std::try_to_lock);
+            return lk.owns_lock() && m_running && !m_stop && !m_blocked && m_callWall >= 0.0 && m_callWall < spacingMs &&
+                   (m_callStart < 0.0 || nowMs - m_callStart < spacingMs);
+        }
+
+        // boss-delay-1217, the GS thread, before an in-between (which never waits for room): false = skip it, cap + 1 shows already wait.
         bool betweenRoom(uint32_t cap)
         {
             if (cap == 0u)
@@ -505,6 +516,7 @@ namespace toa::render
             {
                 std::lock_guard<std::mutex> lk(m_mu);
                 m_startedGrid = m_gridAt;
+                m_callStart = startMs;
                 m_waiting = false;
             }
             const ShowPresentResult r = m_hooks.present(job, wall, cpu);
@@ -512,6 +524,8 @@ namespace toa::render
             {
                 std::lock_guard<std::mutex> lk(m_mu);
                 m_taken = false;
+                m_callStart = -1.0;
+                m_callWall = wall;
                 stats.callEnds.fetch_add(1, std::memory_order_relaxed);
                 if (r == ShowPresentResult::OutOfDate)
                 {
@@ -580,6 +594,7 @@ namespace toa::render
         bool m_waiting = false;        // m_mu: h (b), a job was taken and its show has not started
         double m_waitingTarget = -1.0; // m_mu: that job's target
         double m_startedGrid = -1.0;   // m_mu: m_gridAt of the last started show (< 0: none)
+        double m_callStart = -1.0, m_callWall = -1.0; // pace-b-1220, m_mu: call in progress and last finished call (ms)
         uint32_t m_depth = 1;
         double m_minGap = 0.0;
         ps2x::present_stats::Window m_pstats{"native show thread", "post to present"}; // worker only (fps-cap-1214)

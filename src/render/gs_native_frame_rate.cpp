@@ -90,12 +90,21 @@ namespace toa::render
             return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
 
+#if defined(_WIN32)
+        // The thread's high resolution waitable timer (null where there is none); one per thread, shared by both sleeps below.
+        HANDLE paceTimer()
+        {
+            static thread_local HANDLE timer =
+                CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            return timer;
+        }
+#endif
+
         // About 1 ms (a plain Sleep(1) can take 15.6 ms on Windows: a high resolution waitable timer where there is one).
         void sleepAboutMs()
         {
 #if defined(_WIN32)
-            static thread_local HANDLE timer =
-                CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+            const HANDLE timer = paceTimer();
             if (timer)
             {
                 LARGE_INTEGER due;
@@ -106,6 +115,27 @@ namespace toa::render
             Sleep(1);
 #else
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+#endif
+        }
+
+        // pace-lite-1220: sleep about `ms` (under 2 ms) on the high resolution waitable timer; no timer: a yield (the old spin step).
+        void sleepUnderMs(double ms)
+        {
+#if defined(_WIN32)
+            const HANDLE timer = paceTimer();
+            if (timer && ms > 0.05)
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = -static_cast<LONGLONG>(ms * 10000.0); // relative, in 100 ns units
+                if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) && WaitForSingleObject(timer, 100) == WAIT_OBJECT_0)
+                    return;
+            }
+            std::this_thread::yield();
+#else
+            if (ms > 0.05)
+                std::this_thread::sleep_for(std::chrono::duration<double, std::milli>(ms));
+            else
+                std::this_thread::yield();
 #endif
         }
 
@@ -280,6 +310,8 @@ namespace toa::render
                     m_native.Reset();
             }
             void Submit(const GSPrimitiveBatch &batch) override { m_native.Submit(batch); }
+            bool WantsSpans() const override { return m_native.WantsSpans(); } // gscost-1219 lever 1
+            void SubmitSpan(const GSDrawState &s, const GSVertex *v, uint32_t n, uint8_t vc) override { m_native.SubmitSpan(s, v, n, vc); }
             void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override
             {
                 if (!dropClut)
@@ -613,6 +645,8 @@ namespace toa::render
                 void Initialize(uint8_t *v, uint32_t s) override { m_a.Initialize(v, s); }
                 void Reset() override { m_a.Reset(); }
                 void Submit(const GSPrimitiveBatch &b) override { m_a.Submit(b); }
+                bool WantsSpans() const override { return m_a.WantsSpans(); } // gscost-1219 lever 1
+                void SubmitSpan(const GSDrawState &s, const GSVertex *v, uint32_t n, uint8_t vc) override { m_a.SubmitSpan(s, v, n, vc); }
                 void LoadClut(const GSTex0Reg &t, const GSTexClutReg &c) override { m_a.LoadClut(t, c); }
                 void BeginTransfer(const GSTransferCommand &c) override { m_a.BeginTransfer(c); }
                 void UploadImage(const uint8_t *d, uint32_t s) override { m_a.UploadImage(d, s); }
@@ -773,6 +807,8 @@ namespace toa::render
             void WarpRecord();
             bool WarpReal(const GSVSyncRegs &regs);
             void WarpHold(double target);
+            void WarpPaceBetween(double target);
+            void PaceFrameStart();
             bool InterpVSync(const GSVSyncRegs &regs);
             bool WarpDirectVSync(const GSVSyncRegs &regs);
             void Path60(double presentStart);
@@ -951,6 +987,9 @@ namespace toa::render
             uint64_t m_gpuPrev[4] = {};
             int64_t m_cpuMark = -1;
             double m_warpHoldMs = 0.0;
+            double m_paceCpuEma = -1.0, m_paceLeft = 0.0, m_paceHoldCpu = 0.0; // pace-b-1220 guard: GS thread only
+            bool m_lockReal = false; // blk60c-1220: the last real frame had no in-between (battle lock, KEEPONLY): no present grid; GS thread only
+            int64_t m_paceCpuMark = -1;
             uint64_t m_warpHolds = 0;
             uint64_t m_cpuFieldMark = 0;
             uint64_t m_kindPrev[16] = {}, m_warpPrev[8] = {};
@@ -998,6 +1037,12 @@ namespace toa::render
             bool m_warpDirect = false;       // nft-warp phase 3: no interpolator (warpDirect())
             int32_t m_dispLast = -1;         // the displayed buffer at the last vsync (warp direct: a new frame = it changed)
             std::vector<uint32_t> m_dispSeen; // the buffers seen displayed
+            const bool m_fieldArmed = fieldBetweenArmed60();
+            bool m_field30 = false, m_fieldKept = false;
+            uint64_t m_fieldSpans = 0, m_fieldFrames = 0;
+            double m_field60PresentEnd = -1e9, m_field60PresentMs = 0.0; // play-hang-1221: the armed 60-tick path's last present: its end, its length
+            uint64_t m_spanFields = 0, m_spanBetweens = 0, m_spanTaken = 0; // the current span (field at 30 / not): fields, in-betweens sent / taken
+            void FieldSpan(bool on);
             uint32_t m_gate[7] = {}; // nft-warp-mac: which VSync path each field took (no window, no probe, no interpolator, D2 60 path, interpolator without a frame, interpolator frame)
             uint32_t m_gateFields = 0;
             void gateCount(uint32_t path);
@@ -1027,6 +1072,8 @@ namespace toa::render
             m_interp = std::make_unique<toa::interp::Interpolator>(m_interpSink, config);
             m_fieldsSinceFrame = 1u;
             m_passStart = -1.0;
+            if (m_field30)
+                FieldSpan(false);
             if (m_bp.quiet)
             {
                 // A probe (or the window came back): a new interpolator (its register shadow did not see the data
@@ -1224,6 +1271,105 @@ namespace toa::render
             ++m_warpHolds;
         }
 
+        // pace-b-1220 (PS2X_PRESENT_BETWEEN_PACE, default 1 since blk60b-1220 PC: field 141.5 shows/s at the lowest delay; =0 off): the GS thread posts each in-between about a third of a
+        // slot before its show instead of all of them at once, so a present queue cap of 2 keeps them.
+        bool betweenPaceOn()
+        {
+            static const bool on = envInt("PS2X_PRESENT_BETWEEN_PACE", 1) != 0;
+            return on;
+        }
+
+        // pace-b-1220 guard: a real frame's holds stay inside the GS thread's spare time, the real frame's length minus the GS thread's CPU ms
+        // per real frame (EMA, its own holds left out; up at once, down slowly) minus 2 ms. A field60-off real frame spans 2 fields (about 33.4 ms):
+        // qcap-1220 GS CPU mean field 3.3 ms, Engeve 14.4 ms. No valid CPU sample: no budget.
+        void FrameRateBackend::PaceFrameStart()
+        {
+            m_paceLeft = 0.0;
+            if (!betweenPaceOn() || m_c.sim || !toa::render::warpShowThreadActive().load(std::memory_order_relaxed))
+            {
+                m_paceCpuMark = -1;
+                m_paceHoldCpu = 0.0;
+                m_paceCpuEma = -1.0; // a restart measures again
+                return;
+            }
+            const int64_t now = threadCpuNow();
+            if (now < 0)
+                m_paceCpuEma = -1.0; // no thread CPU clock: no hold (never a stale budget)
+            else if (m_paceCpuMark >= 0)
+            {
+                const double ms = threadCpuMs(m_paceCpuMark, now) - m_paceHoldCpu;
+                if (ms >= 0.0)
+                    m_paceCpuEma = m_paceCpuEma < 0.0 || ms > m_paceCpuEma ? ms : m_paceCpuEma + (ms - m_paceCpuEma) / 16.0;
+                else
+                    m_paceCpuEma = -1.0;
+            }
+            m_paceCpuMark = now;
+            m_paceHoldCpu = 0.0;
+            const double frame = m_c.candLen > 0.0 ? m_c.candLen : kFieldMs;
+            if (m_paceCpuEma >= 0.0)
+                m_paceLeft = std::max(0.0, frame - m_paceCpuEma - 2.0);
+        }
+
+        // pace-b-1220: leave a third of a slot for the submit. Never chase a late presenter or wait for room here; never past the frame's
+        // spare GS time (PaceFrameStart); the game thread waiting (waiting()) ends the hold at the next check, about 1 ms.
+        void FrameRateBackend::WarpPaceBetween(double target)
+        {
+            auto *pace = toa::render::warpBetweenPace();
+            if (!pace)
+                return;
+            const bool on = betweenPaceOn();
+            if (!pace->decided)
+            {
+                pace->decided = true;
+                std::fprintf(stderr, "[gs] in-between pacing (PS2X_PRESENT_BETWEEN_PACE): %s\n",
+                             on ? "on (one third of a slot ahead, inside the GS thread's spare time)" : "off");
+            }
+            if (!on || (nativeFrameRate() <= 60u && !fieldBetweenArmed60()))
+                return;
+            if (m_paceLeft <= 0.0)
+            {
+                ++pace->noRoom;
+                return;
+            }
+            const double spacing = m_c.spaceMs;
+            const double start = msNow();
+            const double until = std::min(target - spacing / 3.0, start + m_paceLeft);
+            const int64_t cpu0 = threadCpuNow();
+            double now = start;
+            double check = start;
+            bool held = false;
+            while (now < until && !waiting())
+            {
+                // Check the display once per ms, not on every yield. No presenter lock across a hold.
+                if (now >= check)
+                {
+                    if (!pace->canWait(now, spacing))
+                        break;
+                    check = now + 1.0;
+                }
+                held = true;
+                if (until - now > 1.5)
+                    sleepAboutMs();
+                else if (toa::render::paceLiteOn())
+                    sleepUnderMs(std::min(until, check) - now); // pace-lite-1220: to the target (or the next 1 ms check), no spin
+                else
+                    std::this_thread::yield();
+                now = msNow();
+            }
+            if (held)
+            {
+                ++pace->paced;
+                pace->waitMs += now - start;
+                m_paceLeft -= now - start;
+                const double cpu = cpu0 >= 0 ? threadCpuMs(cpu0, threadCpuNow()) : -1.0;
+                if (cpu > 0.0)
+                {
+                    m_paceHoldCpu += cpu;
+                    pace->holdCpuMs += cpu;
+                }
+            }
+        }
+
         // nft-warp: the real pass of a new frame is complete. Keep it in the device's ring, show the window's slots (the
         // in-between images warped at their t), then the real picture. False: the device did not keep it (the ordinary present).
         bool FrameRateBackend::WarpReal(const GSVSyncRegs &regs)
@@ -1241,7 +1387,7 @@ namespace toa::render
             // is presented at least one present spacing after the previous one, and an in-between whose slot has passed while a newer
             // slot is also due is dropped (it would only queue behind it), so no show goes out above the frame rate.
             static const bool gridKnob = envInt("PS2X_PRESENT_GRID", 1) != 0;
-            const bool gridOn = gridKnob && !c.sim && c.spaceMs > 1.0 && c.periodMs > 0.0 &&
+            const bool gridOn = gridKnob && !m_lockReal && !c.sim && c.spaceMs > 1.0 && c.periodMs > 0.0 &&
                                 toa::render::warpShowThreadActive().load(std::memory_order_relaxed);
             static uint64_t gridFrames = 0, gridDropped = 0;
             // FIFO (PS2X_PCSX2_VSYNC=1: fps-cap D2 at the refresh): the swap chain paces the presents at the vblank; the floor sits a little
@@ -1250,18 +1396,24 @@ namespace toa::render
             const double gridGap = fifo ? 0.95 * c.spaceMs : c.spaceMs;
             const double t0 = msNow();
             m_native->Flush();
-            if (!m_sink.WarpKeep(requestOf(regs, m_shotTick.load(std::memory_order_relaxed))))
+            const bool kept = m_sink.WarpKeep(requestOf(regs, m_shotTick.load(std::memory_order_relaxed)));
+            if (m_field30)
+                m_fieldKept = kept;
+            if (!kept)
                 return false;
             const double keepMs = msNow() - t0;
             const double sendMs = (m_passStart >= 0.0 ? t0 - m_passStart : 0.0) + keepMs;
             const GSPresentationRequest request = requestOf(regs, m_shotTick.load(std::memory_order_relaxed));
-            // PS2X_FRAME_RATE_WARP_SHOWTHREAD=1 with the device's presenter thread running: no hold on this thread; the target time goes to the
+            // PS2X_FRAME_RATE_WARP_SHOWTHREAD=1 with the device's presenter thread running: the target time goes to the
             // presenter (warpShowTarget), which paces the shows and takes the present calls off this thread. Simulated clock: no target.
             auto show = [&](double target, float t, bool between)
             {
                 const bool threaded = toa::render::warpShowThreadActive().load(std::memory_order_relaxed);
                 if (threaded)
                 {
+                    // pace-b-1220: before timing WarpShow, never a cut or a slot snapped to the real picture.
+                    if (between && !c.sim && t < 0.999f && target > 0.0 && c.spaceMs > 0.0)
+                        WarpPaceBetween(target);
                     // fps-cap-1214 D1: the presenter shows it at least one present spacing after the previous show (no spacing: unlocked).
                     toa::render::warpShowGap().store(gridOn ? gridGap : -1.0, std::memory_order_relaxed);
                     toa::render::warpShowTarget().store(c.sim ? -1.0 : target, std::memory_order_relaxed);
@@ -1272,8 +1424,16 @@ namespace toa::render
                 const uint32_t skips0 = toa::render::warpShowSkips().load(std::memory_order_relaxed);
                 const double s0 = msNow();
                 m_sink.WarpShow(request, t);
+                if (m_fieldArmed && between && t < 1.0f)
+                    ++m_spanBetweens;
                 if (toa::render::warpShowSkips().load(std::memory_order_relaxed) == skips0)
-                    ++frameShows; // boss-delay-1217: only a show the device took (else the real picture is not hidden behind it)
+                {
+                    if (m_fieldArmed && between && t < 1.0f)
+                        ++m_spanTaken;
+                    if (m_field30 && between && t < 1.0f && !frameShows)
+                        ++m_fieldFrames;
+                    ++frameShows; // Count only shows the device took.
+                }
                 const double presented = msNow();
                 ++m_log.presents;
                 const double done = c.Now();
@@ -1362,6 +1522,7 @@ namespace toa::render
                                      "(PS2X_PRESENT_GRID_QUEUE_LIMIT; 0 = off)\n",
                              toa::render::presentGridEndBand(), toa::render::presentGridQueueLimit());
             }
+            PaceFrameStart(); // pace-b-1220 guard: the spare GS time of this real frame
             for (uint32_t i = 0; i < m_warpPendN; ++i)
             {
                 if (cutoff > 0.0 && m_warpPend[i].target > 0.0 && m_warpPend[i].target < cutoff)
@@ -1497,7 +1658,7 @@ namespace toa::render
                 // fps-cap-1214 N1: the spacing the device stamps every post with (warp shows and the ordinary present alike); none while
                 // fast-forwarding, on the simulated clock, without the show thread or without a frame rate spacing (unlocked).
                 static const bool fifo = [] { const char *v = std::getenv("PS2X_PCSX2_VSYNC"); return v && *v && std::atoi(v) == 1; }();
-                const bool on = !ff && !c.sim && c.spaceMs > 1.0 && c.periodMs > 0.0 &&
+                const bool on = !ff && !m_lockReal && !c.sim && c.spaceMs > 1.0 && c.periodMs > 0.0 &&
                                 toa::render::warpShowThreadActive().load(std::memory_order_relaxed);
                 toa::render::warpShowGridPostGap().store(on ? (fifo ? 0.95 * c.spaceMs : c.spaceMs) : -1.0, std::memory_order_relaxed);
             }
@@ -1693,6 +1854,7 @@ namespace toa::render
 
         bool FrameRateBackend::InterpVSync(const GSVSyncRegs &regs)
         {
+            m_lockReal = false; // blk60c-1220: the battle lock is warp direct's only
             m_realPresented = false;
             m_realFfSkipped = false;
             m_frameShown = false;
@@ -1909,6 +2071,43 @@ namespace toa::render
             return !m_realFfSkipped;
         }
 
+        void FrameRateBackend::FieldSpan(bool on)
+        {
+            if (m_field30 == on)
+                return;
+            m_field30 = on;
+            m_fieldKept = false;
+            if (on)
+            {
+                ++m_fieldSpans;
+                // Plain presents did not advance the flip history or the clock.
+                m_dispLast = -1;
+                m_dispSeen.clear();
+                m_fieldsSinceFrame = 1u;
+                m_c.winStart = m_c.candStart = m_c.lastVsync = -1.0;
+                m_c.winLen = m_c.candLen = m_c.fieldMs = kFieldMs;
+                m_c.nextSlot = m_c.target = m_c.lastPresent = -1.0;
+                m_warpPendN = 0u;
+                m_passStart = -1.0;
+                m_flushedGif = false;
+                m_lockReal = true; // No grid until the ring has a picture from this span.
+                m_paceCpuMark = -1;
+                m_paceCpuEma = -1.0;
+                m_paceHoldCpu = m_paceLeft = 0.0;
+            }
+            else
+            {
+                warpShowTarget().store(-1.0, std::memory_order_relaxed);
+                warpShowGap().store(-1.0, std::memory_order_relaxed);
+                warpShowGridPostGap().store(-1.0, std::memory_order_relaxed);
+            }
+            std::fprintf(stderr, "[gs] field at 30 ticks: in-betweens %s (span %llu, %llu real frames with in-betweens so far; the span before: %llu fields, "
+                                 "%llu in-betweens sent, %llu taken)\n",
+                         on ? "on" : "off", static_cast<unsigned long long>(m_fieldSpans), static_cast<unsigned long long>(m_fieldFrames),
+                         static_cast<unsigned long long>(m_spanFields), static_cast<unsigned long long>(m_spanBetweens), static_cast<unsigned long long>(m_spanTaken));
+            m_spanFields = m_spanBetweens = m_spanTaken = 0;
+        }
+
         // nft-warp phase 3: one vsync with the warp and no interpolator. The preamble is InterpVSync's (the clock); a new real frame is the one
         // whose displayed buffer changed (Interpolator::VSync's flip rule); its window's slots are asked as the interpolator's would be, the real
         // picture is kept and the slots shown by WarpReal. Another field: InterpPresent's "no new frame" present (only after about a field of silence).
@@ -1973,9 +2172,48 @@ namespace toa::render
             uint32_t slots = 0u;
             // PS2X_FRAME_RATE_WARP_KEEPONLY=1 (test): the keep and the real show only, no in-between slot (the real picture at once): the warp's cost without its shows.
             static const bool keepOnly = envInt("PS2X_FRAME_RATE_WARP_KEEPONLY", 0) != 0;
-            if (keepOnly)
+            // blk60-1220 PS2X_BATTLE_LOCK60 (default 1; =0 as before): in battle (the game's mode word, 8) a real frame gets no in-between
+            // slot, as KEEPONLY: the real pictures at the game's 60, so the present queue cap is back at 2 there (warpBetweensLive) and the
+            // boss-delay case (battle at 120 / 144) is today's 60 path's. Simulated clock (recordings, replays): never.
+            static const bool battleKnob = envInt("PS2X_BATTLE_LOCK60", 1) != 0;
+            static bool battleTold = false, battleWas = false;
+            static uint64_t battleFrames = 0, battleSpans = 0;
+            if (!battleTold)
+            {
+                battleTold = true;
+                std::fprintf(stderr, "[gs] battle lock (PS2X_BATTLE_LOCK60): %s\n", battleKnob ? "on: no in-betweens in battle, real pictures at 60" : "off");
+            }
+            const bool battleNow = battleKnob && !c.sim && toa::render::gameInBattle().load(std::memory_order_relaxed);
+            if (battleNow != battleWas)
+            {
+                battleWas = battleNow;
+                battleSpans += battleNow ? 1u : 0u;
+                std::fprintf(stderr, "[gs] battle lock: %s (battle %llu, %llu real frames locked so far)\n", battleNow ? "battle starts, in-betweens off" : "battle ends, in-betweens on",
+                             static_cast<unsigned long long>(battleSpans), static_cast<unsigned long long>(battleFrames));
+            }
+            battleFrames += battleNow ? 1u : 0u;
+            // The EE may have left 30 ticks since VSync. Only a successful keep primes the ring.
+            const bool left30 = m_fieldArmed && !fieldAt30Ticks().load(std::memory_order_relaxed);
+            if (left30)
+                FieldSpan(false);
+            const bool noBetween = keepOnly || battleNow || left30 || (m_fieldArmed && !m_fieldKept);
+            // blk60c-1220 (blk60b-1220 PC arm g): real-only frames use no present grid (D1 floor, N1 post grid). The grid has no catch-up and
+            // the lock drops no real picture, so one show behind stayed behind for the whole battle (every picture ~33 ms late at random);
+            // without the grid the queue drains (battle delay p50 0.2 / p99 0.4 ms at 120 and 144). The fields until the next real frame keep it.
+            if (noBetween != m_lockReal)
+            {
+                static bool lockGridTold = false;
+                if (noBetween && !lockGridTold)
+                {
+                    lockGridTold = true;
+                    std::fprintf(stderr, "[gs] battle lock: no present grid in frames without in-betweens (the queue drains)\n");
+                }
+                m_lockReal = noBetween;
+            }
+            toa::render::warpBetweensLive().store(!noBetween, std::memory_order_relaxed);
+            if (noBetween)
                 c.asked = true;
-            while (!keepOnly && slots < toa::interp::Interpolator::kMaxAsked && m_warpPendN < 16u && InterpBetween(t))
+            while (!noBetween && slots < toa::interp::Interpolator::kMaxAsked && m_warpPendN < 16u && InterpBetween(t))
             {
                 InterpPass(true);
                 c.t = t;
@@ -2321,6 +2559,9 @@ namespace toa::render
             }
             if (!self || !m_waitProbe || !m_interp)
             {
+                if (m_field30)
+                    FieldSpan(false);
+                toa::render::warpBetweensLive().store(false, std::memory_order_relaxed); // blk60-1220: no in-betweens here, present queue cap 2
                 gateCount(!self ? 0u : !m_waitProbe ? 1u : 2u);
                 // No host window: the main loop presents (Present below). No GS thread: one present per field.
                 if (cooked60() && m_cooked)
@@ -2339,8 +2580,39 @@ namespace toa::render
             if (m_warpDirect)
             {
                 m_bp.active = true; // (the 60 path's checks never hand the data to the interpolator while warp direct is on)
+                if (m_fieldArmed)
+                    ++m_spanFields;
+                if (m_fieldArmed && !fieldAt30Ticks().load(std::memory_order_relaxed))
+                {
+                    FieldSpan(false);
+                    warpBetweensLive().store(false, std::memory_order_relaxed);
+                    if (cooked60())
+                        ps2xGsRequestCooked(true);
+                    // play-hang-1221: this path presents every field, and a field without a GPU target (the boot) is a slow CPU merge:
+                    // the GS thread fell a hundred fields behind and whoever waited for it (the held notice) stood still. After a
+                    // present of more than 33 ms, 2 fields behind: no present for up to 100 ms. Quick presents (play) are never left out.
+                    const bool ff = ps2x::ff::active();
+                    const double nowMs = msNow();
+                    const bool late = !ff && m_behindProbe && m_behindProbe() >= 2u && m_field60PresentMs > 33.0 && nowMs - m_field60PresentEnd < 100.0;
+                    if (late)
+                    {
+                        m_native->Flush();
+                        m_sink.FieldHidden(requestOf(regs, m_shotTick.load(std::memory_order_relaxed)));
+                    }
+                    else if (!(ff && nowMs - m_ffLastPresent < ps2x::ff::presentGapMs()))
+                    {
+                        m_ffLastPresent = nowMs;
+                        realPresent(regs);
+                        m_field60PresentEnd = msNow();
+                        m_field60PresentMs = m_field60PresentEnd - nowMs;
+                    }
+                    ++m_fields;
+                    return;
+                }
                 if (!ps2x::ff::active() && m_sink.WarpSupported())
                 {
+                    if (m_fieldArmed)
+                        FieldSpan(true);
                     const bool shown = WarpDirectVSync(regs);
                     gateCount(6u);
                     if (!shown)
@@ -2348,7 +2620,12 @@ namespace toa::render
                     ++m_fields;
                     return;
                 }
+                if (m_field30)
+                    FieldSpan(false);
             }
+            // blk60-1220: every path below (fast-forward, no warp support, the interpolator's own path, D2's 60 path) keeps main's
+            // present queue cap 2; only WarpDirectVSync's in-betweens raise it to 4 (the value is not left from an earlier direct frame).
+            toa::render::warpBetweensLive().store(false, std::memory_order_relaxed);
             if (!m_bp.active)
             {
                 const uint64_t framesBefore = m_interp->Total().frames;
@@ -2435,6 +2712,33 @@ namespace toa::render
             return 60u;
         }();
         return rate;
+    }
+
+    bool fieldBetweenArmed60()
+    {
+#ifdef __APPLE__
+        return false;
+#else
+        static const bool armed = []
+        {
+            const char *field = std::getenv("PS2X_FIELD_60");
+            if (!field || (std::strcmp(field, "1") != 0 && std::strcmp(field, "2") != 0))
+                return false;
+            const char *rate = std::getenv("PS2X_FRAME_RATE");
+            if ((rate && std::strcmp(rate, "60") != 0) || live::frameRate.load(std::memory_order_relaxed) ||
+                nativeFrameRate() != 60u || std::getenv("PS2X_GS_RECORD") || simClock())
+                return false;
+            // Only on the warp-direct path (main sets its knobs at 60 for this): without it the wrapper would run its interpolator at 60.
+            if (!warpDirect())
+                return false;
+            const char *v = std::getenv("PS2X_FIELD_60_FALLBACK_BETWEEN");
+            const bool on = !v || std::strcmp(v, "0") != 0;
+            std::fprintf(stderr, "[gs] field 30-tick in-betweens at 60 (PS2X_FIELD_60_FALLBACK_BETWEEN): %s (field60=%s)\n",
+                         on ? "on" : "off", field);
+            return on;
+        }();
+        return armed;
+#endif
     }
 
     bool frameRateNested() { return t_nested != 0; }

@@ -1,4 +1,5 @@
 #include "cutscene_skip.h"
+#include "ps2x/iop/cri_mixer.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -10,6 +11,7 @@
 #include "ps2x/iop/iop_subsystem.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -19,6 +21,9 @@
 #include <string>
 
 void sub_0011A270_0x11a270(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void sub_00215910_0x215910(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void sub_00335D50_0x335d50(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+void sub_0011DA70_0x11da70(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 void sub_003383F0_0x3383f0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 void sub_0033F750_0x33f750(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 void sub_00260AC0_0x260ac0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
@@ -63,6 +68,9 @@ namespace
     constexpr uint32_t kModeOff = 0x3ACu;
     constexpr uint32_t kTickOff = 0x39Cu;   // the mode's update function
     constexpr uint32_t kSoundFree = TOA_A(0x5D7E78u); // first free sound request (+0x14 = the next one)
+    constexpr uint32_t kFieldDraw = TOA_A(0x215910u);    // the field's draw (Game_Frame's mode hook g_Game+0x3A4)
+    constexpr uint32_t kAnimInterp = TOA_A(0x335D50u);   // HAnim keyframe interpolation (the animation scheme's callback)
+    constexpr uint32_t kAnimMatrices = TOA_A(0x11DA70u); // a hierarchy's bone matrices from its interpolated keyframes
     constexpr uint32_t kEffectPlay = TOA_A(0x3383F0u);  // plays a sound effect (a0 id, t2 slot)
     constexpr uint32_t kEffectSlots = TOA_A(0x617860u); // 15 slots of 8 bytes: handle (0 = free), id
     constexpr uint32_t kSoundRoom = 16u;              // fewer free ones than this: the sound thread gets a vblank first
@@ -95,6 +103,8 @@ namespace
     constexpr auto kHold = std::chrono::milliseconds(2000);     // the ring's fill time
     constexpr auto kSkipCap = std::chrono::minutes(10);         // a run never lasts longer
     constexpr auto kCoverMax = std::chrono::milliseconds(1000); // the cover never stays longer than this after the run
+    constexpr auto kFreezeWindow = std::chrono::milliseconds(3000); // freeze probe: game frames timed after the cover
+    constexpr size_t kFreezeSlots = 512u;   // freeze probe: game frames timed per skip, at most
     constexpr uint32_t kArmFrames = 2u;     // "Skipping..." shown at normal pace before the run (the cover is up)
     constexpr uint32_t kCoverFrames = 4u;   // game frames the cover stays after the run, at least
     constexpr uint32_t kGraceFrames = 600u; // lock without the event bit / a load between two parts of one event
@@ -102,7 +112,7 @@ namespace
     constexpr uint32_t kKindFrames = 2u;    // the ring survives a scene flicker this long
     constexpr uint32_t kConfirmGap = 2u;    // game frames between two confirm presses (the least: pressed, let go)
     constexpr uint32_t kStallFrames = 192u; // game frames in one unbroken message wait while confirming: stalled, stop
-    constexpr uint32_t kTicks = 16u;        // field updates per game frame while skipping (only the last one is drawn)
+    constexpr uint32_t kTicks = 64u;        // field updates per game frame while skipping (only the last one is drawn)
     constexpr uint32_t kStartGap = 20u;     // game frames between two Start presses (movie)
     constexpr uint32_t kStartTries = 3u;
     constexpr uint32_t kNever = 0x7FFFFFFFu;
@@ -181,12 +191,23 @@ namespace
     uint32_t g_loads = 0u;             // save states loaded so far (a new one: everything starts over)
     uint64_t g_runFrames = 0u;
     uint32_t g_runConfirms = 0u;
+    uint32_t g_posesCut = 0u;            // ANIMCUT: bone pose calls left out in this run (stop line)
     uint32_t g_fxMoved = 0u;      // short effects of this run that took a repeat's slot
     uint32_t g_fxLeft = 0u;       // ... and those left out
     std::string g_fxLeftIds;      // " id" of each effect left out, once
     uint32_t g_runStartMap = 0u;
     bool g_inlineIop = true;             // TOA_CUTSCENE_SKIP_IOP=0 (tests): the IOP stays on its thread
     uint32_t g_tick = 0u;                // field updates run in this game frame
+    bool g_clockHeld = false;            // a skipping game frame set g_clockSeen: its updates and the next frame count from there
+    uint32_t g_clockLoads = 0u;          // loadCount() when g_clockSeen was set
+    std::array<uint32_t, 2> g_clockSeen{}; // the clocks as put right at the last update's end (valid while g_clockHeld): fields since then are host time or a wait
+    uint32_t g_clkStart = 0u, g_clkFrames = 0u, g_clkKept = 0u; // run: play time at the start, fields of its game frames, wait fields kept
+    constexpr uint32_t kWaitFields = 2u; // one update this long waited for the game (a read after a load), not for the host
+    bool g_mixCut = true;                // TOA_CUTSCENE_SKIP_MIXCUT=0: the sound engine mixes while skipping
+    bool g_animCut = true;               // TOA_CUTSCENE_SKIP_ANIMCUT=0: every skipped update builds bone poses (default: only the drawn one)
+    bool g_noDraw = false;               // TOA_CUTSCENE_SKIP_NODRAW=1 (v0.7.0 study): the field builds no picture while skipping
+    uint32_t g_coverFrames = kCoverFrames;        // TOA_CUTSCENE_SKIP_COVERFRAMES=<1..8> (v0.7.0 study)
+    std::chrono::milliseconds g_coverMax = kCoverMax; // TOA_CUTSCENE_SKIP_COVERMS=<100..1000> (v0.7.0 study)
     uint32_t g_ticks = kTicks;           // TOA_CUTSCENE_SKIP_TICKS=<1..64> (tests; 1 = no extra updates)
     uint32_t g_confirmGap = kConfirmGap; // TOA_CUTSCENE_SKIP_GAP=<2..60> (tests)
 
@@ -288,6 +309,107 @@ namespace
         g_ui.store((static_cast<uint32_t>(show) << 16) | p, std::memory_order_relaxed);
     }
 
+    // Freeze probe (TOA_CUTSCENE_SKIP_FREEZE=1, v0.7.0 study; counters only, nothing on screen): from a run's end it times the
+    // cover (mark queued, GS thread past it, gone) and then, for kFreezeWindow after the cover, every game frame twice: when the
+    // EE starts it, and when the GS thread reaches the work queued just before it. A long EE gap = the game stalls; a long GS
+    // gap with short EE gaps = the GS thread drains; neither = a still picture. One summary line per skip.
+    namespace freeze
+    {
+        bool g_on = false;
+        Clock::time_point g_runEnd{}, g_mark{}, g_gone{};
+        bool g_active = false, g_haveMark = false, g_haveGone = false, g_drainedAtGone = false;
+        std::array<int64_t, kFreezeSlots> g_ee{};                 // EE thread only
+        std::array<std::atomic<uint64_t>, kFreezeSlots> g_gs{};   // GS thread: gen << 48 | us after the run end + 1; 0 = not yet
+        size_t g_n = 0u;
+        std::atomic<uint32_t> g_gen{0u};                       // a new skip: late GS stores of the last one are dropped
+
+        int64_t now() { return Clock::now().time_since_epoch().count(); }
+        uint64_t stamp(uint64_t gen, int64_t base, int64_t t)
+        {
+            const int64_t us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::duration(t - base)).count();
+            return gen << 48 | ((static_cast<uint64_t>(std::max<int64_t>(us, 0)) + 1u) & 0xFFFFFFFFFFFFull);
+        }
+        double ms(int64_t a, int64_t b) { return std::chrono::duration<double, std::milli>(Clock::duration(b - a)).count(); }
+
+        void runEnded(Clock::time_point t)
+        {
+            if (!g_on)
+                return;
+            g_runEnd = t;
+            g_active = true;
+            g_haveMark = g_haveGone = g_drainedAtGone = false;
+            g_n = 0u;
+            g_gen.fetch_add(1u, std::memory_order_acq_rel);
+            for (auto &v : g_gs)
+                v.store(0, std::memory_order_relaxed);
+        }
+        void marked()
+        {
+            if (g_active && !g_haveMark)
+                g_mark = Clock::now(), g_haveMark = true;
+        }
+        void coverGone(bool drained)
+        {
+            if (g_active && !g_haveGone)
+                g_gone = Clock::now(), g_haveGone = true, g_drainedAtGone = drained;
+        }
+        void report(int64_t endT)
+        {
+            g_active = false;
+            const int64_t start = g_gone.time_since_epoch().count();
+            double eeMax = 0.0, gsMax = 0.0;
+            uint32_t eeLong = 0u, gsLong = 0u, gsMissing = 0u;
+            int64_t lastEe = start, lastGs = start;
+            for (size_t i = 0; i < g_n; ++i)
+            {
+                const double e = ms(lastEe, g_ee[i]);
+                eeMax = std::max(eeMax, e);
+                eeLong += e > 100.0 ? 1u : 0u;
+                lastEe = g_ee[i];
+                const uint64_t w = g_gs[i].load();
+                if (w == 0u || (w >> 48) != (g_gen.load(std::memory_order_relaxed) & 0xFFFFu))
+                {
+                    ++gsMissing;
+                    continue;
+                }
+                const int64_t g = g_runEnd.time_since_epoch().count() +
+                                  std::chrono::duration_cast<Clock::duration>(
+                                      std::chrono::microseconds(static_cast<int64_t>((w & 0xFFFFFFFFFFFFull) - 1u))).count();
+                const double d = ms(lastGs, g);
+                gsMax = std::max(gsMax, d);
+                gsLong += d > 100.0 ? 1u : 0u;
+                lastGs = g;
+            }
+            const double tail = ms(lastEe, endT); // a stall that runs past the window
+            eeMax = std::max(eeMax, tail);
+            eeLong += tail > 100.0 ? 1u : 0u;
+            const int64_t end = g_runEnd.time_since_epoch().count();
+            std::fprintf(stderr,
+                         "[cutscene-skip] freeze: cover mark %.0f ms, gone %.0f ms (%s); then %zu game frames in %.0f ms: "
+                         "EE gap max %.0f ms (%u over 100), GS gap max %.0f ms (%u over 100, %u not reached)\n",
+                         g_haveMark ? ms(end, g_mark.time_since_epoch().count()) : -1.0, ms(end, start),
+                         g_drainedAtGone ? "drained" : "cap", g_n, std::chrono::duration<double, std::milli>(kFreezeWindow).count(),
+                         eeMax, eeLong, gsMax, gsLong, gsMissing);
+        }
+        void gameFrame()
+        {
+            if (!g_active || !g_haveGone)
+                return;
+            const int64_t t = now();
+            if (Clock::time_point(Clock::duration(t)) - g_gone > kFreezeWindow || g_n >= kFreezeSlots)
+            {
+                report(t);
+                return;
+            }
+            const size_t i = g_n++;
+            g_ee[i] = t;
+            const uint64_t gen = g_gen.load(std::memory_order_relaxed) & 0xFFFFu;
+            const int64_t base = g_runEnd.time_since_epoch().count();
+            if (!GSThreadedBackend::EnqueueInOrderOnActive([i, gen, base](GSRasterBackend &) { g_gs[i].store(stamp(gen, base, now())); }))
+                g_gs[i].store(stamp(gen, base, t)); // no GS thread: the work runs on the EE thread
+        }
+    }
+
     void enter(State state)
     {
         g_state = state;
@@ -339,6 +461,7 @@ namespace
         if (!on)
             ps2x::ff::setSkip(false);
         ps2_audio_sink::setSkipMute(on);
+        ps2x::iop::cri::setQuietMix(on && g_mixCut);
         ps2x::iop::IopSubsystem::setInlineBatches(on && g_inlineIop);
     }
 
@@ -346,6 +469,7 @@ namespace
     {
         g_runFrames = 0u;
         g_runConfirms = 0u;
+        g_posesCut = 0u;
         g_fxMoved = g_fxLeft = 0u;
         g_fxLeftIds.clear();
         g_runStartMap = rd32(rdram, kCurMap);
@@ -353,6 +477,11 @@ namespace
         g_grace = 0u;
         g_free = 0u;
         g_since = Clock::now();
+        {
+            const uint32_t g = rd32(rdram, kGame) & 0x1FFFFFFu;
+            g_clkStart = g && inRam(g, kClocksOff + 8u) ? rd32(rdram, g + kClocksOff + 4u) : 0u;
+            g_clkFrames = g_clkKept = 0u;
+        }
         if (!g_test1x)
             fastMode(true);
         std::fprintf(stderr, "[cutscene-skip] run%s: map %u\n", g_test1x ? " (test: normal speed)" : "", g_runStartMap);
@@ -364,16 +493,23 @@ namespace
         g_runsEnded.fetch_add(1u, std::memory_order_relaxed);
         restoreMovieByte(rdram);
         const double secs = std::chrono::duration<double>(Clock::now() - g_since).count();
-        std::fprintf(stderr, "[cutscene-skip] stop (%s): %.1f s, %llu game frames, %u confirms, map %u -> %u, mode %u\n", why,
+        std::fprintf(stderr, "[cutscene-skip] stop (%s): %.1f s, %llu game frames, %u confirms, map %u -> %u, mode %u%s\n", why,
                      secs, static_cast<unsigned long long>(g_runFrames), g_runConfirms, g_runStartMap, rd32(rdram, kCurMap),
-                     s.mode);
+                     s.mode, g_animCut ? (", poses cut " + std::to_string(g_posesCut)).c_str() : "");
+        {
+            const uint32_t g = rd32(rdram, kGame) & 0x1FFFFFFu;
+            const uint32_t now = g && inRam(g, kClocksOff + 8u) ? rd32(rdram, g + kClocksOff + 4u) : 0u;
+            std::fprintf(stderr, "[cutscene-skip] clock: play time %+lld fields, game frames %u fields, waits kept %u\n",
+                         static_cast<long long>(now) - static_cast<long long>(g_clkStart), g_clkFrames, g_clkKept);
+        }
         std::fprintf(stderr, "[cutscene-skip] short effects: %u took a repeat's slot, %u left out%s%s\n", g_fxMoved, g_fxLeft,
                      g_fxLeft ? ", ids" : "", g_fxLeftIds.c_str());
         dumpRam(rdram);
         g_coverMarked = false;
         enter(State::Cover);
         g_since = Clock::now();
-        g_coverEnd.store((g_since + kCoverMax).time_since_epoch().count(), std::memory_order_relaxed);
+        g_coverEnd.store((g_since + g_coverMax).time_since_epoch().count(), std::memory_order_relaxed);
+        freeze::runEnded(g_since);
     }
 
     // A save state was loaded: the game is another moment, so a ring or a run from before it ends here. The movie byte came
@@ -411,6 +547,8 @@ namespace
         const bool padWords = pad != 0u && inRam(pad, 0x7Cu);
         const bool gameSawTriangle = g_built ? g_rawTriangle : padWords && (rd32(rdram, pad + kHeldOff) & kGuestTriangle) != 0u;
         g_inject = 0u;
+        if (real)
+            freeze::gameFrame();
         ++g_frames;
         if (g_sincePress < kNever)
             ++g_sincePress;
@@ -556,17 +694,19 @@ namespace
         case State::Cover:
             // The cover goes once the GS thread has run the first kCoverFrames frames after the run: until then the screen can
             // still show a picture from before it (the run's draws were dropped, so the display buffers kept it).
-            if (g_frames < kCoverFrames * k && Clock::now() - g_since <= kCoverMax)
+            if (g_frames < g_coverFrames * k && Clock::now() - g_since <= g_coverMax)
                 break;
             if (!g_coverMarked)
             {
                 g_coverMarked = true;
+                freeze::marked();
                 g_drained.store(false, std::memory_order_relaxed);
                 if (!GSThreadedBackend::EnqueueInOrderOnActive([](GSRasterBackend &) { g_drained.store(true, std::memory_order_release); }))
                     g_drained.store(true, std::memory_order_relaxed);
             }
-            if (g_drained.load(std::memory_order_acquire) || Clock::now() - g_since > kCoverMax)
+            if (g_drained.load(std::memory_order_acquire) || Clock::now() - g_since > g_coverMax)
             {
+                freeze::coverGone(g_drained.load(std::memory_order_acquire));
                 setUi(Show::None, 0.0f);
                 enter(State::Release);
             }
@@ -589,12 +729,16 @@ namespace
         g_heldSeen = false;
     }
 
+    void clockHold(uint8_t *rdram);
+    void clockMark(uint8_t *rdram);
     void gameFrameHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == kGameFrame)
         {
+            clockHold(rdram);
             g_tick = 0u;
             frame(rdram);
+            clockMark(rdram);
         }
         sub_0011A270_0x11a270(rdram, ctx, runtime);
     }
@@ -639,6 +783,50 @@ namespace
     // What Game_Frame itself does per game frame besides the mode's update, for an update more: the pad words of player 1
     // (what the player holds stays held, so it is no new press when control comes back; the skip's own press is an edge as
     // always) and the five timers.
+    // The vblank handler counts every field into the two clocks (play time); Game_Frame's timers count a fixed step per
+    // game frame (FUN_0032e140: (60 / rate) x (vblanks + 1)). A watched scene waits the same vblanks + 1 fields every game
+    // frame, so both advance alike. A skipping game frame runs many updates and lasts several times as long, and the clocks
+    // would count the extra fields: play time ahead of the timers (battle-tutorial at 64 updates: 52 fields). While
+    // skipping, each game frame counts vblanks + 1 fields from where the last one left them, as a watched one does.
+    void clockOff(uint8_t *rdram, uint32_t &game, uint32_t &fields)
+    {
+        game = rd32(rdram, kGame) & 0x1FFFFFFu;
+        const uint32_t sys = rd32(rdram, kSys) & 0x1FFFFFFu;
+        fields = sys != 0u && inRam(sys, 0x70u) ? rdram[sys + 0x68u] + 1u : 0u;
+        if (game == 0u || !inRam(game, kClocksOff + 8u) || fields > 4u) // 0xFF + 1: a movie (no fixed field step)
+            fields = 0u;
+    }
+    void clockHold(uint8_t *rdram) // a real game frame starts
+    {
+        uint32_t game = 0u, fields = 0u;
+        clockOff(rdram, game, fields);
+        if (g_state == State::Skipping)
+            g_clkFrames += fields;
+        if (g_clockHeld && g_tick != 0u && fields != 0u && ps2x::savestate::loadCount() == g_clockLoads) // g_tick: the last frame ran extra updates (a load or a wait keeps its real fields)
+            for (uint32_t i = 0u; i < 2u; ++i)
+                if (const uint32_t at = game + kClocksOff + 4u * i, now = rd32(rdram, at); now >= g_clockSeen[i]) // below: set back by the game or a cheat
+                {
+                    const bool wait = now - g_clockSeen[i] >= fields + kWaitFields;
+                    if (wait && i == 1u)
+                        g_clkKept += now - g_clockSeen[i] - fields;
+                    wr32(rdram, at, std::min(g_clockSeen[i] + (wait ? now - g_clockSeen[i] : fields), kClockMax));
+                }
+        g_clockHeld = false;
+    }
+    void clockMark(uint8_t *rdram) // after frame(): the run goes on in this game frame
+    {
+        if (g_state != State::Skipping || g_test1x || readScene(rdram).mode != kModeField)
+            return;
+        uint32_t game = 0u, fields = 0u;
+        clockOff(rdram, game, fields);
+        if (fields == 0u)
+            return;
+        for (uint32_t i = 0u; i < 2u; ++i)
+            g_clockSeen[i] = rd32(rdram, game + kClocksOff + 4u * i);
+        g_clockHeld = true;
+        g_clockLoads = ps2x::savestate::loadCount();
+    }
+
     void frameAround(uint8_t *rdram)
     {
         const uint32_t pad = rd32(rdram, kPadTable) & 0x1FFFFFFu;
@@ -668,10 +856,25 @@ namespace
             wr32(rdram, timers + off, w);
         }
         // The play time counts the fields the update stands for, as it does in a scene that is watched.
-        for (const uint32_t off : {kClocksOff, kClocksOff + 4u})
+        g_clkFrames += rdram[sys + 0x68u] + 1u;
+        for (uint32_t i = 0u; i < 2u; ++i)
         {
-            const uint32_t clock = (rd32(rdram, kGame) & 0x1FFFFFFu) + off;
-            wr32(rdram, clock, std::min(rd32(rdram, clock) + rdram[sys + 0x68u] + 1u, kClockMax));
+            const uint32_t clock = (rd32(rdram, kGame) & 0x1FFFFFFu) + kClocksOff + 4u * i, now = rd32(rdram, clock);
+            const uint32_t add = rdram[sys + 0x68u] + 1u;
+            // Held: the clock is put right after every update (a state saved now keeps no host time); fields since the last
+            // update are dropped (host time) unless they are a wait of the game's. Below g_clockSeen: set back, followed.
+            uint32_t v = now + add;
+            if (g_clockHeld && ps2x::savestate::loadCount() == g_clockLoads && now >= g_clockSeen[i])
+            {
+                const uint32_t waited = now - g_clockSeen[i] >= kWaitFields ? now - g_clockSeen[i] : 0u;
+                if (i == 1u)
+                    g_clkKept += waited;
+                v = g_clockSeen[i] + waited + add;
+            }
+            v = std::min(v, kClockMax);
+            wr32(rdram, clock, v);
+            if (g_clockHeld)
+                g_clockSeen[i] = v;
         }
     }
 
@@ -755,6 +958,39 @@ namespace
 
     // While skipping nothing the field draws is shown (the cover is up): its draw (camera, world, objects, 2D) is not built
     // at all. The first game frame after the stop draws again.
+    // While skipping, an update that is not the last of its game frame builds no bone poses: nothing draws them, and the
+    // last update builds them from the same keyframes and time. Neither function's result is read by its callers.
+    bool animCut(R5900Context *ctx, uint32_t pc)
+    {
+        if (ctx->pc != pc || !g_animCut || g_state != State::Skipping || g_test1x || g_tick + 1u >= g_ticks ||
+            ps2x::savestate::loadCount() != g_loads)
+            return false;
+        ctx->pc = GPR_U32(ctx, 31);
+        ++g_posesCut;
+        return true;
+    }
+    void animInterpHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!animCut(ctx, kAnimInterp))
+            sub_00335D50_0x335d50(rdram, ctx, runtime);
+    }
+    void animMatricesHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!animCut(ctx, kAnimMatrices))
+            sub_0011DA70_0x11da70(rdram, ctx, runtime);
+    }
+
+    void fieldDrawHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kFieldDraw && g_noDraw && g_state == State::Skipping && !g_test1x &&
+            ps2x::savestate::loadCount() == g_loads)
+        {
+            ctx->pc = GPR_U32(ctx, 31);
+            return;
+        }
+        sub_00215910_0x215910(rdram, ctx, runtime);
+    }
+
     void effectPlayHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (!noSlot(rdram, ctx))
@@ -813,8 +1049,34 @@ void install(PS2Runtime &runtime, bool nativeRenderer)
     }
     if (const char *ticks = std::getenv("TOA_CUTSCENE_SKIP_TICKS"); ticks && *ticks)
         g_ticks = static_cast<uint32_t>(std::clamp(std::atoi(ticks), 1, 64));
-    if (!runtime.replaceFunction(kNextCall, &afterTickHandler))
+    const bool nextBound = runtime.replaceFunction(kNextCall, &afterTickHandler);
+    if (!nextBound)
         std::fprintf(stderr, "[cutscene-skip] could not bind 0x%x: one update per game frame while skipping\n", kNextCall);
+    if (const char *f = std::getenv("TOA_CUTSCENE_SKIP_FREEZE"); f && *f == '1')
+        freeze::g_on = true;
+    if (const char *c = std::getenv("TOA_CUTSCENE_SKIP_COVERFRAMES"); c && *c)
+        g_coverFrames = static_cast<uint32_t>(std::clamp(std::atoi(c), 1, 8));
+    if (const char *c = std::getenv("TOA_CUTSCENE_SKIP_COVERMS"); c && *c)
+        g_coverMax = std::chrono::milliseconds(std::clamp(std::atoi(c), 100, 1000));
+    if (const char *mix = std::getenv("TOA_CUTSCENE_SKIP_MIXCUT"); mix && *mix == '0')
+        g_mixCut = false;
+    if (const char *cut = std::getenv("TOA_CUTSCENE_SKIP_ANIMCUT"); cut && *cut == '0')
+        g_animCut = false;
+    if (const char *noDraw = std::getenv("TOA_CUTSCENE_SKIP_NODRAW"); noDraw && *noDraw == '1')
+        g_noDraw = true;
+    if (!nextBound) // one update per game frame: g_tick stays 0, so every update is the drawn one; no cut
+        g_animCut = false;
+    if (g_animCut && (!runtime.replaceFunction(kAnimInterp, &animInterpHandler) ||
+                      !runtime.replaceFunction(kAnimMatrices, &animMatricesHandler)))
+    {
+        g_animCut = false;
+        std::fprintf(stderr, "[cutscene-skip] could not bind 0x%x / 0x%x: every update builds the bone poses\n", kAnimInterp,
+                     kAnimMatrices);
+    }
+    if (g_animCut)
+        std::fprintf(stderr, "[cutscene-skip] anim cut: bone poses only on the drawn update\n");
+    if (g_noDraw && !runtime.replaceFunction(kFieldDraw, &fieldDrawHandler))
+        std::fprintf(stderr, "[cutscene-skip] could not bind 0x%x: the field still draws while skipping\n", kFieldDraw);
     if (!runtime.replaceFunction(kEffectPlay, &effectPlayHandler))
         std::fprintf(stderr, "[cutscene-skip] could not bind 0x%x: short effects are not limited while skipping\n",
                      kEffectPlay);

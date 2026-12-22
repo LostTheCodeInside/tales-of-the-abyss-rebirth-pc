@@ -49,6 +49,22 @@ public:
     // Back ends that take the GIF stream itself (PCSX2's GS, gs_pcsx2_backend.cpp) instead of the decoded primitives:
     // the front end still parses the stream (SIGNAL/FINISH/LABEL, transfers) but sends no draws, CLUT loads or image
     // data, and passes the bytes it consumed, the vsyncs and GS resets here.
+    // gscost-1219 lever 1 (PS2X_GS_TAG_BATCH, default on, =0 off): the primitives of one PACKED vertex-only GIF tag in one call. They share
+    // one GSDrawState (a vertex-only tag cannot change it); vertices holds vertexCount per primitive, in order. The default
+    // gives each primitive to Submit as a batch of its own (same order, same bytes); a back end may take them faster.
+    virtual bool WantsSpans() const { return false; }
+    virtual void SubmitSpan(const GSDrawState &state, const GSVertex *vertices, uint32_t primitives, uint8_t vertexCount)
+    {
+        GSPrimitiveBatch batch{};
+        batch.state = state;
+        batch.vertexCount = vertexCount;
+        for (uint32_t p = 0; p < primitives; ++p)
+        {
+            for (uint8_t i = 0; i < vertexCount; ++i)
+                batch.vertices[i] = vertices[p * vertexCount + i];
+            Submit(batch);
+        }
+    }
     virtual bool WantsRawGif() const { return false; }
     virtual void RawGif(const uint8_t *data, uint32_t sizeBytes) {}
     virtual void VSync(const GSVSyncRegs &regs) {}

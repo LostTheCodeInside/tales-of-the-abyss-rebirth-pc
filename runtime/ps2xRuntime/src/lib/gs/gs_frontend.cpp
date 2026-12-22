@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_flip_hold.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_recording.h"
 #include "runtime/gs/gs_state_padding.h"
@@ -509,6 +510,109 @@ namespace
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
 }
 
+
+namespace ps2x::fliphold
+{
+    namespace
+    {
+        int64_t nowNs() noexcept
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        // EE thread only: frames finished, the time of the last one, the count at the last flip and the buffer the first
+        // flip after a finished frame showed (the newest whole picture).
+        uint64_t s_frames = 0u, s_framesAtFlip = 0u;
+        int64_t s_frameNs = 0;
+        uint32_t s_whole = 0u, s_drawn = 0u; // s_drawn: the whole picture before, now the buffer the game draws into
+        bool s_haveWhole = false, s_haveDrawn = false;
+        bool s_releaseDue = false; // a flip back seen by noteDispfb1, published by noteRefreshed (after the copy has it)
+        // bit 32: a hold; bit 33: released (the EE flipped back to a whole picture; the GS side's copy may still show the
+        // held buffer while that flip travels in band); low word: the held DISPFB1
+        std::atomic<uint64_t> g_hold{0u};
+        std::atomic<int64_t> g_holdEnd{0}; // steady_clock ns: the hold's last moment
+        // The arte camera cuts stall the EE 0.2-1.5 s on a slow PC: a hold lasts up to 2 s, then the flips are the game's own.
+        constexpr int64_t kHoldNs = 2'000'000'000;
+        constexpr int64_t kStallNs = 2'000'000'000;
+        std::atomic<uint64_t> g_early{0u};
+    }
+
+    bool enabled() noexcept
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_FLIP_HOLD");
+            const bool off = v && *v == '0';
+            std::fprintf(stderr, "[gs] flip hold: %s\n", off ? "off (PS2X_FLIP_HOLD=0)" : "on");
+            return !off;
+        }();
+        return on;
+    }
+
+    void noteFrameShown() noexcept
+    {
+        ++s_frames;
+        s_frameNs = nowNs();
+    }
+
+    void noteDispfb1(uint32_t value) noexcept
+    {
+        static uint32_t last = ~0u; // a write of the same value is no flip
+        if (value == last)
+            return;
+        last = value;
+        if (s_frames == 0u || !enabled())
+            return;
+        if (s_frames != s_framesAtFlip)
+        {
+            // The first flip after a finished frame: that frame's buffer, whole.
+            s_framesAtFlip = s_frames;
+            if (s_haveWhole && value != s_whole)
+            {
+                s_drawn = s_whole;
+                s_haveDrawn = true;
+            }
+            s_whole = value;
+            s_haveWhole = true;
+            s_releaseDue = true;
+            return;
+        }
+        const int64_t now = nowNs();
+        if (!s_haveDrawn || value != s_drawn || now - s_frameNs > kStallNs)
+        {
+            s_releaseDue = true; // back on the whole picture (or no stall any more)
+            return;
+        }
+        s_releaseDue = false;
+        // No frame finished since the flip to the whole picture: this buffer is the one being drawn.
+        if (g_early.fetch_add(1u, std::memory_order_relaxed) == 0u)
+            std::fprintf(stderr, "[gs] flip hold: the first early flip (DISPFB1 %x while %x is the whole picture)\n", value, s_whole);
+        g_holdEnd.store(s_frameNs + kHoldNs, std::memory_order_relaxed); // at most 2 s after the last finished frame
+        g_hold.store((1ull << 32) | value, std::memory_order_release);
+    }
+
+    void noteRefreshed() noexcept
+    {
+        if (!s_releaseDue)
+            return;
+        s_releaseDue = false;
+        g_hold.fetch_or(1ull << 33, std::memory_order_acq_rel);
+    }
+
+    uint64_t mark(uint64_t dispfb1) noexcept
+    {
+        dispfb1 &= ~kHeldBit; // padding on the GS: only this function sets it
+        uint64_t hold = g_hold.load(std::memory_order_acquire);
+        // Released and no DISPFB1 write in band: the copy is the EE's, the hold is over.
+        while ((hold >> 33) != 0u && ps2x::gsdisp::g_inbandPending[ps2x::gsdisp::kDispfb1].load(std::memory_order_acquire) == 0u)
+            if (g_hold.compare_exchange_weak(hold, 0u, std::memory_order_acq_rel))
+                return dispfb1;
+        if ((hold >> 32) == 0u)
+            return dispfb1;
+        if (static_cast<uint32_t>(hold) != static_cast<uint32_t>(dispfb1) || nowNs() > g_holdEnd.load(std::memory_order_relaxed))
+            return dispfb1;
+        return dispfb1 | kHeldBit;
+    }
+}
 
 namespace ps2x::gsdisp
 {
@@ -1142,18 +1246,71 @@ void GS::refreshDisplaySnapshot()
     snapshotVRAM();
 }
 
+
+namespace
+{
+    // skyband-1220: the display registers as they were at the last vblank (GS::vblank, after the refresh). PS2 and PCSX2's
+    // GS take them at the vsync; on the world map the game writes DISPFB first and then draws that buffer (sky, glow, 2D),
+    // so a present between vblanks (the main loop's latch) that read them now showed a buffer still being drawn: a pale
+    // band or a dark picture without the glow and the 2D. One set under a lock, so a present never mixes two fields.
+    // Before the first vblank: the registers now (after a state load the copy itself is the old one until GS::vblank).
+    // Off by default since 2026-12-21 (=1 turns it on): elsewhere the game flips in its vblank handler, right after this set
+    // is taken, and draws the next frame into the buffer the set names. The main loop's presents (native renderer at 60, the
+    // GS thread a present behind) then showed that half-drawn buffer: the whole screen flickered, worst in battles.
+    bool presentVblankDisplay()
+    {
+        static const bool on = []
+        {
+            const char *setting = std::getenv("PS2X_PRESENT_VBLANK_DISPFB");
+            return setting && *setting == '1';
+        }();
+        return on;
+    }
+    std::mutex s_vblankDisplayMutex;
+    uint64_t s_vblankDisplay[ps2x::gsdisp::kCount] = {};
+    bool s_haveVblankDisplay = false;
+
+    void latchVblankDisplay()
+    {
+        if (!presentVblankDisplay())
+            return;
+        std::lock_guard<std::mutex> lock(s_vblankDisplayMutex);
+        for (unsigned index = 0; index < ps2x::gsdisp::kCount; ++index)
+            s_vblankDisplay[index] = ps2x::gsdisp::load(index);
+        s_haveVblankDisplay = true;
+    }
+
+    // The set a present shows: the last vblank's, or the copy now.
+    void presentDisplay(uint64_t (&out)[ps2x::gsdisp::kCount])
+    {
+        if (presentVblankDisplay())
+        {
+            std::lock_guard<std::mutex> lock(s_vblankDisplayMutex);
+            if (s_haveVblankDisplay)
+            {
+                std::memcpy(out, s_vblankDisplay, sizeof(out));
+                return;
+            }
+        }
+        for (unsigned index = 0; index < ps2x::gsdisp::kCount; ++index)
+            out[index] = ps2x::gsdisp::load(index);
+    }
+}
+
 GSPresentationRequest GS::buildPresentationRequestUnlocked() const
 {
     GSPresentationRequest request{};
     if (!m_privRegs)
         return request;
-    request.pmode = ps2x::gsdisp::load(ps2x::gsdisp::kPmode);
-    request.smode2 = ps2x::gsdisp::load(ps2x::gsdisp::kSmode2);
-    request.dispfb1 = ps2x::gsdisp::load(ps2x::gsdisp::kDispfb1);
-    request.display1 = ps2x::gsdisp::load(ps2x::gsdisp::kDisplay1);
-    request.dispfb2 = ps2x::gsdisp::load(ps2x::gsdisp::kDispfb2);
-    request.display2 = ps2x::gsdisp::load(ps2x::gsdisp::kDisplay2);
-    request.bgcolor = ps2x::gsdisp::load(ps2x::gsdisp::kBgcolor);
+    uint64_t display[ps2x::gsdisp::kCount];
+    presentDisplay(display); // the registers now (skyband-1220: the last vblank's set)
+    request.pmode = display[ps2x::gsdisp::kPmode];
+    request.smode2 = display[ps2x::gsdisp::kSmode2];
+    request.dispfb1 = ps2x::fliphold::mark(display[ps2x::gsdisp::kDispfb1]); // cutgone-1220
+    request.display1 = display[ps2x::gsdisp::kDisplay1];
+    request.dispfb2 = display[ps2x::gsdisp::kDispfb2];
+    request.display2 = display[ps2x::gsdisp::kDisplay2];
+    request.bgcolor = display[ps2x::gsdisp::kBgcolor];
     request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
     request.contextFrames[0] = m_ctx[0].frame;
     request.contextFrames[1] = m_ctx[1].frame;
@@ -1319,13 +1476,15 @@ bool GS::requestDisplayCapture(std::function<void(DisplayCapture &&)> done)
         {
             if (!m_privRegs)
                 return false;
-            request.pmode = ps2x::gsdisp::load(ps2x::gsdisp::kPmode);
-            request.smode2 = ps2x::gsdisp::load(ps2x::gsdisp::kSmode2);
-            request.dispfb1 = ps2x::gsdisp::load(ps2x::gsdisp::kDispfb1);
-            request.display1 = ps2x::gsdisp::load(ps2x::gsdisp::kDisplay1);
-            request.dispfb2 = ps2x::gsdisp::load(ps2x::gsdisp::kDispfb2);
-            request.display2 = ps2x::gsdisp::load(ps2x::gsdisp::kDisplay2);
-            request.bgcolor = ps2x::gsdisp::load(ps2x::gsdisp::kBgcolor);
+            uint64_t display[ps2x::gsdisp::kCount];
+            presentDisplay(display); // the registers now (skyband-1220: the last vblank's set)
+            request.pmode = display[ps2x::gsdisp::kPmode];
+            request.smode2 = display[ps2x::gsdisp::kSmode2];
+            request.dispfb1 = ps2x::fliphold::mark(display[ps2x::gsdisp::kDispfb1]); // cutgone-1220
+            request.display1 = display[ps2x::gsdisp::kDisplay1];
+            request.dispfb2 = display[ps2x::gsdisp::kDispfb2];
+            request.display2 = display[ps2x::gsdisp::kDisplay2];
+            request.bgcolor = display[ps2x::gsdisp::kBgcolor];
             request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
             request.contextFrames[0] = unpackFrame(g_captureView.frame[0].load(std::memory_order_relaxed));
             request.contextFrames[1] = unpackFrame(g_captureView.frame[1].load(std::memory_order_relaxed));
@@ -2223,6 +2382,37 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                     continue;
                 }
             }
+            // gscost-1219 lever 1 (PS2X_GS_TAG_BATCH, default on, =0 off; the back end asks for spans): a whole vertex-only PACKED tag on a
+            // front end that builds batches. writeRegisterPacked as below for every qword (same register effects); the
+            // primitives go to the back end in one SubmitSpan at the tag's end instead of one Submit each. Nothing else
+            // reaches the back end inside such a tag (no PRIM, A+D, SIGNAL or image data), so the order is the same.
+            if (!m_rawGif && startReg == 0u && nloop != 0u && m_backend && m_backend->WantsSpans() && !gsTrace().file &&
+                static_cast<uint64_t>(offset) + static_cast<uint64_t>(nloop) * nreg * 16u <= sizeBytes &&
+                static_cast<uint32_t>(m_prim.type) <= static_cast<uint32_t>(GS_PRIM_SPRITE))
+            {
+                bool vertexOnly = true;
+                for (uint32_t i = 0; i < nreg; ++i)
+                {
+                    const uint8_t rd = regs[i];
+                    vertexOnly = vertexOnly && ((rd >= 0x1u && rd <= 0x5u) || rd == 0xAu || rd == 0xCu || rd == 0xDu || rd == 0xFu);
+                }
+                if (vertexOnly)
+                {
+                    m_spanBatch = buildDrawBatch(0);
+                    m_spanVerts.clear();
+                    m_spanPrims = 0u;
+                    m_spanOn = true;
+                    const uint8_t *q = data + offset;
+                    for (uint32_t loop = 0; loop < nloop; ++loop)
+                        for (uint32_t r = 0; r < nreg; ++r, q += 16)
+                            writeRegisterPacked(regs[r], loadLE64(q), loadLE64(q + 8));
+                    m_spanOn = false;
+                    if (m_spanPrims)
+                        m_backend->SubmitSpan(m_spanBatch.state, m_spanVerts.data(), m_spanPrims, m_spanBatch.vertexCount);
+                    offset += nloop * nreg * 16u;
+                    continue;
+                }
+            }
 #endif
             for (uint32_t loop = 0; loop < nloop; ++loop)
             {
@@ -2863,6 +3053,7 @@ void GS::vblank()
     // Once per field on the EE thread: picks up the writers of GSRegisters that do not store to the copy themselves.
     if (m_privRegs)
         ps2x::gsdisp::refresh(*m_privRegs);
+    latchVblankDisplay(); // skyband-1220: what a present before the next vblank shows
     GSThreadedBackend::NoteFieldEnd(std::chrono::steady_clock::now(), m_privRegs ? m_privRegs->vsyncTick.load(std::memory_order_acquire) : 0u);
     const bool rawBackend = m_backend && m_backend->WantsRawGif(); // not m_rawGif: that is the stream mode (cooked switch)
     if (!rawBackend && m_backend && m_privRegs && presentAtVsync())
@@ -2881,6 +3072,7 @@ void GS::vblank()
     const uint64_t regset1[15] = {p.pmode, p.smode1, p.smode2, p.srfsh, p.synch1, p.synch2, p.syncv, p.dispfb1,
                                   p.display1, p.dispfb2, p.display2, p.extbuf, p.extdata, p.extwrite, p.bgcolor};
     std::memcpy(regs.regset1, regset1, sizeof(regset1));
+    regs.regset1[7] = ps2x::fliphold::mark(p.dispfb1); // cutgone-1220: the flip hold, as the EE sees it at this vblank
     regs.csr = p.csr.load(std::memory_order_acquire);
     regs.imr = p.imr;
     regs.busdir = p.busdir;
@@ -3473,7 +3665,22 @@ void GS::vertexKick(bool drawing)
     if (m_vtxCount < needed)
         return;
 
-    if (drawing && m_backend && !m_rawGif)
+    if (drawing && m_backend && !m_rawGif && m_spanOn)
+    {
+        // gscost-1219 lever 1: the vertices buildDrawBatch(needed) takes, kept for the tag's SubmitSpan; the per-primitive
+        // display-source rule and debug event as below (no trace: the span is off while a GS trace runs).
+        const int vc = std::min(needed, 3);
+        m_spanBatch.vertexCount = static_cast<uint8_t>(vc);
+        for (int i = 0; i < vc; ++i)
+        {
+            m_spanBatch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+            m_spanVerts.push_back(m_vtxQueue[i]);
+        }
+        ++m_spanPrims;
+        updatePreferredDisplaySourceForDraw(m_spanBatch);
+        recordDrawDebugEventUnlocked(needed);
+    }
+    else if (drawing && m_backend && !m_rawGif)
     {
         GSPrimitiveBatch batch = buildDrawBatch(needed);
         updatePreferredDisplaySourceForDraw(batch);

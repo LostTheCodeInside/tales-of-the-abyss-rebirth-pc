@@ -35,6 +35,9 @@ namespace toa::autosave
     // Reads the setting and registers the field hook (EE thread, once per field).
     void install(const std::string &setting);
     [[nodiscard]] bool enabled();
+    // The panel's switch (sq-markers-070): off at once; on from the next change of real map (never mid-map).
+    void setLive(bool on);
+    [[nodiscard]] bool livePending(); // an "on" waits for that map change
 
     // For the writer (EE thread). The player has control of the field or the world map at this moment; the last request
     // came to nothing because the moment had passed: ask again after the next stretch of free control.

@@ -7,6 +7,10 @@ namespace ps2_host_display
 {
     void setAspect(float aspect);
     float aspect();
+    // An upper bound for aspect() while > 0 (logos, movies and skits at 4:3 under a wide view), 0 = none. aspectCap() for the
+    // presenters that keep their own ratio (the PCSX2 GS library).
+    void setAspectCap(float cap);
+    float aspectCap();
     void setFitWindow(bool enabled);
     void setStartMaximized(bool enabled);
     // Borderless fullscreen at start (like F11): the old [Display] Fullscreen=1.

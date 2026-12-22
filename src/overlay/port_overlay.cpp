@@ -1,10 +1,16 @@
 #include "port_overlay.h"
 
+#include "panel_live.h"
 #include "panel_raster.h"
 #include "ps2_save_icon.h"
 
 #include "../../launcher/config.h"
+#include "../autosave.h"
+#include "../autosave_card.h"
 #include "../cutscene_skip.h"
+#include "../l2_switch.h"
+#include "../title_menu.h"
+#include "../side_quests.h"
 #include "../render/live_knobs.h"
 #include "../render/native_present.h"
 #include "../render/render_device.h"
@@ -14,6 +20,7 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ps2_button_icons.h"
 #include "runtime/ps2_hold.h"
+#include "ps2x/iop/audio_volume.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,9 +46,17 @@ namespace toa::overlay
         constexpr auto kRepeatEvery = std::chrono::milliseconds(80);
         constexpr auto kRepresentEvery = std::chrono::milliseconds(33); // while held: the last picture again, ~30 Hz
         constexpr auto kNoPresentGiveUp = std::chrono::milliseconds(1500);
+        // the notice's OK counts only for a press that starts this long after the card's first non-empty picture (a submit
+        // shows on a later present; the held game re-presents every kRepresentEvery), so a mashed or held button cannot
+        // close a card nobody saw; a card with no picture this long after it opened closes and comes back (closeNotice)
+        constexpr auto kNoticeSeen = std::chrono::milliseconds(150);
+        // the autosave-on card closes by itself this long after its first picture (the slot-taken card waits for OK)
+        constexpr auto kNoticeAutoClose = std::chrono::seconds(2);
+        constexpr auto kNoticeUnseenGiveUp = std::chrono::seconds(10);
         constexpr uint64_t kWhiteId = (uint64_t(1) << 63) | 0x50414E01u; // far above the host's ids, not the FPS line's
         constexpr uint64_t kPanelId = (uint64_t(1) << 63) | 0x50414E02u;
         constexpr uint64_t kSkipId = (uint64_t(1) << 63) | 0x50414E03u;   // the cutscene skip's pill
+        constexpr uint64_t kQuestId = (uint64_t(1) << 63) | 0x50414E04u;  // the side-quest card (sq-markers-070)
         constexpr uint32_t kCoverColor = 0xFF000000u; // the screen while a cutscene skip runs: black (alpha top byte)
         constexpr uint32_t kDimColor = 0x73000000u; // black at 45 % (alpha in the top byte)
 
@@ -57,6 +72,14 @@ namespace toa::overlay
             RowCount
         };
 
+        enum Tab
+        {
+            TabDisplay = 0,
+            TabAudio,
+            TabGame,
+            TabQuests
+        };
+
         struct Choice
         {
             std::string label, value; // what the pill says, what toa.ini gets
@@ -68,7 +91,15 @@ namespace toa::overlay
             bool native = false; // the native renderer presents the panel
             bool pcsx2 = false;  // PCSX2 GS presents it (pcsx2gs_set_panel; the library is checked at open)
             bool open = false;
-            int selected = 0;
+            int selected = 0; // -1: the tab strip
+            int tab = 0;      // TabDisplay, TabAudio, TabGame, TabQuests (with the Side quests tab only)
+            // the Audio tab: in force (ps2x::audio_volume) and as at open; the Game tab: as shown and as at open
+            int audio[panel_live::kAudioCount] = {100, 100, 100}, audioLoaded[panel_live::kAudioCount] = {100, 100, 100};
+            bool game[panel_live::kGameCount] = {}, gameLoaded[panel_live::kGameCount] = {};
+            bool gameKnown = false; // the live switches' values were read (at the first open; the panel's own after)
+            bool questTab = false; // the Side quests tab is there (USA, side_quests installed)
+            int questMode = 1, questLoaded = 1; // Off / Missable only / All, as shown and as at open
+            int questScroll = 0; // the Side quests tab: the first list entry shown (selected 1.. = list entry selected - 1)
             // the ini's values as the panel shows them (loaded at open), and what the file had then
             config::Sections ini;
             std::vector<Choice> choices[RowCount];
@@ -86,6 +117,11 @@ namespace toa::overlay
             // drawing
             bool dirty = true;
             uint32_t drawnW = 0, drawnH = 0;
+            Clock::time_point noticeDrawnAt{}; // the notice card's first non-empty picture ({} = none yet, or the last one empty)
+            // play-hang-1221 (native): render::panelShownCount() at the card's first non-empty submit (~0: none yet);
+            // the card counts as seen once a Shown present carried the panel after it, not at the submit itself.
+            uint64_t noticeShownBase = ~uint64_t(0);
+            bool noticeGaveUp = false; // play-hang-1221: an unseen card gave up this start: no more holds for it
             uint64_t version = 0;
             std::shared_ptr<const std::vector<uint8_t>> white;
             Clock::time_point openedAt{}, representAt{};
@@ -107,8 +143,16 @@ namespace toa::overlay
                 uint32_t w = 0, h = 0;
                 SkipGlyph glyph{}; // the button drawn in the ring
             } skip;
+            // the side-quest card (toast / area note), shown while the panel is closed and no skip pill is up
+            struct Quest
+            {
+                bool on = false;     // native: panelSet(true) by the card
+                uint32_t serial = 0; // the message drawn (0: none)
+                uint32_t w = 0, h = 0;
+            } quest;
         };
         State g;
+        void questHide();
         std::atomic<bool> g_noticeDropped{false}; // dropAutosaveNotice(): set on the game thread, read by the tick
 
         const char *valueOr(const config::Sections &ini, const char *section, const char *key, const char *fallback)
@@ -199,7 +243,7 @@ namespace toa::overlay
             g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}};
             g.value[RowWidescreen] = ws == "16:9" ? 1 : 0;
 #else
-            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"32:9", "32:9"}};
+            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"3440x1440", "43:18"}, {"32:9", "32:9"}};
             g.value[RowWidescreen] = pick(g.choices[RowWidescreen], ws, ws);
 #endif
 
@@ -227,11 +271,191 @@ namespace toa::overlay
             std::copy(std::begin(g.value), std::end(g.value), std::begin(g.loaded));
         }
 
-        void show(const PanelImage &image, uint32_t areaW, uint32_t areaH);
+        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH);
+
+        PanelModel settingsModel();
+        std::vector<std::string> tabNames();
+
+        // The Side quests tab (the approved mockup): the Markers switch, then what is open now as a list that scrolls in the
+        // panel's fixed size ("[ ]" / "[x]", quest, town under it, status on the right), the spoiler line at the bottom.
+        // Names come from the disc; nothing to list: a plain line. bottom = where the rows end (the Settings tab's).
+        PanelModel questModel(float bottom)
+        {
+            PanelModel m;
+            m.tabs = tabNames();
+            m.tab = TabQuests;
+            PanelRow mode; // the mockup's "Show:" line
+            mode.look = PanelRow::Look::Show;
+            mode.label = "Show:";
+            mode.options = {"Off", "Missable only", "All"};
+            mode.value = g.questMode;
+            m.rows.push_back(mode);
+            m.info = "Quests appear only after the game opens them. No spoilers for quests you have not found.";
+            m.status = g.status;
+            const std::vector<side_quests::Entry> list = g.questMode == 0 ? std::vector<side_quests::Entry>{} : side_quests::list();
+            const char *empty = g.questMode == 0 ? "Markers are off"
+                                : !side_quests::inGame() ? "Load a save to see side quests"
+                                : list.empty()           ? "No side quest open right now"
+                                                         : nullptr;
+            if (empty != nullptr)
+            {
+                PanelRow row;
+                row.look = PanelRow::Look::Chips; // a plain line in the mockup's type
+                row.label = empty;
+                m.rows.push_back(row);
+                m.selected = g.selected < 0 ? -1 : 0;
+                return m;
+            }
+            const int total = static_cast<int>(list.size());
+            const int fit = std::max(3, panelListRowsFit(m, bottom));
+            const int shown = std::min(total, fit);
+            const int sel = std::clamp(g.selected, -1, total);
+            if (sel >= 1) // keep the selected entry in the window
+                g.questScroll = std::clamp(g.questScroll, sel - shown, sel - 1);
+            g.questScroll = std::clamp(g.questScroll, 0, total - shown);
+            m.list.listFirst = 1;
+            m.list.offset = g.questScroll;
+            m.list.total = total;
+            for (int i = 0; i < shown; ++i)
+            {
+                const int at = g.questScroll + i;
+                const side_quests::Entry &e = list[static_cast<size_t>(at)];
+                PanelRow row;
+                row.quest = true;
+                row.stripe = (at & 1) != 0;
+                row.done = e.status == side_quests::Entry::Status::Done;
+                row.label = e.name;
+                row.hint = e.place;
+                switch (e.status)
+                {
+                case side_quests::Entry::Status::LastChance:
+                    row.status = "Last chance: closes at the next story event";
+                    row.statusColor = 0xf0aa5au;
+                    break;
+                case side_quests::Entry::Status::Missable:
+                    row.status = "Missable: closes later in the story";
+                    row.statusColor = 0xdcc878u;
+                    break;
+                case side_quests::Entry::Status::Open:
+                    row.status = "Open";
+                    row.statusColor = 0xaac8aau;
+                    break;
+                case side_quests::Entry::Status::Done:
+                    row.status = "Done";
+                    row.statusColor = 0x8c8c8cu;
+                    break;
+                }
+                m.rows.push_back(std::move(row));
+            }
+            m.selected = sel <= 0 ? sel : 1 + (sel - 1 - g.questScroll);
+            return m;
+        }
+
+        // The Side quests tab's list length (0: nothing to choose below the Show row).
+        int questEntries() { return g.questMode == 0 ? 0 : static_cast<int>(side_quests::list().size()); }
+
+        std::vector<std::string> tabNames()
+        {
+            std::vector<std::string> t = {"Display", "Audio", "Game"};
+            if (g.questTab)
+                t.push_back("Side quests");
+            return t;
+        }
+        int tabCount() { return g.questTab ? 4 : 3; }
+
+        // Why a Game row cannot change in this run ("" = it can).
+        const char *gameBlocked(int item)
+        {
+            using namespace panel_live;
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+            if (item == L2Switch || item == ExtraArtes || item == TitleMenu || item == Autosave)
+                return "Not available on the Japanese disc yet";
+#endif
+            if (item == Autosave && !autosave_card::available())
+                return "Not available in this run";
+            if (item == L2Switch && !l2_switch::available())
+                return "Not available in this run";
+            return "";
+        }
+
+        // The Audio tab (sq-markers-070 mockup A): three sliders, live (ps2x::audio_volume), saved on close.
+        PanelModel audioModel()
+        {
+            PanelModel m;
+            m.tabs = tabNames();
+            m.tab = TabAudio;
+            for (int i = 0; i < panel_live::kAudioCount; ++i)
+            {
+                PanelRow row;
+                row.look = PanelRow::Look::Slider;
+                row.label = panel_live::kAudioLabels[i];
+                row.hint = panel_live::kAudioHints[i];
+                row.value = g.audio[i];
+                row.stripe = (i & 1) != 0;
+                m.rows.push_back(std::move(row));
+            }
+            m.rowsTopGap = 7; // the Audio mockup: its first row a little lower than the Game one
+            m.info = "Changes are heard at once. 0 = silent, 100 = the game's own volume.";
+            m.selected = g.selected;
+            m.status = g.status;
+            return m;
+        }
+
+        // The Game tab (mockup B): Off / On rows (panel_live::kGameShown, Autosave hidden 12-19); the last two at the next
+        // start.
+        PanelModel gameModel()
+        {
+            PanelModel m;
+            m.tabs = tabNames();
+            m.tab = TabGame;
+            for (int r = 0; r < panel_live::kGameShownCount; ++r)
+            {
+                const int i = panel_live::gameItemOfRow(r);
+                const panel_live::GameItem &item = panel_live::kGame[i];
+                PanelRow row;
+                row.look = PanelRow::Look::Chips;
+                row.label = item.label;
+                row.hint = item.hint;
+                row.options = {"Off", "On"};
+                row.value = g.game[i] ? 1 : 0;
+                row.stripe = (r & 1) != 0;
+                if (const char *why = gameBlocked(i); *why)
+                {
+                    row.disabled = true;
+                    row.note = why;
+                    row.value = 0; // not available here: shown Off, whatever toa.ini holds
+                }
+                if (!item.live)
+                    row.extra = panel_live::kNextStart;
+                m.rows.push_back(std::move(row));
+            }
+            m.info = "Quick character switch acts from the next battle.";
+            m.selected = g.selected;
+            m.status = g.status;
+            return m;
+        }
 
         PanelModel model()
         {
+            // every tab at the tallest one's size, so switching tabs never moves the panel
+            PanelModel settings = settingsModel(), audio = audioModel(), game = gameModel();
+            float bottom = std::max({panelRowsBottom(settings), panelRowsBottom(audio), panelRowsBottom(game)});
+            PanelModel quests;
+            if (g.questTab)
+            {
+                quests = questModel(bottom);
+                bottom = std::max(bottom, panelRowsBottom(quests));
+            }
+            PanelModel &m = g.tab == TabAudio ? audio : g.tab == TabGame ? game : g.tab == TabQuests && g.questTab ? quests : settings;
+            m.minRowsBottom = bottom;
+            return std::move(m);
+        }
+
+        PanelModel settingsModel()
+        {
             PanelModel m;
+            m.tabs = tabNames();
+            m.tab = TabDisplay;
             m.rows.resize(RowCount);
             const auto fill = [&](int r, const char *label, const char *hint, bool toggle)
             {
@@ -298,7 +522,9 @@ namespace toa::overlay
             "Save No. 50 is one of your own saves, and autosave never overwrites it. To use autosave, load that save, save it to "
             "another slot, then delete save-049.toasave in the savedata folder.";
 
-        void submit(uint32_t areaW, uint32_t areaH)
+        // true: a picture with pixels went to the renderer (false: an area too small for the card / panel, or an overlay
+        // over a limit: nothing shown)
+        bool submit(uint32_t areaW, uint32_t areaH)
         {
             if (g.notice)
             {
@@ -308,13 +534,12 @@ namespace toa::overlay
                 m.body = g.start.autosaveSlotTaken ? kTakenBody : kNoticeBody;
                 m.ring = !g.start.autosaveSlotTaken;
                 const double seconds = std::chrono::duration<double>(Clock::now() - g.ringClock).count();
-                show(renderNotice(m, areaW, areaH, seconds), areaW, areaH);
-                return;
+                return show(renderNotice(m, areaW, areaH, seconds), areaW, areaH);
             }
-            show(renderPanel(model(), areaW, areaH), areaW, areaH);
+            return show(renderPanel(model(), areaW, areaH), areaW, areaH);
         }
 
-        void show(const PanelImage &image, uint32_t areaW, uint32_t areaH)
+        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH)
         {
             if (g.pcsx2)
             {
@@ -323,12 +548,12 @@ namespace toa::overlay
                                               static_cast<int32_t>(image.y), kDimColor);
                 else
                     GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
-                return;
+                return image.width && image.rgba;
             }
             if (!image.width || !image.rgba)
             {
                 render::panelSubmit(nullptr);
-                return;
+                return false;
             }
             auto list = std::make_shared<render::OverlayList>();
             list->displayWidth = static_cast<float>(areaW);
@@ -365,18 +590,31 @@ namespace toa::overlay
             {
                 std::fprintf(stderr, "[panel] the panel's overlay is over a limit (%ux%u): not shown\n", image.width, image.height);
                 render::panelSubmit(nullptr);
-                return;
+                return false;
             }
             render::panelSubmit(std::move(list));
+            return true;
         }
 
-        void represent()
+        // play-hang-1221: posted, never waited for: this thread owns the window and keeps pumping its messages while the game is held.
+        void represent(Clock::time_point now)
         {
-            GSThreadedBackend::RunOnActiveWorker([](GSRasterBackend &backend)
+            static Clock::time_point posted{};
+            static bool told = false;
+            const auto again = [](GSRasterBackend &backend)
             {
                 if (auto *live = dynamic_cast<GSLiveBackend *>(&backend))
                     (void)live->RepresentLast();
-            });
+            };
+            if (g.pcsx2) // PCSX2 GS: as before
+                GSThreadedBackend::RunOnActiveWorker(again);
+            else if (GSThreadedBackend::PostToActiveWorker(again))
+                posted = now;
+            else if (!told && posted != Clock::time_point{} && now - posted > std::chrono::seconds(2))
+            {
+                told = true;
+                std::fprintf(stderr, "[panel] the GS thread has not finished a held present for 2 s\n");
+            }
         }
 
         // A change that takes effect now (the rows that are live).
@@ -410,8 +648,11 @@ namespace toa::overlay
             g.notice = true;
             g.dirty = true;
             g.skip = {}; // the notice takes the overlay; the skip pill is drawn again after it closes
+            questHide();
             ps2_save_icon::setNativeClear(0, 0, 0, 0);
             g.drawnW = g.drawnH = 0;
+            g.noticeDrawnAt = {};
+            g.noticeShownBase = ~uint64_t(0);
             g.sawArea = false;
             g.openedAt = Clock::now();
             g.ringClock = g.openedAt;
@@ -424,16 +665,22 @@ namespace toa::overlay
             std::fprintf(stderr, "[autosave] notice shown\n");
         }
 
-        // confirmed: toa.ini [Game] AutosaveNotice=shown (not again at the next starts); else it comes back later
-        void closeNotice(bool confirmed)
+        // confirmed: closed for this start (it shows again at the next start; nothing is written to toa.ini); else it comes
+        // back later
+        void closeNotice(bool confirmed, bool byItself = false)
         {
-            if (confirmed)
+            if (confirmed && byItself)
             {
-                std::string error;
-                if (config::save(g.start.ini, {{"Game", "AutosaveNotice", g.start.autosaveSlotTaken ? "taken" : "shown"}}, error))
-                    std::fprintf(stderr, "[autosave] notice confirmed (toa.ini AutosaveNotice=%s)\n", g.start.autosaveSlotTaken ? "taken" : "shown");
-                else
-                    std::fprintf(stderr, "[autosave] notice confirmed; toa.ini not saved: %s\n", error.c_str());
+                std::fprintf(stderr, "[autosave] notice closed by itself after 2 s\n");
+                g.noticePending = false;
+            }
+            else if (confirmed)
+            {
+                const Clock::time_point now = Clock::now();
+                const auto secs = [&](Clock::time_point t) { return std::chrono::duration<double>(now - t).count(); };
+                std::fprintf(stderr, "[autosave] notice confirmed (%s), %.2f s after it opened, %.2f s after its first picture\n",
+                             g.start.autosaveSlotTaken ? "slot taken" : "autosave on", secs(g.openedAt),
+                             g.noticeDrawnAt != Clock::time_point{} ? secs(g.noticeDrawnAt) : -1.0);
                 g.noticePending = false;
             }
             else if (g.noticeTries >= 5)
@@ -452,15 +699,67 @@ namespace toa::overlay
             g.notice = false;
         }
 
+        // At open: the volumes in force; the live Game switches as this run runs them (the environment main.cpp filled
+        // from toa.ini, then the panel's own picks), the next-start ones as toa.ini has them.
+        void loadAudioGame()
+        {
+            namespace pl = panel_live;
+            for (int i = 0; i < pl::kAudioCount; ++i)
+                g.audio[i] = g.audioLoaded[i] =
+                    ps2x::audio_volume::g_percent[i].load(std::memory_order_relaxed); // Music 0, Effects 1, Voice 2
+            for (int i = 0; i < pl::kGameCount; ++i)
+            {
+                if (pl::kGame[i].live && g.gameKnown)
+                    continue; // the panel's own value this run
+                g.game[i] = pl::kGame[i].live ? pl::gameOn(i, std::getenv(pl::kGame[i].env))
+                                              : pl::gameOn(i, valueOr(g.ini, "Game", pl::kGame[i].key, ""));
+            }
+            g.gameKnown = true;
+            std::copy(std::begin(g.game), std::end(g.game), std::begin(g.gameLoaded));
+        }
+
+        void applyAudio(int i)
+        {
+            ps2x::audio_volume::setPercent(static_cast<ps2x::audio_volume::Class>(i), g.audio[i]);
+            std::fprintf(stderr, "[panel] %s volume %d %%\n", panel_live::kAudioLabels[i], g.audio[i]);
+        }
+
+        void applyGame(int i)
+        {
+            namespace pl = panel_live;
+            const bool on = g.game[i];
+            switch (i)
+            {
+            case pl::Autosave:
+                autosave::setLive(on);
+                break;
+            case pl::L2Switch:
+                l2_switch::setLive(on);
+                break;
+            case pl::TitleMenu:
+                title_menu::setLive(on);
+                break;
+            default:
+                std::fprintf(stderr, "[panel] %s %s: applies on next start\n", pl::kGame[i].key, on ? "on" : "off");
+                break;
+            }
+        }
+
         void openPanel(const char *by)
         {
             g.skip = {}; // the panel takes the overlay; the pill is drawn again after it closes
             ps2_save_icon::setNativeClear(0, 0, 0, 0);
+            questHide();
             g.open = true;
             g.selected = 0;
+            g.tab = 0;
+            g.questScroll = 0;
+            if (g.questTab)
+                g.questMode = g.questLoaded = static_cast<int>(side_quests::mode());
             g.status.clear();
             g.saveFailed = false;
             loadIni();
+            loadAudioGame();
             g.dirty = true;
             g.drawnW = g.drawnH = 0;
             g.sawArea = false;
@@ -498,6 +797,14 @@ namespace toa::overlay
             for (int r = 0; r < RowCount; ++r)
                 if (g.value[r] != g.loaded[r])
                     updates.push_back({"Display", kKeys[r], g.choices[r][static_cast<size_t>(g.value[r])].value});
+            if (g.questTab && g.questMode != g.questLoaded)
+                updates.push_back({"Game", "SideQuestMarkers", side_quests::modeValue(static_cast<side_quests::Mode>(g.questMode))});
+            for (int i = 0; i < panel_live::kAudioCount; ++i)
+                if (g.audio[i] != g.audioLoaded[i])
+                    updates.push_back({"Audio", panel_live::kAudioKeys[i], panel_live::volumeValue(g.audio[i])});
+            for (int i = 0; i < panel_live::kGameCount; ++i)
+                if (g.game[i] != g.gameLoaded[i])
+                    updates.push_back({"Game", panel_live::kGame[i].key, panel_live::gameValue(i, g.game[i])});
             if (!updates.empty())
             {
                 std::string error;
@@ -577,15 +884,32 @@ namespace toa::overlay
             }
             if (w && h && (g.dirty || w != g.drawnW || h != g.drawnH))
             {
-                submit(w, h);
+                const bool any = submit(w, h);
                 g.drawnW = w;
                 g.drawnH = h;
                 g.dirty = false;
                 g.representAt = {};
+                if (g.notice && !any)
+                {
+                    g.noticeDrawnAt = {};
+                    g.noticeShownBase = ~uint64_t(0);
+                }
+                else if (g.notice && g.noticeDrawnAt == Clock::time_point{})
+                {
+                    if (g.pcsx2)
+                        g.noticeDrawnAt = now; // PCSX2 GS: as before (its panel has no present count)
+                    else if (g.noticeShownBase == ~uint64_t(0))
+                        g.noticeShownBase = render::panelShownCount();
+                }
             }
+            // play-hang-1221 (native): seen = a present that carried the panel came back Shown after the first submit. A card whose
+            // presents never show (at 60 with the texture network, the game held) stays unseen, so the 10 s give-up below can fire.
+            if (g.notice && !g.pcsx2 && g.noticeDrawnAt == Clock::time_point{} && g.noticeShownBase != ~uint64_t(0) &&
+                render::panelShownCount() > g.noticeShownBase)
+                g.noticeDrawnAt = now;
             if (hb::held() && now >= g.representAt)
             {
-                represent();
+                represent(now);
                 g.representAt = now + kRepresentEvery;
             }
             result.open = true;
@@ -698,16 +1022,122 @@ namespace toa::overlay
             render::panelSubmit(std::move(list));
         }
 
+        void questHide()
+        {
+            if (!g.quest.on && g.quest.serial == 0u)
+                return;
+            if (g.pcsx2)
+                GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
+            else if (g.quest.on)
+            {
+                render::panelSubmit(nullptr);
+                render::panelSet(false);
+            }
+            g.quest = {};
+        }
+
+        // The side-quest card (main thread, panel closed, no skip pill): drawn again only when the message or the area
+        // changes; the reader decides when one shows (free control, never in battle, cutscene or menu).
+        void questFrame()
+        {
+            if (side_quests::mode() == side_quests::Mode::Off)
+            {
+                questHide();
+                return;
+            }
+            side_quests::frame();
+            if (g.skip.show != cutscene_skip::Show::None || g.skip.on)
+            {
+                g.quest = {}; // the pill owns the overlay (it was cleared when the pill came up)
+                return;
+            }
+            const side_quests::Message msg = side_quests::message();
+            if (msg.serial == 0u)
+            {
+                questHide();
+                return;
+            }
+            if (!g.native && !(g.pcsx2 && GSPcsx2Backend::PanelSupported()))
+                return;
+            if (!g.pcsx2 && !g.quest.on)
+            {
+                render::panelSet(true); // the presents report the area from now on
+                g.quest.on = true;
+            }
+            uint32_t w = 0, h = 0;
+            if (!(g.pcsx2 ? GSPcsx2Backend::PanelArea(w, h) : render::panelArea(w, h)) || !w || !h)
+                return;
+            if (msg.serial == g.quest.serial && w == g.quest.w && h == g.quest.h)
+                return;
+            g.quest.serial = msg.serial;
+            g.quest.w = w;
+            g.quest.h = h;
+            const PanelImage image = renderQuestCard(msg.note ? QuestCard::Note : msg.lastChance ? QuestCard::LastChance : QuestCard::Available,
+                                                     msg.title, msg.body, w, h);
+            if (g.pcsx2)
+            {
+                if (image.width && image.rgba)
+                    GSPcsx2Backend::PanelShow(image.rgba->data(), image.width, image.height, static_cast<int32_t>(image.x),
+                                              static_cast<int32_t>(image.y), 0u);
+                else
+                    GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
+                return;
+            }
+            if (!image.width || !image.rgba)
+            {
+                render::panelSubmit(nullptr);
+                return;
+            }
+            auto list = std::make_shared<render::OverlayList>();
+            list->displayWidth = static_cast<float>(w);
+            list->displayHeight = static_cast<float>(h);
+            list->textures.push_back({kQuestId, ++g.version, image.width, image.height, image.rgba});
+            render::OverlayCommand command{};
+            command.clip[2] = static_cast<float>(w);
+            command.clip[3] = static_cast<float>(h);
+            command.texture = kQuestId;
+            command.indexCount = 6u;
+            const float x0 = static_cast<float>(image.x), y0 = static_cast<float>(image.y);
+            const float x1 = x0 + static_cast<float>(image.width), y1 = y0 + static_cast<float>(image.height);
+            list->vertices.push_back({x0, y0, 0.0f, 0.0f, 0xFFFFFFFFu});
+            list->vertices.push_back({x1, y0, 1.0f, 0.0f, 0xFFFFFFFFu});
+            list->vertices.push_back({x1, y1, 1.0f, 1.0f, 0xFFFFFFFFu});
+            list->vertices.push_back({x0, y1, 0.0f, 1.0f, 0xFFFFFFFFu});
+            for (const uint16_t i : {0, 1, 2, 0, 2, 3})
+                list->indices.push_back(i);
+            list->commands.push_back(command);
+            if (!render::overlayValid(*list))
+            {
+                render::panelSubmit(nullptr);
+                return;
+            }
+            render::panelSubmit(std::move(list));
+        }
+
+        // Panel closed: the skip pill first, then the side-quest card.
+        void closedFrame()
+        {
+            const bool pillBefore = g.skip.show != cutscene_skip::Show::None || g.skip.on;
+            if (!pillBefore && cutscene_skip::ui().show != cutscene_skip::Show::None)
+                questHide(); // the pill takes the overlay
+            skipFrame();
+            if (g.questTab)
+                questFrame();
+        }
+
         PanelResult tick(const PanelInput &in, bool fpsVisible)
         {
             if (g.panelOff)
             {
-                skipFrame();
+                g.questTab = side_quests::available();
+                closedFrame();
                 return PanelResult{};
             }
             PanelResult result;
             const Clock::time_point now = Clock::now();
             g.fps = fpsVisible;
+            if (!g.open)
+                g.questTab = side_quests::available(); // installed after the panel (USA only; toa_jp: never)
             if (g.noticePending && g_noticeDropped.load(std::memory_order_acquire))
                 g.noticePending = false;
             if (!g.open && g.noticePending && now >= g.noticeAt)
@@ -722,10 +1152,31 @@ namespace toa::overlay
             }
             if (g.open && g.notice)
             {
-                // OK: any confirm (Cross / Enter); nothing else closes it
-                if ((in.pressed & hb::kAccept) != 0u)
+                const bool seen = g.noticeDrawnAt != Clock::time_point{};
+                if (!seen && now - g.openedAt > kNoticeUnseenGiveUp)
+                {
+                    std::fprintf(stderr, "[autosave] notice had no picture for %lld s: closed\n",
+                                 static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(kNoticeUnseenGiveUp).count()));
+                    closeNotice(false);
+                    // play-hang-1221: no retry this start (each try holds the game 10 s for nothing); still pending at the next
+                    // start (nothing is written: the notice is per start).
+                    if (!g.noticeGaveUp)
+                        std::fprintf(stderr, "[autosave] notice not shown this start: shown next start\n");
+                    g.noticeGaveUp = true;
+                    g.noticePending = false;
+                    return result;
+                }
+                // OK: any confirm (Cross / Enter); nothing else closes it. Only a press that starts kNoticeSeen after the
+                // card's first picture counts (pressed = went down since the last tick), so a button mashed through the boot
+                // or held as the card opens never closes it unseen: release, press again.
+                if (seen && now - g.noticeDrawnAt >= kNoticeSeen && (in.pressed & hb::kAccept) != 0u)
                 {
                     closeNotice(true);
+                    return result;
+                }
+                if (seen && !g.start.autosaveSlotTaken && now - g.noticeDrawnAt >= kNoticeAutoClose)
+                {
+                    closeNotice(true, true);
                     return result;
                 }
                 if (now >= g.ringAt)
@@ -748,7 +1199,7 @@ namespace toa::overlay
                 const bool comboDue = combo && !g.comboLatched && now - g.comboSince >= kComboHold;
                 if (!(in.pressed & hb::kKey) && !comboDue)
                 {
-                    skipFrame();
+                    closedFrame();
                     return result;
                 }
                 if (!g.native && !(g.pcsx2 && GSPcsx2Backend::PanelSupported()))
@@ -772,14 +1223,21 @@ namespace toa::overlay
                     return result; // closed: the runtime keeps the pads blocked until every key is let go
                 }
                 bool changed = false;
+                // the focus runs -1 (the tab strip) .. the tab's last row; the Side quests tab: the Show row and the list's
+                // entries (the list scrolls with the focus)
+                const int rows = g.tab == TabAudio  ? panel_live::kAudioCount
+                                 : g.tab == TabGame ? panel_live::kGameShownCount
+                                 : g.tab == TabQuests ? 1 + questEntries()
+                                                      : RowCount;
+                const int first = -1, span = rows - first;
                 if (step(in, hb::kUp, now))
                 {
-                    g.selected = (g.selected + RowCount - 1) % RowCount;
+                    g.selected = (g.selected - first + span - 1) % span + first;
                     changed = true;
                 }
                 if (step(in, hb::kDown, now))
                 {
-                    g.selected = (g.selected + 1) % RowCount;
+                    g.selected = (g.selected - first + 1) % span + first;
                     changed = true;
                 }
                 int delta = 0;
@@ -787,6 +1245,55 @@ namespace toa::overlay
                     delta = -1;
                 if (step(in, hb::kRight, now))
                     delta = 1;
+                if (g.selected < 0 || g.tab != TabDisplay)
+                {
+                    if (g.selected < 0)
+                    {
+                        const int next = std::clamp(g.tab + delta, 0, tabCount() - 1);
+                        if (next != g.tab)
+                        {
+                            g.tab = next;
+                            g.questScroll = 0;
+                            changed = true;
+                        }
+                    }
+                    else if (g.tab == TabAudio)
+                    {
+                        const int i = g.selected;
+                        const int next = panel_live::volumeStep(g.audio[i], delta);
+                        if (delta && next != g.audio[i])
+                        {
+                            g.audio[i] = next;
+                            applyAudio(i); // live; saved on close
+                            changed = true;
+                        }
+                    }
+                    else if (g.tab == TabGame && panel_live::gameItemOfRow(g.selected) >= 0)
+                    {
+                        const int i = panel_live::gameItemOfRow(g.selected);
+                        const bool next = delta > 0 ? true : delta < 0 ? false : (in.pressed & hb::kAccept) ? !g.game[i] : g.game[i];
+                        if (next != g.game[i] && !*gameBlocked(i))
+                        {
+                            g.game[i] = next;
+                            applyGame(i); // live or next start; saved on close
+                            changed = true;
+                        }
+                    }
+                    else if (g.selected == 0 && g.tab == TabQuests)
+                    {
+                        const int next = delta ? std::clamp(g.questMode + delta, 0, 2)
+                                         : (in.pressed & hb::kAccept) ? (g.questMode + 1) % 3 // x steps through, round
+                                                                      : g.questMode;
+                        if (next != g.questMode)
+                        {
+                            g.questMode = next;
+                            side_quests::setMode(static_cast<side_quests::Mode>(g.questMode)); // live; saved on close
+                            changed = true;
+                        }
+                    }
+                    g.dirty = g.dirty || changed;
+                    return finishTick(result, now);
+                }
                 const int r = g.selected;
                 const bool rowDisabled = (g.pcsx2 || g.start.renderer == "native-dx12") && (r == RowTexUpscale || r == RowSharp);
                 const int count = static_cast<int>(g.choices[r].size());

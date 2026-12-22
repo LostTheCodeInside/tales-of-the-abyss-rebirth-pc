@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -345,6 +346,11 @@ namespace toa::render
         uint32_t width = 0, height = 0, scale = 1;    // the merged picture, output pixels
         bool mmod = false, slbg = false;
         uint32_t alp = 0, bgcolor = 0;
+        uint32_t roomMargin = 0; // output pixels outside the original view on each side
+        uint32_t modeBits() const
+        {
+            return (mmod ? 1u : 0u) | (slbg ? 2u : 0u) | ((alp & 0xFFu) << 8) | (roomMargin << 16);
+        }
         uint32_t areaWidth = 0, areaHeight = 0;
         Rect dst{};
         uint32_t vsync = 0;
@@ -358,6 +364,10 @@ namespace toa::render
         // PS2X_NATIVE_FXAA=1 (Vulkan only, gs_fxaa.hlsl): the merged picture's edges smoothed before the window, the warp's ring
         // and the read-back. Not for a picture that is compared with the CPU merge.
         bool fxaa = false;
+        // PS2X_MOVIE_UPSCALE (anime4k-build-1219, Vulkan only, movie_upscale.h): a movie picture of width/2 x height/2 (its own
+        // 1x size) upscaled by Anime4K mode A into the width x height picture; set only after Device::movieUpscaleReady said
+        // yes for that size. FXAA is not applied to it.
+        bool movieUpscale = false;
     };
 
     // How a target's raw GS values (exact mode) become a texture's texels: the texture's format (0 CT32, 1 CT24, 2 CT16
@@ -669,6 +679,18 @@ namespace toa::render
         // nft-warp: PresentMerge::warp 1 / 2 are handled (Vulkan only; native-dx12 is frozen and keeps the redraw).
         virtual bool warpSupported() const { return false; }
         virtual PresentResult presentMerged(const PresentMerge & /*merge*/) { return PresentResult::Failed; }
+        // PS2X_MOVIE_UPSCALE (anime4k-build-1219): asked by the back end only while a movie plays (movie-view rows on). True
+        // when PresentMerge::movieUpscale may be used for a w1 x h1 movie picture merged at `scale`. The first ask starts making
+        // the pass (false meanwhile); a device without it (Direct3D 12) always says false. Begin / End: a movie's start and end
+        // (End frees the pass's images and logs the movie's line).
+        virtual bool movieUpscaleReady(uint32_t /*w1*/, uint32_t /*h1*/, uint32_t /*scale*/) { return false; }
+        virtual void movieUpscaleBegin()
+        {
+            static bool said = false;
+            if (!said)
+                said = true, std::fprintf(stderr, "[movie-upscale] this renderer has no movie upscale (Vulkan only): movies are shown as before\n");
+        }
+        virtual void movieUpscaleEnd() {}
         // The last present's phases in ms (PS2X_FRAME_TIMES columns, cadence diagnosis): slot = wait for the slot's
         // earlier present, retire = wait for the oldest flight in submit, acquire = swapchain image (Vulkan) or the
         // frame latency wait (Direct3D 12), queue = present command + queue present, submit = the rest of the record +

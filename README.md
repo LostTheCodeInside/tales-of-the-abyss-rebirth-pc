@@ -14,6 +14,7 @@
   <a href="#getting-started">Getting started</a> ·
   <a href="#questions">Questions</a> ·
   <a href="docs/PLAYING.md">Playing</a> ·
+  <a href="docs/ULTRAWIDE.md">Ultrawide</a> ·
   <a href="docs/BUILDING.md">Building</a> ·
   <a href="CHANGELOG.md">Changes</a>
 </p>
@@ -128,7 +129,8 @@ Python 3: [docs/BUILDING.md](docs/BUILDING.md).
   holds rights to the game.
 - This repository and its releases contain **no game data**: no disc image, no files from the disc, no graphics,
   sound, music or movies. The game's executable holds the game's program translated to native code only; at every
-  start it reads the game's data from your disc image.
+  start it reads the game's data from your disc image. The one exception is the battle subtitles: their English text was
+  written by listening to the voices and is built into the releases, not kept in this repository.
 - To play you need your own copy of the USA disc or, on Windows and Linux, the Japanese disc. Other releases are not
   supported.
 - The project sells nothing.

@@ -1,5 +1,6 @@
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_memory.h"
+#include "runtime/gs/gs_flip_hold.h"
 #include "ps2_path3_fifo.h"
 #include "ipu/ps2_ipu_compat.h"
 #include "runtime/ps2_address.h"
@@ -1708,7 +1709,10 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
+            if (regOff == 0x70u && off == 0u)
+                ps2x::fliphold::noteDispfb1(value); // cutgone-1220: before the copy shows it
             ps2x::gsdisp::refresh(gs_regs); // the present thread reads the copy, not gs_regs
+            ps2x::fliphold::noteRefreshed(); // cutgone-1220
             if ((regOff == 0x70u || regOff == 0x90u) && off == 0u)
             {
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | (value & 0x1FFu)); // display flip
@@ -1782,6 +1786,8 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         // for the workers (bit 1), and a new DISPFB1 / DISPFB2 value is queued behind the work kicked so far instead of
         // waiting for it (bit 2): the EE's own view below is stored at once, the GS side's copy when the write arrives.
         bool noSync = false;
+        if (regOff == 0x70u)
+            ps2x::fliphold::noteDispfb1(static_cast<uint32_t>(value)); // cutgone-1220: before the queue or the copy has it
         if (const uint32_t inband = ps2x::asyncvif::flipInbandMode(); inband != 0u && regOff != kGsCsrRegOffset && gsPrivWriteNeedsSync(regOff))
         {
             if (const uint64_t *reg = gsRegPtr(gs_regs, address))
@@ -1810,6 +1816,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
                              static_cast<unsigned long long>(*reg));
             *reg = value;
             ps2x::gsdisp::refresh(gs_regs); // the present thread reads the copy, not gs_regs
+            ps2x::fliphold::noteRefreshed(); // cutgone-1220
             if (regOff == 0x70u || regOff == 0x90u)
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | static_cast<uint32_t>(value & 0x1FFu)); // display flip
             if (regOff == 0x70u || regOff == 0x90u)
@@ -2043,7 +2050,10 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         {
             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
             *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            if (regOff == 0x70u && off == 0u)
+                ps2x::fliphold::noteDispfb1(value); // cutgone-1220: before the copy shows it
             ps2x::gsdisp::refresh(gs_regs); // the present thread reads the copy, not gs_regs
+            ps2x::fliphold::noteRefreshed(); // cutgone-1220
             if ((regOff == 0x70u || regOff == 0x90u) && off == 0u)
             {
                 ps2x::asyncvif::traceEvent('D', (regOff == 0x90u ? 0x1000u : 0u) | (value & 0x1FFu)); // display flip

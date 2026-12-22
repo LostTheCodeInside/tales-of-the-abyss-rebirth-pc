@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_threaded_backend.h"
+#include "runtime/gs/gs_flip_hold.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
@@ -773,8 +774,9 @@ void GSThreadedBackend::PaceVSync(const GSVSyncRegs &regs)
         pace.holdMs = pace.holdMaxMs = pace.overMaxMs = 0.0;
     }
     pace.fields += pace.fields < 1024u ? 1u : 0u;
-    const bool image = regs.regset1[7] != pace.dispfb1 || regs.regset1[9] != pace.dispfb2;
-    pace.dispfb1 = regs.regset1[7];
+    const uint64_t dispfb1 = regs.regset1[7] & ~ps2x::fliphold::kHeldBit; // cutgone-1220: the hold mark is no new image
+    const bool image = dispfb1 != pace.dispfb1 || regs.regset1[9] != pace.dispfb2;
+    pace.dispfb1 = dispfb1;
     pace.dispfb2 = regs.regset1[9];
     if (!image)
         return;
@@ -865,6 +867,33 @@ bool GSThreadedBackend::RunOnActiveWorker(const std::function<void(GSRasterBacke
     if (!self)
         return false;
     self->RunOnWorker([&] { job(*self->m_inner); });
+    return true;
+}
+
+bool GSThreadedBackend::PostToActiveWorker(std::function<void(GSRasterBackend &)> job)
+{
+    GSThreadedBackend *self = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_activeMutex);
+        self = g_activeBackend;
+    }
+    if (!self || self->m_postedOut.load(std::memory_order_acquire))
+        return false;
+    if (!self->m_postedRelay)
+        self->m_postedRelay = [self]
+        {
+            const auto posted = std::move(self->m_postedJob);
+            posted(*self->m_inner);
+            self->m_syncWaiters.fetch_sub(1u, std::memory_order_acq_rel);
+            self->m_postedOut.store(false, std::memory_order_release); // last: the main thread may post the next one
+        };
+    self->m_postedJob = std::move(job);
+    self->m_postedOut.store(true, std::memory_order_release);
+    self->m_syncWaiters.fetch_add(1u, std::memory_order_acq_rel); // ends a present hold, as RunOnWorker's
+    const std::function<void()> *pointer = &self->m_postedRelay;
+    self->Enqueue(Op::Call, &pointer, sizeof(pointer));
+    ProducerGuard lock(*self);
+    self->PublishLocked();
     return true;
 }
 

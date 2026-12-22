@@ -7,6 +7,7 @@
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@ void sub_002B1240_0x2b1240(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 void sub_002B13D0_0x2b13d0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // mode 3 (Config): start
 void sub_002B1380_0x2b1380(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // mode 3: one frame
 void sub_003A90F0_0x3a90f0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Grade Shop: one frame
+void sub_0037D090_0x37d090(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Config menu: draw
 
 // The retail title code runs unchanged; these are wrappers around it (SLUS-21386 addresses).
 //
@@ -66,6 +68,12 @@ namespace
     constexpr uint32_t kMode = 0x3ACu, kModePrev = 0x3AEu, kFlags = 0x58u, kItemCap = 0x3DEu, kBought = 0x3D0C0u;
     constexpr uint16_t kModeMask = 0x0FFFu, kOurs = 0x4000u, kStep2 = 0x2000u, kStarted = 0x8000u;
     constexpr uint32_t kFlagOnlyNewGame = 0x7DBu, kFlagShopDone = 0x7DDu;
+    constexpr uint32_t kMenuDraw = TOA_A(0x37D090u);
+    // A story flag no script or game code uses, set by our New Game+ only (when the shop is left): it opens Very Hard /
+    // Unknown in that game's Config menu. Saved with the game like every flag.
+    constexpr uint32_t kFlagOurNgPlus = 0xFF2u;
+    constexpr uint32_t kClears = 0x2154u; // the save's clear count (the retail gate of Very Hard / Unknown)
+    constexpr uint32_t kCfgContext = 0xA8u, kCfgTarget = 0xACu, kCfgFour = 0xCu; // menu object; 1 = from the title
     constexpr uint32_t kUp = 0x801000u, kDown = 0x404000u, kConfirm = 0x840u, kCircle = 0x20u, kCross = 0x40u;
 
     constexpr uint32_t kSpriteSize = 0x180u, kRetailSprites = 0x4A0u;
@@ -83,7 +91,9 @@ namespace
                        kFChoice = 0x1Cu, kFSource = 0x20u; // kFSource: the {data, size, 0, name} of the create call
     enum Kind : uint32_t { kBuild = 1u, kDraw, kClean, kLoaded };
 
-    bool g_enabled = true;
+    bool g_enabled = true;                // in force (EE thread)
+    std::atomic<bool> g_want{true};       // the panel's switch (sq-markers-070): taken at the start of a title screen
+    uint32_t g_tickTitle = 0u;            // the title object of the last title tick (EE thread); 0 after its cleanup
     std::filesystem::path g_disc;
     uint32_t g_loadWait = 0u;
 
@@ -578,6 +588,17 @@ namespace
     void tickHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t title = ctx->pc == kTick ? titleOf(rdram) : 0u;
+        // The panel's switch is taken on the first tick of a title screen (a title object this wrapper has not ticked
+        // yet: the title tick runs only while a title is up, so "no title" is never seen here), never during one.
+        const bool fresh = ctx->pc == kTick && (title == 0u || title != g_tickTitle);
+        if (ctx->pc == kTick)
+            g_tickTitle = title;
+        if (fresh)
+            if (const bool want = g_want.load(std::memory_order_acquire); want != g_enabled)
+            {
+                g_enabled = want;
+                std::fprintf(stderr, "[title-menu] %s from the next title screen\n", want ? "on" : "off (the retail title)");
+            }
         if (title != 0u && !gameFlag(rdram, kFlagOnlyNewGame))
         {
             if (const uint32_t block = blockOf(rdram, title))
@@ -603,6 +624,8 @@ namespace
     {
         if (const uint32_t title = ctx->pc == kCleanup ? titleOf(rdram) : 0u; title != 0u)
         {
+            g_tickTitle = 0u; // the title ends: the next one (even at the same address) takes the panel's switch
+            std::fprintf(stderr, "[title-menu] title closed\n");
             const uint32_t block = blockOf(rdram, title);
             if (block != 0u || rd32(rdram, title + 0x1Cu) == kNone)
             {
@@ -707,10 +730,45 @@ namespace
             if ((rd32(rdram, game + kBought) & 4u) != 0u)
                 wr8(rdram, game + kItemCap, 0x14u);
             rdram[(game + kFlags + (kFlagShopDone >> 3)) & kRamMask] |= static_cast<uint8_t>(1u << (kFlagShopDone & 7u));
+            rdram[(game + kFlags + (kFlagOurNgPlus >> 3)) & kRamMask] |= static_cast<uint8_t>(1u << (kFlagOurNgPlus & 7u));
             wr16(rdram, game + kModePrev, 1u | kStarted);
             wr16(rdram, game + kMode, 6u);
         }
         back(ctx);
+    }
+
+    // Very Hard / Unknown in the Config menu of a game from our New Game+ that has no clear yet (count 0): the retail
+    // menu shows them when the save's clear count is not 0. In game the menu's target is g_Game.
+    uint32_t ourMenu(const uint8_t *rdram, uint32_t menu)
+    {
+        const uint32_t game = rd32(rdram, kGamePtr);
+        if (game == 0u || menu == 0u || rd32(rdram, menu + kCfgContext) == 1u || rd32(rdram, menu + kCfgTarget) != game)
+            return 0u;
+        return rd32(rdram, game + kClears) == 0u && gameFlag(rdram, kFlagOurNgPlus) ? game : 0u;
+    }
+    // Draw: entries 2 and 3 are drawn when the clear count is not 0, so it reads 1 for this call only; the input offers
+    // four choices when target + 0xC is set (the menu's start sets it from the count once; set here on every draw, so a
+    // start cut off at an EE checkpoint does not undo it). A draw cut off at a checkpoint returns here early and draws
+    // the rest with count 0: entries 2 and 3 miss one frame, the count never stays 1.
+    void menuDrawHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        struct CountOne
+        {
+            uint8_t *rdram;
+            uint32_t game;
+            ~CountOne()
+            {
+                if (game != 0u)
+                    wr32(rdram, game + kClears, 0u);
+            }
+        };
+        const CountOne guard{rdram, ctx->pc == kMenuDraw ? ourMenu(rdram, GPR_U32(ctx, 4) & kRamMask) : 0u};
+        if (guard.game != 0u)
+        {
+            wr8(rdram, guard.game + kCfgFour, 1u);
+            wr32(rdram, guard.game + kClears, 1u);
+        }
+        sub_0037D090_0x37d090(rdram, ctx, runtime);
     }
 
     // Circle in the shop's list leaves it. Retail has no way back there: its state 2 ("press X") closes without buying.
@@ -741,6 +799,7 @@ void install(PS2Runtime &runtime, const std::filesystem::path &discImage)
     const char *setting = std::getenv("TOA_TITLE_MENU");
     const std::string_view text = setting ? setting : "";
     g_enabled = text != "0" && text != "off";
+    g_want.store(g_enabled, std::memory_order_release);
     g_disc = discImage;
     // Bound also when off: a save state made with the menu on still leaves the title cleanly. Off builds nothing.
     struct Bind
@@ -750,7 +809,8 @@ void install(PS2Runtime &runtime, const std::filesystem::path &discImage)
     };
     constexpr Bind kBinds[] = {{kTick, &tickHandler}, {kCleanup, &cleanupHandler}, {kLoadInit, &loadInitHandler},
                                {kLoadTick, &loadTickHandler}, {kConfigInit, &configInitHandler},
-                               {kConfigTick, &configTickHandler}, {kShopTick, &shopTickHandler}};
+                               {kConfigTick, &configTickHandler}, {kShopTick, &shopTickHandler},
+                               {kMenuDraw, &menuDrawHandler}};
     bool ok = !runtime.hasFunction(kResume);
     for (const Bind &b : kBinds)
         ok = ok && runtime.hasFunction(b.address);
@@ -768,5 +828,11 @@ void install(PS2Runtime &runtime, const std::filesystem::path &discImage)
     for (const Bind &b : kBinds)
         ok = runtime.replaceFunction(b.address, b.function) && ok;
     std::fprintf(stderr, "[title-menu] %s%s\n", g_enabled ? "on" : "off (the retail title)", ok ? "" : " (NOT fully bound)");
+}
+
+void setLive(bool on)
+{
+    g_want.store(on, std::memory_order_release);
+    std::fprintf(stderr, "[title-menu] live: %s (from the next title screen)\n", on ? "on" : "off");
 }
 }

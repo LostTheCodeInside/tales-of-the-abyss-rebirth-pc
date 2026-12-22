@@ -6,7 +6,7 @@ if(CMAKE_HOST_APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET 14.4 CACHE STRING "Minimum macOS version")
 endif()
 # VERSION: the one version of the port (toa_launcher.exe's resources and manifest, the launcher pages, the macOS bundle).
-project(TalesOfTheAbyssPC VERSION 0.6.1 LANGUAGES C CXX)
+project(TalesOfTheAbyssPC VERSION 0.7.0 LANGUAGES C CXX)
 if(APPLE)
     enable_language(OBJC) # SDL3 Cocoa video (.m) calls enable_language(OBJC) in a function scope; must be global
     enable_language(OBJCXX) # the launcher's host (launcher/macos/host.mm)
@@ -55,6 +55,7 @@ set(URBAN_BUILD_RECOMP ON)
 # The offline tools: vu1_recomp turns VU1 microprogram images into C++ (generated/vu1, docs/BUILDING.md).
 set(URBAN_BUILD_TOOLS ON)
 option(TOA_DEBUG_UI "Build the ImGui runtime debugger into toa.exe (F1)" ON)
+option(TOA_FORCE_MULTIPLE "Allow the known raylib/WinAPI duplicate symbols on Windows" ON)
 set(PS2X_ENABLE_DEBUG_UI ${TOA_DEBUG_UI} CACHE BOOL "" FORCE)
 # FFmpeg serves only the libmpeg HLE; the movies go through the emulated IPU.
 set(PS2X_ENABLE_FFMPEG OFF CACHE BOOL "" FORCE)

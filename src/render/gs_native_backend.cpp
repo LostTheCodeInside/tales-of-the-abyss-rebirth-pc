@@ -5,12 +5,15 @@
 #include "gs_native_frame_rate.h"
 #include "gs_renderer.h"
 #include "runtime/gs/gs_levelb.h"
+#include "runtime/gs/gs_flip_hold.h"
 #include "runtime/ps2_fast_forward.h"
+#include "runtime/ps2_widescreen.h"
 #include "native_frame_timing.h"
 #include "native_present.h"
 #include "warp_show_link.h" // boss-delay-1217: warpShowSkips
 #include "png_write.h"
 #include "render_device.h"
+#include "movie_upscale.h" // PS2X_MOVIE_UPSCALE (anime4k-build-1219)
 #include "render_thread.h"
 #include "thread_cpu.h"
 
@@ -62,7 +65,7 @@ namespace
     void appendWarpStampsBaseline(std::string &out, uint64_t fields, int64_t cpuNow)
     {
         static const bool on = [] { const char *v = std::getenv("PS2X_WARP_STAMPS"); return v && *v == '1'; }();
-        if (!on || toa::render::nativeFrameRate() > 60u)
+        if (!on || toa::render::nativeFrameRate() > 60u || toa::render::fieldBetweenArmed60())
             return;
         char buf[160];
         static int64_t cpuMark = -1;
@@ -504,6 +507,47 @@ namespace toa::render
                     return;
                 m_renderer->submit(batch);
             }
+
+            // gscost-1219 lever 1 (PS2X_GS_TAG_BATCH, default on, =0 off; bit-exact): a vertex-only tag's primitives in one call. What
+            // Submit does per batch is done once where it is the same for every primitive of the tag (level B mode 4 only
+            // counts and touches; lbTouch is a no-op once its group is drawn); the renderer gets each primitive as a batch
+            // whose state is copied once. Other level B modes, tee and a cutscene skip take the per-batch path.
+            static bool tagBatchKnob()
+            {
+                static const bool on = [] { const char *v = std::getenv("PS2X_GS_TAG_BATCH"); return !(v && *v == '0'); }();
+                return on;
+            }
+            bool WantsSpans() const override { return tagBatchKnob(); }
+            void SubmitSpan(const GSDrawState &state, const GSVertex *vertices, uint32_t primitives, uint8_t vertexCount) override
+            {
+                if (tee() || !m_renderer || (m_lbMode != 0 && m_lbMode != 4) || vertexCount > 3u)
+                    return GSRasterBackend::SubmitSpan(state, vertices, primitives, vertexCount);
+                const Timed timed(m_ft, Timed::BackEnd, FrameTiming::kSubmit); // PS2X_NATIVE_FRAME_TIMING=1 only
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[gs] tag batch: on (default, PS2X_GS_TAG_BATCH=0 turns it off), first span %u primitives\n", primitives);
+                m_spanBatch = GSPrimitiveBatch{}; // unused vertices zero, as a new batch's
+                m_spanBatch.state = state;
+                m_spanBatch.vertexCount = vertexCount;
+                for (uint32_t p = 0; p < primitives; ++p)
+                {
+                    if (dropForSkip() || m_lbMode == 4) // as Submit, per primitive (the skip may start inside the tag)
+                    {
+                        t_lbNative = true;
+                        toa_lbgpu::t_native = true;
+                        const bool skip = dropForSkip();
+                        if (!skip && m_lbOpen)
+                            ++toa_lbgpu::g_gs.foreign; // a batch inside a level B run's markers: drawn as it is
+                        lbTouch(); // a no-op once its group is drawn
+                        if (skip)
+                            continue;
+                    }
+                    for (uint8_t i = 0; i < vertexCount; ++i)
+                        m_spanBatch.vertices[i] = vertices[p * vertexCount + i];
+                    m_renderer->submit(m_spanBatch);
+                }
+            }
+            GSPrimitiveBatch m_spanBatch{};
 
             // Level B (PS2X_LEVELB=1; debug modes PS2X_LEVELB_GPU=1|2|3; runtime/gs/gs_levelb.h; default off). The markers come through the GS front end that runs
             // on this back end's thread (the frame-rate wrapper's inner one: PS2X_FRAME_RATE above 60); other threads'
@@ -1009,12 +1053,67 @@ namespace toa::render
             // or the CPU GS's after a failure); the threaded backend then drops the returned frame.
             // n3 S4b: the merge on the GPU straight into the window when it can (gpuPresent: no read-back, nothing
             // returned); else the CPU merge.
+            // How many pictures so far had more draw calls into their shown frame buffer (since that buffer was last shown)
+            // than a movie frame (one sprite) or a clear: the game's own pictures. A stopped movie's rows stay until this
+            // grows (ps2_movie_view.h). Seen on the opening: 1 draw per movie or black picture, the title screen ~370.
+            uint64_t gameDraws(const GSPresentationRequest &request)
+            {
+                const uint64_t dispfb = (request.pmode & 1u) ? request.dispfb1 : request.dispfb2;
+                const uint32_t block = static_cast<uint32_t>(dispfb & 0x1FFu) * 32u;
+                const uint32_t bw = std::max<uint32_t>(1u, static_cast<uint32_t>((dispfb >> 9) & 0x3Fu));
+                const uint64_t draws = m_renderer->drawsInto(block, bw);
+                ShownBuffer *slot = nullptr;
+                for (ShownBuffer &b : m_shownBuffers)
+                    if (b.block == block && b.bw == bw)
+                        slot = &b;
+                uint64_t added = draws; // a buffer not seen lately: all its draws
+                if (slot)
+                    added = draws >= slot->draws ? draws - slot->draws : draws; // fewer: its target was made again
+                else
+                {
+                    slot = &m_shownBuffers[m_shownNext++ % m_shownBuffers.size()];
+                    slot->block = block;
+                    slot->bw = bw;
+                }
+                slot->draws = draws;
+                if (added > 4u)
+                    ++m_gameDraws;
+                return m_gameDraws;
+            }
+            struct ShownBuffer
+            {
+                uint32_t block = ~0u, bw = 0;
+                uint64_t draws = 0;
+            };
+            std::array<ShownBuffer, 4> m_shownBuffers{};
+            uint32_t m_shownNext = 0;
+            uint64_t m_gameDraws = 0;
+
             PresentationFrame Present(const GSPresentationRequest &request) override
             {
+                // cutgone-1220: an early flip's buffer is being drawn: the last picture again (m_lastRequest stays its own).
+                if (ps2x::fliphold::held(request.dispfb1) && m_haveLastRequest)
+                {
+                    noteFlipHeld();
+                    // The last request names the held buffer too (its own present was skipped): a merge would read it
+                    // half drawn, so the window keeps what it shows.
+                    if (static_cast<uint32_t>(m_lastRequest.dispfb1) == static_cast<uint32_t>(request.dispfb1))
+                        return {};
+                    if (RepresentLast())
+                        return {};
+                    // No kept picture (the CPU merge): the last present's buffer merged again, with this field's tick.
+                    GSPresentationRequest last = m_lastRequest;
+                    last.vsyncTick = request.vsyncTick;
+                    last.atVsync = request.atVsync;
+                    return Present(last);
+                }
                 m_lastRequest = request; // overlay-1212: a re-present while the EE is held merges this one again
+                m_lastRequest.dispfb1 &= ~ps2x::fliphold::kHeldBit; // a held first present: kept unheld (no re-present loop)
                 m_haveLastRequest = true;
                 lbTouch(); lbReport(false); lbFlights(); // level B
                 const Timed timed(m_ft, Timed::Field); // PS2X_NATIVE_FRAME_TIMING=1 only
+                if (m_presenter && m_renderer)
+                    m_presenter->noteDraws(gameDraws(request));
                 const bool attached = m_presenter && m_presenter->attached();
                 const bool shot = attached && shotDue(request);
                 if (m_lastDeclined && !m_declineLate && request.vsyncTick != m_declinedTick)
@@ -1114,6 +1213,11 @@ namespace toa::render
             // only): else the field's own present alone.
             void PresentBetween(const GSPresentationRequest &request) override
             {
+                if (ps2x::fliphold::held(request.dispfb1))
+                {
+                    noteFlipHeld();
+                    return; // cutgone-1220: no in-between from a half-drawn buffer (the window keeps the last picture)
+                }
                 m_lastRequest = request; // overlay-1212 (RepresentLast)
                 m_haveLastRequest = true;
                 lbTouch(); // level B
@@ -1142,9 +1246,25 @@ namespace toa::render
                 return ok;
             }
 
+            void noteFlipHeld()
+            {
+                if (++m_flipHeld == 1u || m_flipHeld % 100u == 0u)
+                    std::fprintf(stderr, "[gs] native flip hold: %llu presents showed the last picture (an early flip's buffer was being drawn)\n",
+                                 static_cast<unsigned long long>(m_flipHeld));
+            }
+
             bool WarpKeep(const GSPresentationRequest &request) override
             {
+                // cutgone-1220: an early flip's buffer is not kept; the shows until the next real picture stay on the newest one.
+                m_warpHeld = ps2x::fliphold::held(request.dispfb1);
+                if (m_warpHeld && m_warpHave && WarpSupported())
+                {
+                    noteFlipHeld();
+                    return true;
+                }
+                m_warpHeld = false;
                 m_lastRequest = request; // overlay-1212 (RepresentLast)
+                m_lastRequest.dispfb1 &= ~ps2x::fliphold::kHeldBit; // cutgone-1220: held with no ring yet: kept unheld
                 m_haveLastRequest = true;
                 lbTouch(); // level B
                 if (!WarpSupported())
@@ -1164,7 +1284,7 @@ namespace toa::render
                 const Timed timed(m_ft, Timed::Between);
                 PresentMerge merge = m_warpMerge;
                 merge.warp = 2;
-                merge.warpT = t;
+                merge.warpT = m_warpHeld ? 1.0f : t; // cutgone-1220
                 std::vector<uint8_t> shown;
                 if (m_warpDump.size())
                     merge.readback = &shown;
@@ -1245,25 +1365,57 @@ namespace toa::render
                 const uint32_t width = std::min<uint32_t>(2048u, static_cast<uint32_t>((x1 - x0 + hstep - 1) / hstep));
                 uint32_t height = std::min<uint32_t>(2048u, static_cast<uint32_t>((y1 - y0 + vstep - 1) / vstep));
                 // A movie with black bars in its frames: only the rows that hold the picture (ps2_movie_view.h).
-                if (const ps2_movie_view::Rows movie = m_presenter->movieRows(request.vsyncTick);
-                    movie.count && height == ps2_movie_view::kFrameRows && movie.top + movie.count <= height && !m_compare)
+                bool croppedMovie = false;
+                const ps2_movie_view::Rows movie = m_presenter->movieRows(request.vsyncTick, width, height);
+                if (movie.count && height == ps2_movie_view::kFrameRows && movie.top + movie.count <= height && !m_compare)
                 {
                     y0 += static_cast<int32_t>(movie.top) * vstep;
                     height = movie.count;
+                    // PS2X_MOVIE_UPSCALE: only these movies (their rows come from sofdec's table: the ending AS_009, which the
+                    // game draws the staff roll over, and a replaced file are whole frames and stay as they are)
+                    croppedMovie = movie.count < ps2_movie_view::kFrameRows && width == 512u;
                 }
                 const uint32_t S = m_renderer->scale();
+                // PS2X_MOVIE_UPSCALE (movie_upscale.h): Anime4K mode A on the movie's picture. Nothing is asked of the device
+                // outside a movie; its start and end go to the device once each.
+                bool upscale = false;
+                if (movie_upscale::mode() != movie_upscale::Mode::Off)
+                {
+                    if (croppedMovie != m_a4kMovie)
+                    {
+                        m_a4kMovie = croppedMovie;
+                        if (croppedMovie)
+                            m_device->movieUpscaleBegin();
+                        else
+                            m_device->movieUpscaleEnd();
+                    }
+                    upscale = croppedMovie && m_device->movieUpscaleReady(width, height, S);
+                }
                 PresentMerge merge;
                 merge.x0 = x0;
                 merge.y0 = y0;
                 merge.hstep = hstep;
                 merge.vstep = vstep;
-                merge.width = width * S;
-                merge.height = height * S;
+                merge.width = width * (upscale ? 2u : S);
+                merge.height = height * (upscale ? 2u : S);
                 merge.scale = S;
+                merge.movieUpscale = upscale;
                 merge.mmod = mmod;
                 merge.slbg = slbg;
                 merge.alp = static_cast<uint32_t>((request.pmode >> 8) & 0xFFu);
                 merge.bgcolor = static_cast<uint32_t>(request.bgcolor) & 0x00FFFFFFu;
+                if (!movie.count && !m_compare && width == 512u && height == 448u &&
+                    ps2_widescreen::roomEdges.load(std::memory_order_relaxed))
+                {
+                    static const float side = [] {
+                        const char *mode = std::getenv("PS2X_WIDESCREEN");
+                        const char *edges = std::getenv("TOA_ROOM_EDGES");
+                        const float ratio = mode ? ps2_widescreen::aspect(mode) : 0.0f;
+                        return ratio > 4.0f / 3.0f && !(edges && *edges == '0')
+                                   ? 0.5f * (1.0f - (4.0f / 3.0f) / ratio) : 0.0f;
+                    }();
+                    merge.roomMargin = static_cast<uint32_t>(merge.width * side);
+                }
                 for (int i = 0; i < 2; ++i)
                 {
                     const Circuit &c = circuits[i];
@@ -1307,7 +1459,7 @@ namespace toa::render
                     merge.readback = &merged; // n3 S5a: the screenshot is the merged picture too
                 // PS2X_NATIVE_FXAA=1 (default off): the picture that is shown; a compared one stays as the CPU merge makes it.
                 static const bool fxaa = [] { const char *v = environment("PS2X_NATIVE_FXAA"); return v && *v != '0'; }();
-                merge.fxaa = fxaa && !compareIt;
+                merge.fxaa = fxaa && !compareIt && !upscale;
                 if (warp == 1)
                 {
                     // nft-warp: the field goes into the device's ring (no window present); its merge geometry is kept for the shows.
@@ -1895,6 +2047,8 @@ namespace toa::render
 
             // n3 S5a: the next asked screenshot is due at this real field.
             GSPresentationRequest m_lastRequest{}; // overlay-1212 (RepresentLast)
+            uint64_t m_flipHeld = 0;  // cutgone-1220: presents that showed the last picture for an early flip
+            bool m_warpHeld = false;  // cutgone-1220: the newest real picture was held (WarpShow shows it whole)
             bool m_haveLastRequest = false;
 
             bool shotDue(const GSPresentationRequest &request) const
@@ -2493,6 +2647,7 @@ namespace toa::render
             uint32_t m_betweenIndex = 0;
             PresentMerge m_warpMerge;
             bool m_warpHave = false;
+            bool m_a4kMovie = false; // PS2X_MOVIE_UPSCALE: the last GPU merge was a movie's (start / end to the device)
             std::string m_warpDump; // PS2X_WARP_DUMP=<dir> (tests): the kept real pictures and every shown image as ppm, read back
             uint32_t m_warpShowSeq = 0;
             bool m_dumpAnnounced = false, m_dumpFailed = false;
@@ -3224,8 +3379,9 @@ namespace toa::render
             }
         }
         // h1 (finding 021 on the native renderer): PS2X_FRAME_RATE=120|144|240|unlocked, in-between images (default 60:
-        // no wrapper). Not with PS2X_GS_RECORD (the recording is the game's stream).
-        if (nativeFrameRate() > 60u && !environment("PS2X_GS_RECORD"))
+        // no wrapper; f60-60ib-1220: at 60 for field60's 30-tick in-betweens, fieldBetweenArmed60). Not with PS2X_GS_RECORD
+        // (the recording is the game's stream).
+        if ((nativeFrameRate() > 60u || fieldBetweenArmed60()) && !environment("PS2X_GS_RECORD"))
         {
             NativeFrameSink &sink = *native;
             return wrapFrameRate(std::move(native), sink);

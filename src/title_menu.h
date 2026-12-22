@@ -12,4 +12,6 @@ namespace toa::title_menu
 {
     // Call once after loadELF, with the other function bindings, after autosave_card::install.
     void install(PS2Runtime &runtime, const std::filesystem::path &discImage);
+    // The panel's switch (sq-markers-070): taken while no title screen is up, so the next one shows it.
+    void setLive(bool on);
 }

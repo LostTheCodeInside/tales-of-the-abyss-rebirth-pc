@@ -17,10 +17,9 @@ namespace toa::overlay
         bool sharp = true;          // PS2X_NATIVE_PRESENT_SHARP as resolved
         std::string texUpscale;     // PS2X_NATIVE_TEX_UPSCALE as resolved (off, xbrz2, hybrid2, esrgan)
         // Settings the environment gave before toa.ini (they win at every start; the panel still writes toa.ini).
-        // Show the one-time autosave notice at boot (Autosave on and toa.ini [Game] AutosaveNotice is not
-        // "shown"); OK writes AutosaveNotice=shown into toa.ini.
+        // Show the autosave notice at boot (every start while Autosave is on; TOA_AUTOSAVE_NOTICE=0 never, 1 always).
         bool autosaveNotice = false;
-        // The notice says instead why there are no autosaves: slot 50 holds another save; OK writes AutosaveNotice=taken.
+        // The notice says instead why there are no autosaves: slot 50 holds another save.
         bool autosaveSlotTaken = false;
         bool envFrameRate = false, envScale = false, envTexUpscale = false, envSharp = false, envFps = false, envRenderer = false,
              envWidescreen = false;
