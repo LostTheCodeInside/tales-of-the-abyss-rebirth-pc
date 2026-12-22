@@ -55,6 +55,7 @@ set(URBAN_BUILD_RECOMP ON)
 # The offline tools: vu1_recomp turns VU1 microprogram images into C++ (generated/vu1, docs/BUILDING.md).
 set(URBAN_BUILD_TOOLS ON)
 option(TOA_DEBUG_UI "Build the ImGui runtime debugger into toa.exe (F1)" ON)
+option(TOA_FORCE_MULTIPLE "Allow the known raylib/WinAPI duplicate symbols on Windows" ON)
 set(PS2X_ENABLE_DEBUG_UI ${TOA_DEBUG_UI} CACHE BOOL "" FORCE)
 # FFmpeg serves only the libmpeg HLE; the movies go through the emulated IPU.
 set(PS2X_ENABLE_FFMPEG OFF CACHE BOOL "" FORCE)

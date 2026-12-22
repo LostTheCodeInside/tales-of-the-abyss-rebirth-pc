@@ -12,6 +12,7 @@
 
 #include "../cheats_json.h"
 #include "../config.h"
+#include "../run_archive.h"
 #include "../disc.h"
 #include "../json.h"
 #include "../memcard.h"
@@ -702,7 +703,11 @@ namespace
         writeText(log, footer);
         ::close(pipe);
         if (log)
+        {
             std::fclose(log);
+            if (!toa::logs::archive(logsDir()))
+                pushLine("[toa_launcher] Could not archive last_run.log");
+        }
         onMain(^{ onGameExited(pid); });
     }
 

@@ -59,7 +59,10 @@ namespace toa::render
         // The rows of a movie that plays now (count 0: none). The back end merges only these (presentMerged's height
         // then is theirs); the CPU path's picture is cut in present(). width x height: the picture's (a stopped movie's
         // rows stay while it keeps a movie frame's layout and nothing new is drawn, ps2_movie_view::Reader).
-        ps2_movie_view::Rows movieRows(uint64_t vsyncTick, uint32_t width, uint32_t height) { return m_movieNow = m_movie.read(vsyncTick, width, height, m_draws); }
+        ps2_movie_view::Rows movieRows(uint64_t vsyncTick, uint32_t width, uint32_t height)
+        {
+            return m_movieNow = ps2_movie_view::ultrawideCrop(m_movie.read(vsyncTick, width, height, m_draws));
+        }
         // The renderer's draw count so far, noted by the back end before each picture (movieRows).
         void noteDraws(uint64_t draws) { m_draws = draws; }
 

@@ -7,6 +7,7 @@
 #include "runtime/gs/gs_levelb.h"
 #include "runtime/gs/gs_flip_hold.h"
 #include "runtime/ps2_fast_forward.h"
+#include "runtime/ps2_widescreen.h"
 #include "native_frame_timing.h"
 #include "native_present.h"
 #include "warp_show_link.h" // boss-delay-1217: warpShowSkips
@@ -1365,8 +1366,8 @@ namespace toa::render
                 uint32_t height = std::min<uint32_t>(2048u, static_cast<uint32_t>((y1 - y0 + vstep - 1) / vstep));
                 // A movie with black bars in its frames: only the rows that hold the picture (ps2_movie_view.h).
                 bool croppedMovie = false;
-                if (const ps2_movie_view::Rows movie = m_presenter->movieRows(request.vsyncTick, width, height);
-                    movie.count && height == ps2_movie_view::kFrameRows && movie.top + movie.count <= height && !m_compare)
+                const ps2_movie_view::Rows movie = m_presenter->movieRows(request.vsyncTick, width, height);
+                if (movie.count && height == ps2_movie_view::kFrameRows && movie.top + movie.count <= height && !m_compare)
                 {
                     y0 += static_cast<int32_t>(movie.top) * vstep;
                     height = movie.count;
@@ -1403,6 +1404,18 @@ namespace toa::render
                 merge.slbg = slbg;
                 merge.alp = static_cast<uint32_t>((request.pmode >> 8) & 0xFFu);
                 merge.bgcolor = static_cast<uint32_t>(request.bgcolor) & 0x00FFFFFFu;
+                if (!movie.count && !m_compare && width == 512u && height == 448u &&
+                    ps2_widescreen::roomEdges.load(std::memory_order_relaxed))
+                {
+                    static const float side = [] {
+                        const char *mode = std::getenv("PS2X_WIDESCREEN");
+                        const char *edges = std::getenv("TOA_ROOM_EDGES");
+                        const float ratio = mode ? ps2_widescreen::aspect(mode) : 0.0f;
+                        return ratio > 4.0f / 3.0f && !(edges && *edges == '0')
+                                   ? 0.5f * (1.0f - (4.0f / 3.0f) / ratio) : 0.0f;
+                    }();
+                    merge.roomMargin = static_cast<uint32_t>(merge.width * side);
+                }
                 for (int i = 0; i < 2; ++i)
                 {
                     const Circuit &c = circuits[i];

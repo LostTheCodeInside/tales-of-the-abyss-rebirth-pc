@@ -138,7 +138,7 @@ namespace
     // l27 transients: the first kEntrySettle field frames after a map entry or a load do not count toward the 30-tick
     // window (the load's own work); the first kStepSettle frames after a step up are judged only by a hard rule (3 frames
     // in a row over twice the late limit: a real stall), and teach nothing.
-    constexpr int kEntrySettle = 60, kStepSettle = 30;
+    constexpr int kEntrySettle = 20, kStepSettle = 30;
     static_assert(rules::kSceneGap == kStepSettle + 2 * 60, "field60_talk.h: kSceneGap = the step settle + two full windows");
     int g_entrySettle = 0, g_stepSettle = 0, g_settleConsec = 0;
     double g_stepCpuR = 1.0; // the CPU ratio the current 60 run stepped up with

@@ -347,7 +347,8 @@ namespace
         const bool vsyncFromEnvironment = environment("PS2X_PCSX2_VSYNC") != nullptr;
         setDefault("PS2X_PCSX2_VSYNC", get("Display", "Vsync"));               // 0 off, 1 FIFO, 2 mailbox
         setDefault("PS2X_ASPECT", get("Display", "Aspect"));                   // 4:3, 16:9, stretch
-        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 32:9 (widescreen-1212)
+        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 43:18, 32:9
+        setDefault("TOA_MOVIE_ULTRAWIDE", get("Display", "MovieUltrawide"));   // native renderer: crop the movie picture to the gameplay wide ratio
         // Towns, dungeons and the world map at 60 game ticks (field60): experimental, off by default since GitHub issue 25 (the
         // launcher's [Game] Field60 = 1 turns it on as PS2X_FIELD_60=2; the load guard goes back to 30 where the computer is too
         // slow). No key, 0 or anything else: off. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) does not
@@ -662,8 +663,10 @@ namespace
                 if (field && (std::strcmp(field, "1") == 0 || std::strcmp(field, "2") == 0) &&
                     (!between || std::strcmp(between, "0") != 0) && !environment("PS2X_GS_RECORD") && (!sim || !std::atoi(sim)))
                 {
-                    warpDefaults();
-                    std::fprintf(stderr, "[gs] warp defaults set for field 30-tick in-betweens at 60 (PS2X_FIELD_60_FALLBACK_BETWEEN=0: off)\n");
+                    // At 60 Hz this path can skip real presents while trying to synthesize the 30-tick
+                    // fallbacks, which feels slower than showing the original frames. Leave interpolation
+                    // opt-in through its environment knobs at this rate.
+                    std::fprintf(stderr, "[gs] field 30-tick fallback at 60: original frames (warp interpolation opt-in)\n");
                 }
             }
 #endif

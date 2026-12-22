@@ -346,6 +346,11 @@ namespace toa::render
         uint32_t width = 0, height = 0, scale = 1;    // the merged picture, output pixels
         bool mmod = false, slbg = false;
         uint32_t alp = 0, bgcolor = 0;
+        uint32_t roomMargin = 0; // output pixels outside the original view on each side
+        uint32_t modeBits() const
+        {
+            return (mmod ? 1u : 0u) | (slbg ? 2u : 0u) | ((alp & 0xFFu) << 8) | (roomMargin << 16);
+        }
         uint32_t areaWidth = 0, areaHeight = 0;
         Rect dst{};
         uint32_t vsync = 0;

@@ -5,6 +5,7 @@
 #include "runtime/gs/gs_levelb.h"
 #include "runtime/gs/gs_state_padding.h"
 #include "runtime/ps2_button_icons.h"
+#include "runtime/ps2_widescreen.h"
 
 #include <algorithm>
 #include <chrono>
@@ -338,6 +339,8 @@ namespace toa::render
         if (cover && *cover && *cover != '0')
         {
             m_spriteCover = m_scale > 1u;
+            const char *wide = std::getenv("PS2X_WIDESCREEN");
+            m_wideCover = m_spriteCover && wide && ps2_widescreen::aspect(wide) > 0.0f;
             std::fprintf(stderr, "[gs] native sprite cover: %s at %ux (PS2X_NATIVE_SPRITE_COVER%s)\n", m_spriteCover ? "on" : "not used", m_scale,
                          m_spriteCover ? ", a sprite (or a flat triangle of an axis-aligned quad) draws the subpixels of the GS pixels it covers at 1x" : ": Scale 1 draws them already");
         }
@@ -3081,6 +3084,14 @@ namespace toa::render
         // pixel). Sprites and covered triangles alike.
         const bool hdIconArt = st.prim.tme && m_textureKeptUp && (m_textureKeptUpWrap & kUpHdIcon) != 0u && m_textureKeptScale <= 1u &&
                                (c.clamp & 3u) != 3u && ((c.clamp >> 2) & 3u) != 3u;
+        // The 2D correction can put both edges of a vertical stroke (camp chart)
+        // in the same GS column. Keep the original subpixel geometry just there.
+        // Adjacent tiles and both halves of ordinary quads still snap as usual.
+        const auto collapsedStroke = [&](float a, float b)
+        {
+            return m_wideCover && c.frame.fbw == 8u && box[2] - box[0] == 1 && box[3] - box[1] > 1 &&
+                   a != b && std::ceil(a - ox) == std::ceil(b - ox);
+        };
         if (sprite)
         {
             // Two triangles; a sprite takes Z, colour and fog of its second vertex. Its texture coordinates go linearly
@@ -3108,7 +3119,7 @@ namespace toa::render
             float band[2][6][2]; // sprite cover: per axis the pieces' edges (position, coordinate), low to high
             int bands[2] = {0, 0};
             bool covered = false;
-            if (m_spriteCover)
+            if (m_spriteCover && !collapsedStroke(v0.x, v1.x))
             {
                 if (!st.prim.fst && (v0.q == 0.0f || v1.q == 0.0f))
                     ++m_coverLeft; // S / Q, T / Q not known at the corners
@@ -3255,7 +3266,8 @@ namespace toa::render
                 const auto two = [](float a, float b, float c) { return (a == b) + (b == c) + (a == c) == 1; };
                 const auto colour = [](const GSVertex &a, const GSVertex &b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
                 if (two(p0.x, p1.x, p2.x) && two(p0.y, p1.y, p2.y) && p0.z == p1.z && p1.z == p2.z && p0.fog == p1.fog && p1.fog == p2.fog &&
-                    (st.prim.fst || (p0.q == p1.q && p1.q == p2.q && p0.q != 0.0f)) && (!st.prim.iip || (colour(p0, p1) && colour(p1, p2))))
+                    (st.prim.fst || (p0.q == p1.q && p1.q == p2.q && p0.q != 0.0f)) && (!st.prim.iip || (colour(p0, p1) && colour(p1, p2))) &&
+                    !collapsedStroke(p0.x, p0.x == p1.x ? p2.x : p1.x))
                 {
                     const GSVertex *p[3] = {&p0, &p1, &p2};
                     double x[3], y[3], s[3], t[3];

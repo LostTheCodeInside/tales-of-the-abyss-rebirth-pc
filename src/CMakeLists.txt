@@ -201,10 +201,12 @@ endif()
 if(MSVC)
     target_compile_options(toa PRIVATE /fp:precise /W3 /utf-8)
     target_compile_definitions(toa PRIVATE _CRT_SECURE_NO_WARNINGS)
-    # /FORCE:MULTIPLE: raylib's CloseWindow against the Windows API's. Large stack: deep guest call chains run on the
-    # host stack. /DEBUG writes toa.pdb with the function names (the objects carry no other debug information), for
-    # profiling (host-profile) and crash stacks; /OPT:REF keeps the release default /DEBUG turns off.
-    target_link_options(toa PRIVATE /FORCE:MULTIPLE /STACK:16777216 /DEBUG /OPT:REF)
+    # /FORCE:MULTIPLE handles the raylib / WinAPI duplicate symbols. Disable with -DTOA_FORCE_MULTIPLE=OFF to test
+    # whether the current dependencies still require it. /DEBUG keeps function names for profiling and crash stacks.
+    if(TOA_FORCE_MULTIPLE)
+        target_link_options(toa PRIVATE /FORCE:MULTIPLE)
+    endif()
+    target_link_options(toa PRIVATE /STACK:16777216 /DEBUG /OPT:REF)
     target_link_libraries(toa PRIVATE dbghelp winmm)
 else()
     # Linux: the 16 MB stack of the guest's threads is set in main.cpp (pthread_setattr_default_np); the symbol table

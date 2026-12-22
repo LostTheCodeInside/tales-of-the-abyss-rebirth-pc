@@ -758,6 +758,7 @@ namespace toa::render
         // only, T y only); a Gouraud sprite with two colours stays one quad. A covered triangle is cut at those centres into up to
         // 3 x 3 cells (convex polygons, fanned), S and T on its plane at the position clamped into the centres' range.
         bool m_spriteCover = false;
+        bool m_wideCover = false;
         uint64_t m_coverSprites = 0, m_coverEmpty = 0, m_coverLeft = 0, m_coverTriangles = 0, m_coverBands = 0;
         uint64_t m_coverPlain = 0, m_coverSame = 0, m_coverPieces = 0; // rev4: one piece (no texture / the same texels), pieces of the edge bands
         uint32_t m_textureScale = 1;     // CachedTexture::scale of the texture texture() last returned (1 with the knob off)

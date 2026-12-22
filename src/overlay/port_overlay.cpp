@@ -243,7 +243,7 @@ namespace toa::overlay
             g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}};
             g.value[RowWidescreen] = ws == "16:9" ? 1 : 0;
 #else
-            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"32:9", "32:9"}};
+            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"3440x1440", "43:18"}, {"32:9", "32:9"}};
             g.value[RowWidescreen] = pick(g.choices[RowWidescreen], ws, ws);
 #endif
 

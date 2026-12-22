@@ -12,7 +12,7 @@ struct Constants
     int4 rect2;   // circuit 2
     uint4 div2;
     int4 origin;  // x0, y0, hstep, vstep: the displayed area
-    uint4 size;   // width, height (output pixels), scale, MMOD | SLBG << 1 | ALP << 8
+    uint4 size;   // width, height (output pixels), scale, MMOD | SLBG << 1 | ALP << 8 | roomMargin << 16
     uint bgcolor; // RGB
 };
 // mode: bit 0 the circuit is on, bits 1-2 its format (0 CT32, 1 CT24, 2 CT16 or CT16S).
@@ -71,14 +71,11 @@ bool circuitColor(int4 rect, uint4 div, RWTexture2D<uint> source, uint2 o, out u
     return true;
 }
 
-[numthreads(8, 8, 1)]
-void cs_merge(uint3 id : SV_DispatchThreadID)
+uint3 mergedColor(uint2 pos)
 {
-    if (id.x >= pc.size.x || id.y >= pc.size.y)
-        return;
     uint color1, color2;
-    const bool m1 = circuitColor(pc.rect1, pc.div1, source1, id.xy, color1);
-    const bool m2 = circuitColor(pc.rect2, pc.div2, source2, id.xy, color2);
+    const bool m1 = circuitColor(pc.rect1, pc.div1, source1, pos, color1);
+    const bool m2 = circuitColor(pc.rect2, pc.div2, source2, pos, color2);
     const bool mmod = (pc.size.w & 1u) != 0u, slbg = (pc.size.w & 2u) != 0u;
     const uint alp = (pc.size.w >> 8) & 0xFFu;
     // Circuit 2 (or BGCOLOR with SLBG, or BGCOLOR where only circuit 1 covers) under circuit 1 blended in by its
@@ -89,5 +86,38 @@ void cs_merge(uint3 id : SV_DispatchThreadID)
     const uint r = blendChannel(color1 & 0xFFu, base & 0xFFu, factor);
     const uint g = blendChannel((color1 >> 8) & 0xFFu, (base >> 8) & 0xFFu, factor);
     const uint b = blendChannel((color1 >> 16) & 0xFFu, (base >> 16) & 0xFFu, factor);
-    image[id.xy] = float4(r, g, b, 255u) / 255.0;
+    return uint3(r, g, b);
+}
+
+// Only Luke's room. Start at the 4:3 boundary and look outwards for a wide
+// black wall before this pixel. Leave connected scenery and the entire original
+// picture alone. The interval is in original-screen units for all wide ratios.
+bool outsideWall(uint2 pos, uint margin)
+{
+    const uint edge = min(pos.x, pc.size.x - 1u - pos.x);
+    const uint stepX = max(1u, (pc.size.x - 2u * margin) / 24u);
+    uint dark = 0u;
+    [loop]
+    for (uint x = margin; x > edge; x -= min(stepX, x))
+    {
+        const uint probe = pos.x == edge ? x - 1u : pc.size.x - x;
+        dark = all(mergedColor(uint2(probe, pos.y)) <= 14u) ? dark + 1u : 0u;
+        if (dark >= 3u)
+            return true;
+    }
+    return false;
+}
+
+[numthreads(8, 8, 1)]
+void cs_merge(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= pc.size.x || id.y >= pc.size.y)
+        return;
+    const uint margin = pc.size.w >> 16;
+    uint3 color = mergedColor(id.xy);
+    [branch]
+    if (margin && (id.x < margin || id.x >= pc.size.x - margin))
+        if (outsideWall(id.xy, margin))
+            color = 0u;
+    image[id.xy] = float4(color, 255u) / 255.0;
 }

@@ -4,6 +4,7 @@
 #include "runtime/gs/gs_aspect.h"
 #include "runtime/ps2_movie_view.h"
 #include "runtime/ps2_display_options.h" // aspectCap (#24)
+#include "runtime/ps2_widescreen.h"
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_fast_forward.h"
 #include "gif_interp.h" // src/render/interp (toa_interp): PS2X_FRAME_RATE=120
@@ -125,8 +126,7 @@ namespace
         if (const char *aspect = std::getenv("PS2X_ASPECT"); aspect && *aspect)
         {
             const std::string value(aspect);
-            // 21:9 (= 64:27, as widescreen.h parseK) and 32:9: the wide view modes (widescreen-1212), a free ratio in PCSX2
-            const float custom = value == "21:9" ? 64.0f / 27.0f : value == "32:9" ? 32.0f / 9.0f : 0.0f;
+            const float custom = value == "16:9" ? 0.0f : ps2_widescreen::aspect(value);
             if (custom > 0.0f && g_setCustomAspect)
             {
                 g_setCustomAspect(custom);
@@ -164,10 +164,11 @@ namespace
         if (!used)
             return;
         static ps2_movie_view::Reader reader;
-        static int shown = 0; // 0 the game's choice, 1 a movie (4:3), 2 a skit under a wider wide view (16:9, #24)
+        static int shown = 0; // 0 the game's choice, 1 a movie or skit (4:3), 2 a wider aspect cap
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         const bool movie = reader.read(static_cast<uint64_t>(ms) / 16u).count != 0u;
-        const int want = movie ? 1 : ps2_host_display::aspectCap() > 0.0f ? 2 : 0;
+        const float cap = ps2_host_display::aspectCap();
+        const int want = movie || (cap > 0.0f && cap < 1.5f) ? 1 : cap >= 1.5f ? 2 : 0;
         if (want == shown)
             return;
         shown = want;

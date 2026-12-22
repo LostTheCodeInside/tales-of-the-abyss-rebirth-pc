@@ -5488,7 +5488,7 @@ namespace toa::render
             k.size[0] = mergeW;
             k.size[1] = mergeH;
             k.size[2] = std::max(merge.scale, 1u);
-            k.size[3] = (merge.mmod ? 1u : 0u) | (merge.slbg ? 2u : 0u) | ((merge.alp & 0xFFu) << 8);
+            k.size[3] = merge.modeBits();
             k.bgcolor = merge.bgcolor;
 
             // After the frames that drew the targets, in m_cmd: one submission (and the read-back when asked).
@@ -6064,7 +6064,7 @@ namespace toa::render
             k.size[0] = mergeW;
             k.size[1] = mergeH;
             k.size[2] = std::max(merge.scale, 1u);
-            k.size[3] = (merge.mmod ? 1u : 0u) | (merge.slbg ? 2u : 0u) | ((merge.alp & 0xFFu) << 8);
+            k.size[3] = merge.modeBits();
             k.bgcolor = merge.bgcolor;
 
             if (!commands())

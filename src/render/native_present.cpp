@@ -10,6 +10,7 @@
 #include "runtime/gs/gs_types.h"
 #include "runtime/gs/present_stats.h" // logOn(): PS2X_PRESENT_LOG
 #include "runtime/ps2_display_options.h"
+#include "runtime/ps2_widescreen.h"
 #include "runtime/ps2_save_state.h"
 
 #include <algorithm>
@@ -320,9 +321,9 @@ namespace toa::render
                                    return;
                                const std::string mode(value);
                                const bool stretch = mode == "stretch";
-                               // 21:9 = 64:27 (as widescreen.h parseK), 32:9: the wide view modes (widescreen-1212)
-                               const char *name = mode == "16:9" ? "16:9" : mode == "21:9" ? "21:9" : mode == "32:9" ? "32:9" : "4:3";
-                               const float ratio = mode == "16:9" ? 16.0f / 9.0f : mode == "21:9" ? 64.0f / 27.0f : mode == "32:9" ? 32.0f / 9.0f : 4.0f / 3.0f;
+                               const float wide = ps2_widescreen::aspect(mode);
+                               const char *name = wide ? mode.c_str() : "4:3";
+                               const float ratio = wide ? wide : 4.0f / 3.0f;
                                ps2_host_display::setFitWindow(stretch);
                                if (!stretch)
                                    ps2_host_display::setAspect(ratio);
@@ -409,8 +410,12 @@ namespace toa::render
             return false; // no acquire, no present (the field still counts)
         // The fit of the main loop's DrawTexturePro (ps2_runtime.cpp): the display aspect (the window's own with
         // [Display] FitWindow), centred, the rest black. Stretch (PS2X_ASPECT): the whole area, its size now.
-        // A movie keeps its own shape under every aspect choice but stretch.
-        const float aspect = g_stretch.load(std::memory_order_relaxed) ? 0.0f : m_movieAspect > 0.0f ? m_movieAspect : ps2_host_display::aspect();
+        // A movie keeps its own shape; the temporary 4:3 cap also applies when gameplay is set to stretch.
+        const float cap = ps2_host_display::aspectCap();
+        const float aspect = m_movieAspect > 0.0f ? m_movieAspect
+                             : cap > 0.0f           ? cap
+                             : g_stretch.load(std::memory_order_relaxed) ? 0.0f
+                                                                           : ps2_host_display::aspect();
         float dstW = static_cast<float>(area.width), dstH = static_cast<float>(area.height);
         if (aspect > 0.0f)
         {

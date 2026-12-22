@@ -6,9 +6,11 @@
 // [Display] Aspect / Widescreen says for the game. Its own header so that changing it does not rebuild the generated code.
 
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include "runtime/ps2_widescreen.h"
 
 namespace ps2_movie_view
 {
@@ -102,4 +104,30 @@ namespace ps2_movie_view
 
     // Width / height of `count` rows of a movie frame.
     inline float aspect(uint32_t count) { return count ? 4.0f / 3.0f * static_cast<float>(kFrameRows) / static_cast<float>(count) : 0.0f; }
+
+    // The movie player has already identified and excluded the encoded black bars in Rows.
+    // Mode 1 keeps every picture row; only the explicit fill mode may crop the picture further.
+    inline Rows ultrawideCrop(Rows rows)
+    {
+        if (!rows.count)
+            return rows;
+        static const char cropMode = [] {
+            const char *enabled = std::getenv("TOA_MOVIE_ULTRAWIDE");
+            return enabled && (enabled[0] == '1' || enabled[0] == '2') && enabled[1] == '\0' ? enabled[0] : '0';
+        }();
+        static const float wide = [] {
+            const char *mode = std::getenv("PS2X_WIDESCREEN");
+            return mode ? ps2_widescreen::aspect(mode) : 0.0f;
+        }();
+        if (cropMode != '2')
+            return rows;
+        if (wide <= aspect(rows.count))
+            return rows;
+        uint32_t kept = static_cast<uint32_t>((4.0f / 3.0f) * static_cast<float>(kFrameRows) / wide + 0.5f);
+        if (kept == 0u || kept >= rows.count)
+            return rows;
+        rows.top += (rows.count - kept) / 2u;
+        rows.count = kept;
+        return rows;
+    }
 }

@@ -22,6 +22,7 @@
 #include "memcard.h"
 #include "prebake.h"
 #include "release.h"
+#include "run_archive.h"
 #include "quiver.h"
 #include "save_import.h"
 #include "saves.h"
@@ -891,7 +892,11 @@ namespace
         writeAll(log, footer);
         CloseHandle(pipe);
         if (log)
+        {
             CloseHandle(log);
+            if (!toa::logs::archive(logsDir()))
+                pushLine("[toa_launcher] Could not archive last_run.log");
+        }
         PostMessageW(g.window, WM_APP_EXITED, code, 0);
     }
 

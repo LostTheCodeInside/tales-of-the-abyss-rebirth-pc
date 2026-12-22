@@ -790,6 +790,26 @@ namespace toa::render::texpack
                             res.error = img.error;
                         else
                         {
+                            // Some replacement packs store ordinary 0..255 coverage in DDS alpha even though GS
+                            // texels use 0x80 for full opacity. An alpha of 255 doubles the GS blend factor and
+                            // makes UI glyphs, feathers and similar sprites bleed through their backgrounds.
+                            // Keep native GS-range packs: compressed font atlases can have a few overshooting
+                            // edge texels, but only conventional coverage has a substantial 0xFF plateau.
+                            size_t visibleAlpha = 0, fullAlpha = 0;
+                            for (size_t i = 3; i < img.rgba.size(); i += 4)
+                            {
+                                visibleAlpha += img.rgba[i] != 0u;
+                                fullAlpha += img.rgba[i] >= 240u;
+                            }
+                            if (visibleAlpha != 0u && fullAlpha > visibleAlpha / 20u)
+                                for (size_t i = 3; i < img.rgba.size(); i += 4)
+                                    img.rgba[i] = static_cast<uint8_t>((static_cast<uint32_t>(img.rgba[i]) + 1u) >> 1u);
+                            // The UI and font dumps have no alpha above 0x80. Their compressed replacements
+                            // sometimes overshoot it without a 0xFF plateau; trim those isolated values.
+                            else if (const std::string group = std::filesystem::path(job.path).parent_path().filename().string();
+                                     group == "UI" || group == "Font")
+                                for (size_t i = 3; i < img.rgba.size(); i += 4)
+                                    img.rgba[i] = std::min(img.rgba[i], uint8_t{128});
                             res.scale = chooseScale(img.w, img.h, job.w0, job.h0, m_maxSide, m_maxScale);
                             res.w = job.w0 * res.scale, res.h = job.h0 * res.scale;
                             auto px = std::make_shared<std::vector<uint8_t>>();

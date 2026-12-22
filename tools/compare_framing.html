@@ -26,6 +26,10 @@ Files stay on your device.</p>
 <form>
   <label>Original 4:3 <input id="original" type="file" accept="image/png"></label>
   <label>Ultrawide <input id="wide" type="file" accept="image/png"></label>
+  <label>Wide preset <select id="preset">
+    <option value="43:18">3440 × 1440</option>
+    <option value="21:9">21:9 (2560 × 1080)</option>
+  </select></label>
   <label>Scene <select id="scene">
     <option value="world">Gameplay or menu</option>
     <option value="movie">Movie</option>
@@ -50,7 +54,8 @@ let current = 'original';
 function fit() {
   const movie = el('scene').value === 'movie';
   const rows = image.naturalHeight * 512 / image.naturalWidth;
-  const ratio = movie ? (4/3) * 448 / rows : current === 'wide' ? 64/27 : 4/3;
+  const wide = el('preset').value === '43:18' ? 43/18 : 64/27;
+  const ratio = movie ? (4/3) * 448 / rows : current === 'wide' ? wide : 4/3;
   const height = Math.min(1440, 3440 / ratio);
   const width = ratio * height;
   image.style.width = width / 3440 * 100 + '%';
@@ -89,7 +94,7 @@ for (const id of ['original', 'wide']) {
     show(id);
   };
 }
-el('scene').onchange = () => { if (!image.hidden) fit(); };
+el('scene').onchange = el('preset').onchange = () => { if (!image.hidden) fit(); };
 el('toggle').onchange = () => el('guides').hidden = !el('toggle').checked;
 el('before').onclick = () => show('original');
 el('after').onclick = () => show('wide');

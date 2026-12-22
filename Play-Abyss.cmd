@@ -13,6 +13,7 @@ if not exist "%game%\toa.exe" (
 pushd "%game%" || exit /b 1
 set "PS2X_ASPECT="
 set "PS2X_WIDESCREEN=21:9"
+if /i "%~1"=="3440x1440" set "PS2X_WIDESCREEN=43:18"
 set "TOA_FMV=native"
 set "TOA_MOVIE_VIEW=1"
 set "stamp=%RANDOM%-%RANDOM%"

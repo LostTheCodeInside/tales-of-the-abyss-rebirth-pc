@@ -183,7 +183,8 @@ namespace toa::config
             {"Display", "Scale", "auto"}, // auto = from the monitor (default since disp-auto); an explicit 1-8 in toa.ini stays
             {"Display", "FrameRate", "auto"}, // default auto since 0.5.0: 60 | 120 (in-between frames on any monitor) | auto (from the monitor: 60 / 120 / 144 / 240)
             {"Display", "Aspect", "4:3"},
-            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 32:9: wider view to the sides (toa.exe: PS2X_WIDESCREEN; the game sets the present ratio to it)
+            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 43:18 | 32:9 (toa.exe: PS2X_WIDESCREEN)
+            {"Display", "MovieUltrawide", "0"}, // 0 original, 1 full picture with encoded bars removed, 2 fill gameplay wide ratio (native renderer)
             {"Display", "Vsync", "2"},
             {"Display", "FXAA", "1"},
             {"Display", "Anisotropy", "0"},
@@ -338,7 +339,9 @@ namespace toa::config
             if (key == "Aspect")
                 return oneOf(value, {"4:3", "16:9", "stretch"});
             if (key == "Widescreen")
-                return oneOf(value, {"off", "16:9", "21:9", "32:9"});
+                return oneOf(value, {"off", "16:9", "21:9", "43:18", "32:9"});
+            if (key == "MovieUltrawide")
+                return oneOf(value, {"0", "1", "2"});
             if (key == "Vsync")
                 return oneOf(value, {"0", "1", "2"});
             if (key == "Anisotropy" || key == "NativeAnisotropy")
