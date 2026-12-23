@@ -306,7 +306,7 @@ namespace
                      static_cast<unsigned long long>(c.fba), c.scissor.x0, c.scissor.x1, c.scissor.y0, c.scissor.y1,
                      c.xyoffset.ofx, c.xyoffset.ofy, st.texa.ta0, st.texa.aem, st.texa.ta1, st.pabe,
                      static_cast<unsigned long long>(st.dthe), static_cast<unsigned long long>(st.colclamp));
-        for (uint32_t i = 0; i < batch.vertexCount; ++i)
+        for (uint32_t i = 0; i < std::min<uint32_t>(batch.vertexCount, 3u); ++i) // a level B marker batch says 255
         {
             const GSVertex &v = batch.vertices[i];
             std::fprintf(file, " | %.2f,%.2f z=%.0f rgba=%02x%02x%02x%02x uv=%.2f,%.2f st=%g,%g q=%g f=%u",

@@ -10,6 +10,9 @@ once. `toa.exe` alone reads the same `toa.ini`.
 While you play, F1 (fn + F1 on most Mac keyboards), or SELECT + START held for a second, opens a panel over the game
 to change settings. The game waits while it is open.
 
+F6, or SELECT on its own, during a message or a skit opens the dialogue log: the last 200 lines. The scene waits while
+you read.
+
 Without the launcher (Steam Deck and other SteamOS handhelds under Proton, which has no WebView2): add `toa.exe` to
 your library and start it. On its first start, when there is no `disc\` folder yet, it sets itself up from your disc
 image the way the launcher does: it takes `Tales of the Abyss (USA).iso` or the one USA disc image (`.iso`) in its
@@ -17,14 +20,13 @@ folder, else it asks for the file. It copies the 11 files the game starts from i
 path into `toa.ini` (`[Game] Iso`). `toa.exe --iso <image.iso>` picks the image yourself. For the Japanese disc, start
 `toa_jp.exe` the same way.
 
-## Japanese disc (Windows and Linux, experimental)
+## Japanese disc (experimental)
 
 Choose a disc image of the Japanese release (SLPS-25586) in the launcher: it starts `toa_jp` in place of `toa`. The
 texts and voices are those of your disc. Both discs can share one game folder:
 
 - Saves are separate (`savedata/SLPS-25586/`); a save from one disc does not load on the other.
-- 11 of the built-in cheats work. Your own `.pnach` files must be made for this disc (AA5EC3A3).
-- Widescreen has 16:9 only for now.
+- 11 of the built-in cheats work, and so do the multipliers and "No encounters". Your own `.pnach` files must be made for this disc (AA5EC3A3).
 
 ## Linux (experimental)
 
@@ -55,7 +57,7 @@ report what you find.
 ## macOS
 
 `Tales of the Abyss.app` is the launcher, with the same pages as on Windows; `toa` next to it is the game, which
-also starts alone with the same `toa.ini`. Keep the .app, `toa`, `libSDL3.0.dylib` and `libMoltenVK.dylib`
+also starts alone with the same `toa.ini` (`toa_jp` for the Japanese disc). Keep the .app, `toa`, `toa_jp`, `libSDL3.0.dylib` and `libMoltenVK.dylib`
 together in one folder: `toa.ini`, `savedata/`, `logs/` and the disc files (`disc/`, extracted by the launcher
 from your disc image) are written there. The log of the last run is `logs/last_run.log`.
 The renderer is Native (Vulkan) through MoltenVK; Renderer `pcsx2` is Windows-only. Texture upscaling: Off,
@@ -75,7 +77,7 @@ All but the last are also in the launcher's Settings page.
 | `[Audio] Interp`, `[Audio] AdxResample` | Sound > Audio quality | HD (default): `sinc16` and `sinc`; Original: `gauss` and `off`, the console's own sound sample for sample |
 | `[Audio] MusicVolume`, `EffectsVolume`, `VoiceVolume`, `MovieVolume` | Sound > Music, Sound effects, Voices, Movies | `0` to `100` in steps of 5; `100` (default) is the game's own level, `0` turns that sound off. Mute still turns all sound off. Takes effect the next time the game starts |
 | `[Display] Renderer` | Display > Renderer | `native-vk` (default): the port's own Vulkan renderer, which also draws the in-between frames above 60 fps; `pcsx2`: PCSX2's GS renderer. Without a usable Vulkan device the game starts with PCSX2's GS |
-| `[Display] Widescreen` | Screen > Widescreen | `off` (default), `16:9`, `21:9`, `32:9`: shows more of the world to the sides, menus keep their size (experimental). It sets the picture's shape, so Aspect ratio waits while it is on. Japanese disc: `16:9` only |
+| `[Display] Widescreen` | Screen > Widescreen | `off` (default), `16:9`, `21:9` (2560x1080), `43:18` (3440x1440), `32:9`: shows more of the world to the sides, menus keep their size (experimental). It sets the picture's shape, so Aspect ratio waits while it is on |
 | `[Game] SaveFormat` | none | one file per save in `savedata\` (default) or `card` (keep the memory card file) |
 
 ## Texture packs

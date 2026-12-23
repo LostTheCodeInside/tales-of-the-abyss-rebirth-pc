@@ -5,6 +5,8 @@
 #include "gs_tex_disc.h"
 #include "gs_tex_prebake.h"
 #include "tex_pace_rate.h"
+#include "native_frame_timing.h"
+#include "warp_show_link.h"
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +39,12 @@
 
 namespace toa::render
 {
+    namespace
+    {
+        bool texPaceByGpu();               // PS2X_NATIVE_TEX_PACE_GPU (below)
+        void texPaceRuntimeJobs(size_t n); // how many runtime textures wait for the network thread (below)
+    }
+
     namespace
     {
         // The worker runs below the game's threads (EE, VU, GS): a late upscale only shows the 1x texture longer.
@@ -501,6 +509,12 @@ namespace toa::render
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stop = true;
+            const auto now = std::chrono::steady_clock::now();
+            m_waitOpen = m_aiJobs.size() + (m_aiBusy ? 1u : 0u);
+            if (m_aiBusy)
+                m_waitLeft = std::chrono::duration<double>(now - m_aiAsked).count();
+            for (const AiJob &j : m_aiJobs)
+                m_waitLeft = std::max(m_waitLeft, std::chrono::duration<double>(now - j.asked).count());
         }
         m_wake.notify_all();
         m_aiWake.notify_all();
@@ -518,7 +532,7 @@ namespace toa::render
                          static_cast<unsigned long long>(m_bakeStored), static_cast<unsigned long long>(m_bakeFailed),
                          static_cast<unsigned long long>(m_bakeSkipped.load()), static_cast<unsigned long long>(m_bakeWriterWaits),
                          m_bakeWaitWriter ? " (still waiting)" : "",
-                         m_bakeOff ? "stopped (the network failed)" : m_bakeEnd == 1 ? "the scope is on disk" : m_bakeEnd == 2 ? "the cache's share is full" : "not finished");
+                         m_bakeOff ? "stopped (the network failed, or the cache folder takes nothing more)" : m_bakeEnd == 1 ? "the scope is on disk" : m_bakeEnd == 2 ? "the cache's share is full" : "not finished");
         if (m_mode == TexUpscaleMode::Esrgan)
             std::fprintf(stderr, "[tex-upscale] esrgan class: %llu jobs, %llu kept on xbrz2 by a texel rule, network copies %llu from memory, "
                                  "%llu from disk, %llu from the network (late), %llu failed, %llu cut by the game's end, %llu dropped (queue full, most waiting %zu), "
@@ -527,6 +541,10 @@ namespace toa::render
                          static_cast<unsigned long long>(m_esrMemory), static_cast<unsigned long long>(m_esrDisk),
                          static_cast<unsigned long long>(m_esrNet), static_cast<unsigned long long>(m_esrFailed), static_cast<unsigned long long>(m_esrCut),
                          static_cast<unsigned long long>(m_esrDropped), m_esrQueueMax, m_aiScale);
+        if (m_mode == TexUpscaleMode::Esrgan)
+            std::fprintf(stderr, "[tex-upscale] esrgan scene textures: %llu got the network's copy after %.1f s on average (longest %.1f), %llu still without it at the end (oldest %.1f s)\n",
+                         static_cast<unsigned long long>(m_waitDone), m_waitDone ? m_waitSum / static_cast<double>(m_waitDone) : 0.0, m_waitMax,
+                         static_cast<unsigned long long>(m_waitOpen), m_waitLeft);
         std::fprintf(stderr, "[tex-upscale] worker copy times: %llu disk reads %.1f ms (max %.2f), %llu AF level sets %.1f ms (max %.2f)\n",
                      static_cast<unsigned long long>(m_diskN), m_diskUs / 1000.0, m_diskMaxUs / 1000.0,
                      static_cast<unsigned long long>(m_levelsN.load()), m_levelsUs.load() / 1000.0, m_levelsMaxUs.load() / 1000.0);
@@ -588,6 +606,7 @@ namespace toa::render
             {
                 m_aiBytes -= it->texels.size() * sizeof(uint32_t);
                 m_aiJobs.erase(it);
+                texPaceRuntimeJobs(m_aiJobs.size());
                 break;
             }
     }
@@ -599,6 +618,7 @@ namespace toa::render
         m_jobs.clear();
         m_jobBytes = 0;
         m_aiJobs.clear();
+        texPaceRuntimeJobs(0u);
         m_aiBytes = 0;
     }
 
@@ -665,6 +685,8 @@ namespace toa::render
             {
                 r.mips = std::move(mips);
                 r.levels = static_cast<uint8_t>(count);
+                const uint32_t alpha = r.texels->front() >> 24u;
+                r.flatAlpha = std::all_of(r.texels->begin(), r.texels->end(), [alpha](uint32_t c) { return c >> 24u == alpha; });
             }
         }
         catch (const std::exception &)
@@ -799,6 +821,8 @@ namespace toa::render
                 }
                 m_disk = std::make_unique<TexDiskCache>(dir, texDiskCacheVersion(), mb << 20u);
                 std::fprintf(stderr, "[tex-upscale] esrgan disk cache: %s (cap %llu MB, scale %u)\n", dir, static_cast<unsigned long long>(mb), m_aiScale);
+                std::fprintf(stderr, "[tex-upscale] esrgan budget: %s\n", texPaceByGpu() ? "what the GPU has left of a picture (PS2X_NATIVE_TEX_PACE_GPU=1)"
+                                                                                          : "by the present period alone (PS2X_NATIVE_TEX_PACE_GPU=0)");
             }
         });
         return m_disk.get();
@@ -817,6 +841,16 @@ namespace toa::render
 
     namespace
     {
+        // PS2X_NATIVE_TEX_PACE_GPU=0: the budget by the present period alone, as before. A fixed PS2X_NATIVE_TEX_PACE_MS wins over both.
+        bool texPaceByGpu()
+        {
+            static const bool on = [] {
+                const char *v = std::getenv("PS2X_NATIVE_TEX_PACE_GPU"), *fixed = std::getenv("PS2X_NATIVE_TEX_PACE_MS");
+                return !(v && *v == '0') && !(fixed && *fixed);
+            }();
+            return on;
+        }
+
         class TexPace
         {
         public:
@@ -868,34 +902,54 @@ namespace toa::render
                     std::copy(m_recent.begin(), m_recent.begin() + static_cast<std::ptrdiff_t>(n), v.begin());
                     std::nth_element(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(n / 2u), v.begin() + static_cast<std::ptrdiff_t>(n));
                     median = v[n / 2u];
-                    late = interval > 1.5 * median + 1.0;
+                    late = interval > (m_byGpu ? 1.3 : 1.5) * median + 1.0;
                 }
                 m_recent[m_at] = interval;
                 m_at = (m_at + 1u) % m_recent.size();
                 m_count = std::min<size_t>(m_count + 1u, m_recent.size());
                 ++m_presents;
+                gpuWindowLocked();
                 // Every late present holds (main's rule); the ones with no slice of ours since the previous present or the
                 // one before are counted for the report.
                 if (late && !(m_sliceAt && m_presents - m_sliceAt <= 1u))
                     ++m_lateNotOurs;
+                const bool held = m_hold != 0u; // this present is one of the held ones
                 if (late || m_hold)
                     ++m_heldPresents;
+                const bool scene = m_byGpu && !m_bakeAsks; // the scene waits for the texture in work
+                const double least = scene ? texPaceSceneMs(fieldAt30Ticks().load(std::memory_order_relaxed)) : 0.0;
                 if (late)
                 {
-                    m_credit = std::min(m_credit, 0.0);
+                    if (!scene)
+                        m_credit = std::min(m_credit, 0.0);
                     m_hold = 8u;
                     ++m_lateHolds;
                 }
                 else if (m_hold)
                     --m_hold;
-                else
+                if (scene && (late || held))
                 {
-                    // pace-rate-1212: auto = clamp(real present period - 12.5 ms, 1, 4) (tex_pace_rate.h); a fixed
-                    // PS2X_NATIVE_TEX_PACE_MS wins.
-                    m_cap = m_fixed < 0.0 ? texPaceRateMs(median, samples) : m_fixed;
+                    m_cap = least; // the brake is for the bake: the scene's texture keeps its least
                     m_paceSum += m_cap;
                     ++m_paceN;
                     m_credit = std::min(m_credit + m_cap, 2.0 * m_cap);
+                }
+                else if (!late && !held)
+                {
+                    // pace-rate-1212: auto = clamp(real present period - 12.5 ms, 1, 4) (tex_pace_rate.h); a fixed
+                    // PS2X_NATIVE_TEX_PACE_MS wins.
+                    // texbudget-1222: with the GPU's time measured, what it has left; not measured yet: the least; no timestamps: the period's rule.
+                    if (m_byGpu && nativeGpuTiming().state.load(std::memory_order_relaxed) == 1)
+                    {
+                        m_cap = m_shareKnown ? texPaceRoomMs(median, samples, std::max(m_share, m_shareBefore)) : kTexPaceRateMin;
+                        m_cap = std::max(m_cap, least);
+                        m_zeroPresents += m_cap > 0.0 ? 0u : 1u;
+                    }
+                    else
+                        m_cap = m_fixed < 0.0 ? texPaceRateMs(median, samples) : m_fixed;
+                    m_paceSum += m_cap;
+                    ++m_paceN;
+                    m_credit = std::min(m_credit + m_cap, std::min(2.0 * m_cap, m_cap + kTexPaceRateMax));
                 }
                 m_wake.notify_all();
             }
@@ -908,8 +962,15 @@ namespace toa::render
                 m_wake.notify_all();
             }
             bool urgentWaits() const { return m_urgentAsk.load(std::memory_order_relaxed); }
-            // Network thread: 1 once a slice of `est` ms may run; 0 when `stop` was set; -1 when an item picture waits.
-            int acquire(double est, const std::atomic<bool> &stop)
+            // texbudget-1222: runtime textures waiting for the network thread (the count, under the upscaler's lock).
+            void runtimeJobs(size_t n) { m_runtimeJobs.store(static_cast<uint32_t>(n), std::memory_order_relaxed); }
+            bool wantsGpuTime() const
+            {
+                return m_byGpu && std::chrono::steady_clock::now().time_since_epoch().count() < m_wantUntil.load(std::memory_order_relaxed);
+            }
+            // Network thread: 1 once a slice of `est` ms may run; 0 when `stop` was set; -1 when an item picture waits, or a runtime texture
+            // while a bake's slice gets nothing (`bake`: the slice is the in-game bake's).
+            int acquire(double est, const std::atomic<bool> &stop, bool bake)
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 for (;;)
@@ -922,12 +983,19 @@ namespace toa::render
                         return -1;
                     }
                     const auto now = std::chrono::steady_clock::now();
+                    m_bakeAsks = bake;
+                    m_wantUntil.store((now + std::chrono::seconds(2)).time_since_epoch().count(), std::memory_order_relaxed);
                     if (m_last.time_since_epoch().count() == 0 || now - m_last > std::chrono::milliseconds(500))
                     {
                         m_est = 0.0; // no game frames: free
                         return 1;
                     }
-                    if (m_hold == 0u && m_credit >= std::min(est, m_cap))
+                    if (bake && m_byGpu && (m_cap <= 0.0 || m_hold != 0u) && m_runtimeJobs.load(std::memory_order_relaxed) > 0u)
+                    {
+                        ++m_gaveWay;
+                        return -1;
+                    }
+                    if ((m_hold == 0u || (m_byGpu && !bake)) && m_cap > 0.0 && m_credit >= std::min(est, m_cap))
                     {
                         m_credit -= est;
                         m_est = est;
@@ -956,10 +1024,15 @@ namespace toa::render
                                  static_cast<unsigned long long>(m_presents), static_cast<unsigned long long>(m_fromShow),
                                  static_cast<unsigned long long>(m_lateHolds), static_cast<unsigned long long>(m_heldPresents),
                                  static_cast<unsigned long long>(m_slices), histAtLocked(0.10), histAtLocked(0.50), histAtLocked(0.90),
-                                 m_fixed < 0.0 ? "auto (period - 12.5 ms, 1..4), mean" : "fixed (PS2X_NATIVE_TEX_PACE_MS)",
+                                 m_byGpu ? "auto (what the GPU has left), mean" : m_fixed < 0.0 ? "auto (period - 12.5 ms, 1..4), mean" : "fixed (PS2X_NATIVE_TEX_PACE_MS)",
                                  m_paceN ? m_paceSum / static_cast<double>(m_paceN) : m_cap, m_cap);
                 else
                     std::fprintf(stderr, "[tex-upscale] esrgan pacer: no presents fed (%s)\n", cap() > 0.0 ? "none shown" : "pace off: PS2X_NATIVE_TEX_PACE_MS=0");
+                if (m_byGpu && m_presents)
+                    std::fprintf(stderr, "[tex-upscale] esrgan budget by the GPU: %llu windows measured, the game's share of the GPU mean %.0f %% (last %.0f), nothing left at %llu of %llu presents, "
+                                         "%llu bake textures gave way to a runtime texture\n", static_cast<unsigned long long>(m_windows),
+                                 m_windows ? 100.0 * m_shareSum / static_cast<double>(m_windows) : 0.0, 100.0 * m_share, static_cast<unsigned long long>(m_zeroPresents),
+                                 static_cast<unsigned long long>(m_presents), static_cast<unsigned long long>(m_gaveWay));
                 if (m_slices)
                     std::fprintf(stderr, "[tex-upscale] esrgan paced runner: %.2f ms a frame, %llu paced slices, %.0f ms spent, %llu late-present holds (%llu late presents without a slice of ours), %llu gave way to an item picture, %llu of %llu presents held (last interval p50 %.1f ms)\n",
                                  m_paceN ? m_paceSum / static_cast<double>(m_paceN) : m_cap, static_cast<unsigned long long>(m_slices), m_spentMs, static_cast<unsigned long long>(m_lateHolds),
@@ -968,6 +1041,46 @@ namespace toa::render
             }
 
         private:
+            // texbudget-1222, at every present: the game's share of the GPU's time in windows of half a second, while the network has work (the
+            // timestamps are on only then, or with the FPS bar).
+            void gpuWindowLocked()
+            {
+                if (!m_byGpu)
+                    return;
+                const NativeGpuTiming &g = nativeGpuTiming();
+                if (g.state.load(std::memory_order_relaxed) != 1 || m_last.time_since_epoch().count() >= m_wantUntil.load(std::memory_order_relaxed))
+                {
+                    m_winOpen = m_shareKnown = false;
+                    return;
+                }
+                const uint64_t flight = g.flightNs.load(std::memory_order_relaxed), present = g.presentNs.load(std::memory_order_relaxed);
+                const uint64_t count = g.flightCount.load(std::memory_order_relaxed) + g.presentCount.load(std::memory_order_relaxed);
+                const double wall = std::chrono::duration<double, std::milli>(m_last - m_winAt).count();
+                ++m_winPresents;
+                if (m_winOpen && wall < 500.0)
+                    return;
+                if (m_winOpen)
+                {
+                    // (a GPU time of 0 is not an idle card: nothing was measured)
+                    const bool whole = wall < 2000.0 && static_cast<double>(count - m_winCount) >= 0.8 * static_cast<double>(m_winPresents) && flight > m_winFlight;
+                    if (whole)
+                    {
+                        const double share = texPaceShareOf(static_cast<double>(flight - m_winFlight) / 1e6, static_cast<double>(present - m_winPresent) / 1e6, wall,
+                                                            fieldAt30Ticks().load(std::memory_order_relaxed));
+                        m_shareBefore = m_shareKnown ? m_share : share;
+                        m_share = share;
+                        m_shareSum += share;
+                        ++m_windows;
+                    }
+                    m_shareKnown = whole;
+                }
+                m_winOpen = true;
+                m_winAt = m_last;
+                m_winFlight = flight;
+                m_winPresent = present;
+                m_winCount = count;
+                m_winPresents = 0u;
+            }
             // The fed intervals' share `q` from the histogram (kHistBin wide bins; the bin's middle; the last bin holds the rest).
             double histAtLocked(double q) const
             {
@@ -1006,6 +1119,7 @@ namespace toa::render
                     m_fixed = std::isfinite(ms) ? std::clamp(ms, 0.0, 50.0) : 1.0;
                 }
                 m_cap = m_fixed < 0.0 ? kTexPaceRateMin : m_fixed;
+                m_byGpu = texPaceByGpu();
             }
             std::mutex m_mutex;
             std::condition_variable m_wake;
@@ -1016,6 +1130,14 @@ namespace toa::render
             uint32_t m_hold = 0;
             uint64_t m_slices = 0, m_lateHolds = 0, m_yields = 0, m_presents = 0, m_heldPresents = 0, m_lateNotOurs = 0, m_sliceAt = 0;
             std::atomic<bool> m_urgentAsk{false};
+            // texbudget-1222
+            bool m_byGpu = false; // constant after the constructor
+            bool m_bakeAsks = false, m_winOpen = false, m_shareKnown = false;
+            double m_share = 0.0, m_shareBefore = 0.0, m_shareSum = 0.0; // the last window's, the one's before it
+            std::chrono::steady_clock::time_point m_winAt{};
+            uint64_t m_winFlight = 0, m_winPresent = 0, m_winCount = 0, m_winPresents = 0, m_windows = 0, m_zeroPresents = 0, m_gaveWay = 0;
+            std::atomic<uint32_t> m_runtimeJobs{0};
+            std::atomic<std::chrono::steady_clock::rep> m_wantUntil{0};
             std::chrono::steady_clock::time_point m_last{};
             std::array<double, 32> m_recent{};
             size_t m_at = 0, m_count = 0;
@@ -1025,6 +1147,7 @@ namespace toa::render
         };
 
         void texPaceReport() { TexPace::get().report(); }
+        void texPaceRuntimeJobs(size_t n) { TexPace::get().runtimeJobs(n); }
 
         // Network thread: inside the item picture's own run (serveUrgent), which is never paced.
         thread_local bool tUrgentRun = false;
@@ -1078,6 +1201,8 @@ namespace toa::render
             TexPace::get().presentedFromShow(intervalMs);
     }
 
+    bool texUpscaleWantsGpuTime() { return TexPace::get().wantsGpuTime(); }
+
     double texUpscalePaceMs() { return TexPace::get().cap(); }
 
     bool TexUpscaler::aiScaled(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out, float &ms)
@@ -1108,7 +1233,7 @@ namespace toa::render
             if (paced)
             {
                 pace.slice = [this, &yielded](double est) {
-                    const int r = TexPace::get().acquire(est, m_stopping);
+                    const int r = TexPace::get().acquire(est, m_stopping, m_inBake); // m_inBake: written by this thread only
                     yielded = r < 0;
                     return r > 0;
                 };
@@ -1130,7 +1255,7 @@ namespace toa::render
                 ok = ai->scale4x(texels, width, height, x4, between, paced ? &pace : nullptr);
                 if (ok || !yielded || m_stopping.load(std::memory_order_relaxed))
                     break;
-                between(); // the item picture, then this texture again
+                between(); // the item picture (or the runtime textures), then this texture again
                 lock.lock();
                 if (!m_urgent)
                     TexPace::get().urgent(false); // nothing waits (any more): never give way to nothing
@@ -1222,11 +1347,19 @@ namespace toa::render
         return ok;
     }
 
+    constexpr uint64_t kBakeFewPictures = 1000u;
+
     void TexUpscaler::runAi()
     {
         lowerThisThread();
+        // The network's own device and weights made with the game's start, not at the first texture: in play one picture came 60 to 80 ms late there. Only while
+        // the disc's textures are far from done (about 1,200 are always scaled); with a full cache the network is not needed.
+        if (!m_bakeSource.empty() && !m_standIn)
+            if (TexDiskCache *d = disk(); d && d->stats().pictures < kBakeFewPictures)
+                net();
         std::unique_lock<std::mutex> lock(m_mutex);
         const auto bakeReady = [this] { return !m_bakeJobs.empty() && !m_bakeOff && !m_bakeWaitWriter; };
+        uint32_t refused = 0; // tries in a row in which the cache folder took nothing from this process
         for (;;)
         {
             if (m_bakeWaitWriter)
@@ -1239,9 +1372,18 @@ namespace toa::render
                     lock.unlock();
                     TexDiskCache *d = disk();
                     const bool w = d && d->writer();
+                    refused = !w && d && d->refusesWriting() ? refused + 1u : 0u;
                     lock.lock();
                     if (w)
                         m_bakeWaitWriter = false;
+                    else if (refused >= 3u)
+                    {
+                        std::fprintf(stderr, "[tex-upscale] esrgan in-game bake: the cache folder takes nothing from this process; stopped\n");
+                        m_bakeWaitWriter = false;
+                        m_bakeOff = true;
+                        m_bakeJobs.clear();
+                        m_bakeRoom.notify_all();
+                    }
                 }
             }
             else
@@ -1271,8 +1413,10 @@ namespace toa::render
         {
             AiJob job = std::move(m_aiJobs.front());
             m_aiJobs.pop_front();
+            texPaceRuntimeJobs(m_aiJobs.size());
             m_aiBytes -= job.texels.size() * sizeof(uint32_t);
             m_aiBusy = true;
+            m_aiAsked = job.asked;
             lock.unlock();
             TexUpscaleResult result;
             const CacheKey aiKey{job.hash, job.width, job.height, static_cast<uint8_t>(0x10u | (m_aiScale << 5u))};
@@ -1308,6 +1452,10 @@ namespace toa::render
             if (result.texels)
             {
                 ++m_esrNet;
+                const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - job.asked).count();
+                m_waitSum += waited;
+                m_waitMax = std::max(m_waitMax, waited);
+                ++m_waitDone;
                 result.key = std::move(job.key);
                 result.tag = job.tag;
                 result.version = job.version;
@@ -1356,7 +1504,7 @@ namespace toa::render
         // Network thread, m_mutex not held: one texture of the in-game bake, stored only.
         std::vector<uint32_t> out;
         float ms = 0;
-        bool ok = false, stored = false;
+        bool ok = false, stored = false, driveFull = false;
         if (TexDiskCache *d = disk(); d && !d->writer())
         {
             // Another process writes in this folder (a background bake, another game): no network work for nothing. The
@@ -1389,6 +1537,7 @@ namespace toa::render
                 catch (const std::exception &)
                 {
                 }
+                driveFull = !stored && d->writer(); // this process writes here and could not: the drive is full or the folder read-only
             }
         std::lock_guard<std::mutex> lock(m_mutex);
         if (stored)
@@ -1396,7 +1545,7 @@ namespace toa::render
         else if (ok || !m_stopping)
         {
             ++m_bakeFailed;
-            if (!ok) // the network failed (not the game's end): no more bake jobs
+            if (!ok || driveFull) // the network failed (not the game's end), or nothing can be kept: no more bake jobs
             {
                 m_bakeOff = true;
                 m_bakeJobs.clear();
@@ -1430,14 +1579,14 @@ namespace toa::render
                 const uint64_t hash = texContentHash(t.texels);
                 if (!seen.insert(hash ^ (static_cast<uint64_t>(w) << 40u) ^ (static_cast<uint64_t>(h) << 20u)).second)
                     return true;
-                if (tier == 1 ? d->pinned(hash, w, h, m_aiScale) : d->has(hash, w, h, m_aiScale))
+                if (d->has(hash, w, h, m_aiScale)) // made while playing counts too: no second run for a pinned copy
                 {
                     ++m_bakeSkipped;
                     return true;
                 }
                 const uint64_t bytes = static_cast<uint64_t>(w) * h * (m_aiScale * m_aiScale + 1u) * 4u + 64u;
                 const TexDiskCacheStats st = d->stats();
-                if (tier == 1 ? st.pinnedBytes + bytes > cap : st.bytes + bytes > tier2Cap)
+                if (tier == 1 ? st.pinnedBytes + bytes > d->pinnedCap() : st.bytes + bytes > tier2Cap)
                 {
                     full = true;
                     return false;
@@ -1471,7 +1620,7 @@ namespace toa::render
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
                 m_bakeEnd = 2;
-                return; // tier 1 full: no room for tier 2 either; tier 2 full: done
+                return; // tier 1 at its share: the rest of the cap is for what is made while playing; tier 2 full: done
             }
         }
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -1631,7 +1780,9 @@ namespace toa::render
                     ai.height = job.height;
                     ai.wrap = job.wrap;
                     ai.texels = decoded;
+                    ai.asked = std::chrono::steady_clock::now();
                     m_aiJobs.push_back(std::move(ai));
+                    texPaceRuntimeJobs(m_aiJobs.size());
                     m_aiBytes += bytes;
                     m_esrQueueMax = std::max(m_esrQueueMax, m_aiJobs.size());
                     if (!m_aiStarted)

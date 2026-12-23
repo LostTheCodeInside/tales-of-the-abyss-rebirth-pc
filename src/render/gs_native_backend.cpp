@@ -9,6 +9,7 @@
 #include "runtime/ps2_fast_forward.h"
 #include "native_frame_timing.h"
 #include "native_present.h"
+#include "warp_ring_hold.h"
 #include "warp_show_link.h" // boss-delay-1217: warpShowSkips
 #include "png_write.h"
 #include "render_device.h"
@@ -287,6 +288,12 @@ namespace toa::render
                     m_renderer->setClutFromCpu(*clut != '0', *clut == 'v');
                 // n4-b: PS2X_NATIVE_FEEDBACK_RUNS=0 makes every primitive of a draw that reads its own target its own draw
                 // with a new copy of the texture, as before (A/B).
+                const char *ownPixel = environment("PS2X_NATIVE_OWN_PIXEL"); // engeve-save-1222; 0 = such draws read a copy, as before
+                m_renderer->setOwnPixel(!ownPixel || *ownPixel != '0');
+                const char *fastClear = environment("PS2X_NATIVE_FAST_CLEAR"); // engeve-save-1222; 0 = the game's clearing strips are drawn, as before
+                m_renderer->setFastClear(!fastClear || *fastClear != '0');
+                const char *depthMask = environment("PS2X_NATIVE_DEPTH_MASK"); // depth-mask-1223; 0 = the depth of field's mask sprite by sprite, as before
+                m_renderer->setDepthMask(!depthMask || *depthMask != '0');
                 if (const char *runs = environment("PS2X_NATIVE_FEEDBACK_RUNS"))
                     m_renderer->setFeedbackRuns(*runs != '0');
                 // n4-b: PS2X_NATIVE_SCOPE_DEFER=0 records every draw at once and ends the render scope before every
@@ -299,6 +306,11 @@ namespace toa::render
                 const bool aheadOn = !ahead || *ahead != '0';
                 m_renderer->setDecodeAhead(aheadOn);
                 std::fprintf(stderr, "[gs] native decode ahead: %s\n", aheadOn ? "on" : "off");
+                // gsload-1223: sprites wholly outside the picture are not drawn; PS2X_NATIVE_SKIP_OUTSIDE=0: as before.
+                const char *outside = environment("PS2X_NATIVE_SKIP_OUTSIDE");
+                const bool outsideOn = !outside || *outside != '0';
+                m_renderer->setSkipOutside(outsideOn);
+                std::fprintf(stderr, "[gs] native skip outside: %s\n", outsideOn ? "on" : "off");
                 // PS2X_NATIVE_DRAW_TRACE=<tick> (test, default off): one line per draw of the field that ends at the vsync with that tick (GSPrivRegs::vsyncTick, the EE's count: the same on every machine) with its effect on
                 // its target, numbers only (GSRenderer::setDrawTrace). Scope defer is turned off for it: every draw is recorded and read back at once.
                 if (const char *trace = environment("PS2X_NATIVE_DRAW_TRACE"))
@@ -339,6 +351,13 @@ namespace toa::render
                 // the latest compared field every 10 (last_native.ppm, last_gs.ppm; a test tool kills the game).
                 if (const char *hints = environment("PS2X_NATIVE_HEIGHT_HINTS")) // A/B: 0 = targets start as tall as their draw
                     m_renderer->setHeightHints(*hints != '0');
+                const char *lineMode = environment("PS2X_NATIVE_LINES"); // lines-1222; 0 = left out, as before; log = drawn, and each new kind of them logged
+                m_renderer->setLines(!lineMode || *lineMode != '0', lineMode && std::strcmp(lineMode, "log") == 0);
+                std::fprintf(stderr, "[gs] native lines and points: %s (PS2X_NATIVE_LINES)\n", lineMode && *lineMode == '0' ? "left out" : "drawn");
+                const char *onShown = environment("PS2X_NATIVE_DEPTH_ON_SHOWN"); // battle-hitch-1222; 0 = as before
+                m_renderer->setDepthOnShown(!onShown || *onShown != '0');
+                std::fprintf(stderr, "[gs] native depth on the shown picture: %s (PS2X_NATIVE_DEPTH_ON_SHOWN)\n",
+                             onShown && *onShown == '0' ? "a Z buffer is made there, as before" : "a draw that only tests it is drawn without");
                 if (const char *lines = environment("PS2X_NATIVE_DEBUG"))
                     m_renderer->setDebug(static_cast<uint32_t>(std::max(0, std::atoi(lines))));
                 // PS2X_NATIVE_REFERENCE (finding 011 section 3.19): 0 (the default, B) the renderer is the authority on GS
@@ -446,6 +465,7 @@ namespace toa::render
                 if (s_lbOwner.load() == this) // level B
                 {
                     toa_lbgpu::g_ready.store(false, std::memory_order_release); // level B: the VU side stops skipping
+                    toa_lbgpu::g_markBatches.store(false, std::memory_order_release); // gscost-1219 lever 3
                     m_lbLast = toa_lbgpu::GsCounters{};
                     m_lbLastField = 0u;
                     lbReport(true);
@@ -479,6 +499,7 @@ namespace toa::render
                 m_inner.Reset();
                 if (m_renderer)
                 {
+                    m_renderer->settleMask(GSRenderer::MaskReset);
                     m_renderer->textureFlush();
                     m_memory.setClut({}, {});
                     m_memory.beginTransfer(GSTransferCommand{});
@@ -490,6 +511,21 @@ namespace toa::render
             void Submit(const GSPrimitiveBatch &batch) override
             {
                 const Timed timed(m_ft, Timed::BackEnd, FrameTiming::kSubmit); // PS2X_NATIVE_FRAME_TIMING=1 only
+                if (batch.vertexCount == toa_lbgpu::kMarkBatch)
+                {
+                    // heavy-1222: a level B marker from the EE side's front end (gs_levelb.h kMarkBatch), taken
+                    // here on the GS thread as the inner front end's marker is above 60. Never drawn, never teed.
+                    t_lbNative = true;
+                    toa_lbgpu::t_native = true;
+                    if (m_lbMode == 4)
+                    {
+                        GSPrimitiveBatch tpl = batch;
+                        tpl.vertexCount = 0u;
+                        tpl.vertices = {};
+                        lbReal(toa_lbgpu::markValue(batch), batch.vertices[1].z != 0.0 ? &tpl : nullptr);
+                    }
+                    return;
+                }
                 if (tee())
                     m_inner.Submit(batch);
                 if (!m_renderer)
@@ -576,6 +612,29 @@ namespace toa::render
                 m_lbMode = mode;
                 s_lbOwner.store(this, std::memory_order_release);
                 toa_lbgpu::g_markHook.store(&NativeBackend::lbHook, std::memory_order_release);
+            }
+            // tat302-1222: level B's buffers, all at once at the game's start (about 0.1 s). False: no memory, or a device that does not make them.
+            bool lbMakeBuffers()
+            {
+                const auto from = std::chrono::steady_clock::now();
+                uint32_t made = 0;
+                while (made < toa_lbgpu::kWarmBuffers && m_device->warmVuBuffer(toa_lbgpu::kBufferBytes))
+                    ++made;
+                const bool all = made == toa_lbgpu::kWarmBuffers;
+                toa_lbgpu::g_buffersMade.store(all, std::memory_order_release);
+                std::fprintf(stderr, "[lbgpu] buffers at the start: %u of %u, %u MB each, in %s, %.0f ms%s\n", made, toa_lbgpu::kWarmBuffers, toa_lbgpu::kBufferBytes >> 20,
+                             toa_lbgpu::buffersInRam() ? "normal RAM" : "the card's window",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(),
+                             all ? "" : " (no memory, or a renderer that does not make them: PS2X_NATIVE_RENDER_THREAD=1); by itself level B stays off at 60");
+                return all;
+            }
+            // lbrule-1222: and the pipeline of its draws, so that the first switch-on in play does not wait for the driver's compiler.
+            void lbMakePipeline()
+            {
+                const auto from = std::chrono::steady_clock::now();
+                const bool made = m_device->warmVuPipeline();
+                std::fprintf(stderr, "[lbgpu] pipeline at the start: %s, %.0f ms\n", made ? "made" : "not made (the first draw makes it)",
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
             }
 
         private:
@@ -1060,6 +1119,7 @@ namespace toa::render
                 const uint64_t dispfb = (request.pmode & 1u) ? request.dispfb1 : request.dispfb2;
                 const uint32_t block = static_cast<uint32_t>(dispfb & 0x1FFu) * 32u;
                 const uint32_t bw = std::max<uint32_t>(1u, static_cast<uint32_t>((dispfb >> 9) & 0x3Fu));
+                m_renderer->settleMask(GSRenderer::MaskPictureEnd);
                 const uint64_t draws = m_renderer->drawsInto(block, bw);
                 ShownBuffer *slot = nullptr;
                 for (ShownBuffer &b : m_shownBuffers)
@@ -1079,6 +1139,27 @@ namespace toa::render
                     ++m_gameDraws;
                 return m_gameDraws;
             }
+            // blink-1222: the draw calls so far into the buffers a request shows (fewer than before: a target was made again).
+            uint64_t shownDraws(const GSPresentationRequest &request)
+            {
+                uint64_t sum = 0;
+                for (int i = 0; m_renderer && i < 2; ++i)
+                    if ((request.pmode >> i) & 1u)
+                    {
+                        const uint64_t dispfb = i ? request.dispfb2 : request.dispfb1;
+                        sum += m_renderer->drawsIntoNow(static_cast<uint32_t>(dispfb & 0x1FFu) * 32u, std::max<uint32_t>(1u, static_cast<uint32_t>((dispfb >> 9) & 0x3Fu)));
+                    }
+                return sum;
+            }
+            // PS2X_FLIP_HOLD_KEEP (default on, =0 as before): a held early flip never brings a picture back that is not the one on the screen: an old one of
+            // the in-betweens' ring (WarpKeep), or the last buffer when the game already draws into it again (Present).
+            static bool holdKeeps()
+            {
+                static const bool on = [] { const char *v = std::getenv("PS2X_FLIP_HOLD_KEEP"); return !(v && *v == '0'); }();
+                return on;
+            }
+            uint64_t m_lastDraws = 0;   // shownDraws(m_lastRequest) when it was presented
+            uint64_t m_flipRedrawn = 0; // held flips that found draws in that buffer since
             struct ShownBuffer
             {
                 uint32_t block = ~0u, bw = 0;
@@ -1098,6 +1179,19 @@ namespace toa::render
                     // half drawn, so the window keeps what it shows.
                     if (static_cast<uint32_t>(m_lastRequest.dispfb1) == static_cast<uint32_t>(request.dispfb1))
                         return {};
+                    // blink-1222: the last present's buffer can be the one being drawn as well (its picture came earlier than the hold: the
+                    // GS thread behind the EE, or fields left out in between). Merged again it was a half drawn picture: black right after
+                    // the clear, half bright before the world map's last pass. Then the window keeps its picture too.
+                    if (!(m_presenter && m_presenter->lastFromRing())) // the ring has pictures of its own
+                    {
+                        lbTouch(); // level B
+                        const uint64_t draws = shownDraws(m_lastRequest);
+                        if (draws != m_lastDraws && (++m_flipRedrawn == 1u || m_flipRedrawn % 100u == 0u))
+                            std::fprintf(stderr, "[gs] native flip hold: %llu times the last picture's buffer was being drawn again (%s)\n",
+                                         static_cast<unsigned long long>(m_flipRedrawn), holdKeeps() ? "not shown, the window keeps its picture" : "shown, PS2X_FLIP_HOLD_KEEP=0");
+                        if (!toa::render::heldFlipShowsLast(draws, m_lastDraws, !holdKeeps()))
+                            return {};
+                    }
                     if (RepresentLast())
                         return {};
                     // No kept picture (the CPU merge): the last present's buffer merged again, with this field's tick.
@@ -1110,6 +1204,7 @@ namespace toa::render
                 m_lastRequest.dispfb1 &= ~ps2x::fliphold::kHeldBit; // a held first present: kept unheld (no re-present loop)
                 m_haveLastRequest = true;
                 lbTouch(); lbReport(false); lbFlights(); // level B
+                m_lastDraws = shownDraws(m_lastRequest);
                 const Timed timed(m_ft, Timed::Field); // PS2X_NATIVE_FRAME_TIMING=1 only
                 if (m_presenter && m_renderer)
                     m_presenter->noteDraws(gameDraws(request));
@@ -1220,6 +1315,7 @@ namespace toa::render
                 m_lastRequest = request; // overlay-1212 (RepresentLast)
                 m_haveLastRequest = true;
                 lbTouch(); // level B
+                m_lastDraws = shownDraws(m_lastRequest);
                 if (!BetweenShown())
                     return; // nothing shown: no in-between row (the real frame's row keeps running)
                 const Timed timed(m_ft, Timed::Between); // PS2X_NATIVE_FRAME_TIMING=1 only
@@ -1256,16 +1352,27 @@ namespace toa::render
             {
                 // cutgone-1220: an early flip's buffer is not kept; the shows until the next real picture stay on the newest one.
                 m_warpHeld = ps2x::fliphold::held(request.dispfb1);
+                const bool anyRing = !holdKeeps(); // PS2X_FLIP_HOLD_KEEP=0: as before
                 if (m_warpHeld && m_warpHave && WarpSupported())
                 {
-                    noteFlipHeld();
-                    return true;
+                    const bool onScreen = m_presenter->lastFromRing();
+                    if (!onScreen && (++m_heldOldRing == 1u || m_heldOldRing % 20u == 0u))
+                        std::fprintf(stderr, "[gs] native flip hold: %llu early flips held at the start of a stretch at 30 (the in-betweens' last picture is an older one: %s)\n",
+                                     static_cast<unsigned long long>(m_heldOldRing), anyRing ? "shown, PS2X_FLIP_HOLD_KEEP=0" : "not shown, the screen keeps its picture");
+                    if (toa::render::heldFlipShowsRing(true, true, onScreen, anyRing))
+                    {
+                        noteFlipHeld();
+                        return true;
+                    }
+                    m_warpHeld = false;
+                    return false; // the ordinary present: the held flip shows the picture on the screen again
                 }
                 m_warpHeld = false;
                 m_lastRequest = request; // overlay-1212 (RepresentLast)
                 m_lastRequest.dispfb1 &= ~ps2x::fliphold::kHeldBit; // cutgone-1220: held with no ring yet: kept unheld
                 m_haveLastRequest = true;
                 lbTouch(); // level B
+                m_lastDraws = shownDraws(m_lastRequest);
                 if (!WarpSupported())
                     return false;
                 const Timed timed(m_ft, Timed::Field);
@@ -1750,6 +1857,8 @@ namespace toa::render
             bool ExportState(GSBackendState &out) override
             {
                 lbTouch(); // level B
+                if (m_renderer)
+                    m_renderer->settleMask(GSRenderer::MaskRead);
                 ++m_cpuReads.exports;
                 if (!tee())
                 {
@@ -1778,6 +1887,7 @@ namespace toa::render
                 m_downloadPos = static_cast<size_t>(std::min<uint64_t>(state.localToHostReadPos, m_download.size()));
                 if (ok && m_renderer)
                 {
+                    m_renderer->settleMask(GSRenderer::MaskReset);
                     // Initialize (just before) took the state's VRAM; its CLUT buffer and a transfer under way follow.
                     m_memory.setClut(state.clut, state.clutCbp);
                     if (state.transfer.direction == 0u && state.transferState.copiedPixels < state.transferState.totalPixels)
@@ -2232,6 +2342,10 @@ namespace toa::render
                     std::memcpy(m_vram, m_memory.data(), std::min<size_t>(m_vramSize, GSMemory::kSize));
                     m_inner.ImportState(state);
                 }
+                // Level B: nothing draws the runs from here on, so the VU side runs them again. Before the reset: g_ready stayed true and
+                // their geometry was gone until a restart. lbReal keeps it false while there is no renderer.
+                if (s_lbOwner.load() == this)
+                    toa_lbgpu::g_ready.store(false, std::memory_order_release);
                 m_renderer.reset();
             }
 
@@ -2634,6 +2748,7 @@ namespace toa::render
             uint32_t m_betweenIndex = 0;
             PresentMerge m_warpMerge;
             bool m_warpHave = false;
+            uint64_t m_heldOldRing = 0; // blink-1222: held flips while the ring's newest picture was not the one on the screen
             bool m_a4kMovie = false; // PS2X_MOVIE_UPSCALE: the last GPU merge was a movie's (start / end to the device)
             std::string m_warpDump; // PS2X_WARP_DUMP=<dir> (tests): the kept real pictures and every shown image as ppm, read back
             uint32_t m_warpShowSeq = 0;
@@ -3318,8 +3433,16 @@ namespace toa::render
         {
             const int mode = dx12 ? 1 : toa_lbgpu::g_mode;
             native->lbStart(mode);
-            std::fprintf(stderr, "[lbgpu] native back end: mode %d%s; acts at PS2X_FRAME_RATE above 60 only\n", mode,
-                         dx12 && toa_lbgpu::g_mode > 1 ? " (native-dx12: marks only, draws are Vulkan only)" : "");
+            // heavy-1222: at 60 the markers come as batches (gs_levelb.h kMarkBatch); above 60 the frame-rate wrapper's
+            // inner front end sees them on this thread.
+            const bool markBatches = mode == 4 && toa_lbgpu::markBatchesAsked();
+            toa_lbgpu::g_markBatches.store(markBatches, std::memory_order_release);
+            const bool ready = !markBatches || native->lbMakeBuffers(); // without them level B stays off at 60
+            if (ready && mode == 4 && exact)
+                native->lbMakePipeline();
+            std::fprintf(stderr, "[lbgpu] native back end: mode %d%s; %s\n", mode,
+                         dx12 && toa_lbgpu::g_mode > 1 ? " (native-dx12: marks only, draws are Vulkan only)" : "",
+                         markBatches ? "acts at 60 too (PS2X_LEVELB_AT60=1: marker batches)" : "acts at PS2X_FRAME_RATE above 60 only");
         }
         if (anisotropy)
         {

@@ -137,7 +137,8 @@ const WHY = {
   'cache-off': 'the texture cache is off in toa.ini',
   'no-disc': 'the disc image is missing',
   disc: 'the disc image could not be read',
-  'cache-folder': 'the texture folder could not be made',
+  'cache-folder': 'the texture folder could not be made or written to',
+  'drive-full': 'the drive is full. Free some space, then start again.',
 };
 
 function count(value) {
@@ -182,8 +183,9 @@ export function describe(model) {
     case 'done':
       return { key: 'ready', text: 'Ready', detail: used, bar: undefined, action: null };
     case 'cap': {
-      const cap = model.cap > 0 ? `${(model.cap / 1024).toFixed(1)} GB` : bytes(model.bakedBytes);
-      return { key: 'full', text: `Cache full at ${cap}`, detail: 'What fits is ready.', bar: undefined, action: null };
+      // What it holds now: the preparation stops under the chosen size and leaves the rest for what the game meets.
+      const used = (model.bytes ?? 0) + (model.bytes2 ?? 0) || model.bakedBytes;
+      return { key: 'full', text: `Cache full at ${bytes(used)}`, detail: 'What fits is ready.', bar: undefined, action: null };
     }
     case 'stopped':
       return { key: 'paused', text: (ready ? 'Ready \u00b7 ' : '') + 'Stopped from the tray icon', detail: used, bar: lastBar, action: resume };

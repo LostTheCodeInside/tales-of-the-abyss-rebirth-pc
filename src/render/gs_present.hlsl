@@ -71,14 +71,34 @@ bool circuitColor(int4 rect, uint4 div, RWTexture2D<uint> source, uint2 o, out u
     return true;
 }
 
+// -D MERGE_DIRECT (gs_present_direct.h): rect = the output pixels the circuit covers (x0, y0, x1, y1), div.xy = what the frame buffer's place is further on. The same picture.
+bool directColor(int4 rect, uint4 div, RWTexture2D<uint> source, uint2 o, out uint color)
+{
+    color = 0u;
+    const int2 p = int2(o);
+    if (any(p < rect.xy) || any(p >= rect.zw))
+        return false;
+    const uint format = (div.w >> 1) & 3u;
+    uint raw = source[uint2(p + int2(div.xy))];
+    if (format == 2u)
+        raw = packCt16(raw);
+    color = displayPixel(format, raw);
+    return true;
+}
+
 [numthreads(8, 8, 1)]
 void cs_merge(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= pc.size.x || id.y >= pc.size.y)
         return;
     uint color1, color2;
+#ifdef MERGE_DIRECT
+    const bool m1 = directColor(pc.rect1, pc.div1, source1, id.xy, color1);
+    const bool m2 = directColor(pc.rect2, pc.div2, source2, id.xy, color2);
+#else
     const bool m1 = circuitColor(pc.rect1, pc.div1, source1, id.xy, color1);
     const bool m2 = circuitColor(pc.rect2, pc.div2, source2, id.xy, color2);
+#endif
     const bool mmod = (pc.size.w & 1u) != 0u, slbg = (pc.size.w & 2u) != 0u;
     const uint alp = (pc.size.w >> 8) & 0xFFu;
     // Circuit 2 (or BGCOLOR with SLBG, or BGCOLOR where only circuit 1 covers) under circuit 1 blended in by its

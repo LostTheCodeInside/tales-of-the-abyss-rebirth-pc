@@ -52,5 +52,7 @@ namespace ps2x::hold
     };
     using PanelTick = PanelResult (*)(const PanelInput &input, bool fpsVisible);
     void setPanelTick(PanelTick tick) noexcept; // before the game loop starts (main.cpp)
+    // F6, the dialogue log's key: presses since the start (main loop counts, the EE reads).
+    inline std::atomic<uint32_t> logKeyPresses{0u};
     PanelResult panelFrame(bool fpsVisible);     // the main loop; nothing happens without a registered tick
 }

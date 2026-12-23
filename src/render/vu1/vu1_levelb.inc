@@ -6,6 +6,7 @@
 #include "runtime/gs/gs_levelb.h"
 
 #include <memory>
+#include <new>
 
 namespace
 {
@@ -183,7 +184,7 @@ namespace
             if (r.kind == 3u)
                 addRange(r, 0x3BEu, 0x3BFu);
             addRange(r, 0x3D4u, 0x3D5u);
-            addRange(r, 0x3F0u, 0x3FFu);
+            addRange(r, 0x3F0u, 0x400u); // 0x3FF: its flags say how the program divides (vp_fogQ)
             for (uint32_t i = 0; i < r.ranges; ++i)
                 std::memcpy(r.mem + r.lo[i] * 16u, data + r.lo[i] * 16u, (r.hi[i] - r.lo[i]) * 16u);
             r.seq.store(seq, std::memory_order_release);
@@ -436,6 +437,8 @@ namespace
                 t_pending.active = false;
                 if (dataSize < 0x4000u || !memory)
                     return;
+                if (!toa_lbgpu::g_take.load(std::memory_order_relaxed)) // PS2X_LEVELB_AT60=auto: not now
+                    return void(c.gated.fetch_add(1u, std::memory_order_relaxed));
                 c.runs.fetch_add(1u, std::memory_order_relaxed);
                 Image *image = imageFor(counter(), code, memory);
                 const uint32_t pc = state.pc;
@@ -503,8 +506,11 @@ namespace
                         return void(c.notReady.fetch_add(1u, std::memory_order_relaxed));
                     }
                     const uint32_t seq = g_seq.load(std::memory_order_relaxed) + 1u;
-                    if (seq == 0u || seq - toa_lbgpu::g_consumed.load(std::memory_order_acquire) >= toa_lbgpu::kRuns - kRingSlack)
+                    const uint32_t ahead = seq - toa_lbgpu::g_consumed.load(std::memory_order_acquire);
+                    if (seq == 0u || ahead >= toa_lbgpu::kRuns - kRingSlack)
                         return void(c.pressure.fetch_add(1u, std::memory_order_relaxed));
+                    if (ahead > c.ahead.load(std::memory_order_relaxed)) // this thread is the only writer
+                        c.ahead.store(ahead, std::memory_order_relaxed);
                     uint32_t ad0 = 0u, ad1 = 0u;
                     if (kind == 2u && (!(ad0 = adPacket(data, 0x3BDu)) || !(ad1 = adPacket(data, 0x3C0u))))
                         return void(c.badKey.fetch_add(1u, std::memory_order_relaxed)); // not the packets the key was checked with
@@ -548,11 +554,11 @@ namespace
                 std::fprintf(stderr, "[lbgpu] level B at exit: %llu runs, %llu candidates, %llu taken; kept on A: %llu light lists, %llu morphs, "
                                      "%llu other entries, %llu ITOP, %llu not ready, %llu ring full, %llu table full, %llu bad keys; "
                                      "%llu checked on the CPU (%llu without a kick, %llu wrote their input block; fails: end %llu, packets %llu, "
-                                     "budget %llu); cycle estimate %.1f %% of the checked runs' cycles, mean error %.1f %%; %llu hello, %llu lost\n",
+                                     "budget %llu); cycle estimate %.1f %% of the checked runs' cycles, mean error %.1f %%; %llu hello, %llu lost; ring: at most %u of %u waiting\n",
                              v(c.runs), v(c.candidates), v(c.taken), v(c.lights), v(c.morphs), v(c.otherEntry), v(c.bigItop), v(c.notReady),
                              v(c.pressure), v(c.tableFull), v(c.badKey), v(c.checked), v(c.noKick), v(c.inPlace), v(c.fails[0]), v(c.fails[1]),
                              v(c.fails[2]), est * static_cast<double>(c.estimateCycles.load()), est * static_cast<double>(c.estimateError.load()),
-                             v(c.hello), v(toa_lbgpu::g_lost));
+                             v(c.hello), v(toa_lbgpu::g_lost), c.ahead.load(), toa_lbgpu::kRuns);
             }
         }
 
@@ -577,17 +583,23 @@ namespace
                     std::fprintf(stderr, "[lbgpu] PS2X_LEVELB=%s: use 1; off\n", levelb);
                 else if (gpuMode && *gpuMode && std::strcmp(gpuMode, "0") != 0)
                     std::fprintf(stderr, "[lbgpu] PS2X_LEVELB=1 with PS2X_LEVELB_GPU=%s: one of the two; off\n", gpuMode);
+                else if (const char *output = toa_lbgpu::needsEveryRun())
+                    std::fprintf(stderr, "[lbgpu] PS2X_LEVELB=1 with %s set: its output needs every VU1 run; level B off\n", output);
                 else if (g_started || lbc::g_counting)
                     std::fprintf(stderr, "[lbgpu] the VU1 run observer is taken (PS2X_VU1_GPU=verify or PS2X_LEVELB_COUNT); level B off\n");
-                else if (const char *cooked = std::getenv("PS2X_FRAME_RATE_COOKED60"); cooked && *cooked && std::strtol(cooked, nullptr, 10) != 0)
-                    // With the cooked stream only the outer front end sees the markers, so nothing would be taken.
+                else if (const char *cooked = std::getenv("PS2X_FRAME_RATE_COOKED60"); cooked && *cooked && std::strtol(cooked, nullptr, 10) != 0 && !toa_lbgpu::markBatchesAsked())
+                    // With the cooked stream only the outer front end sees the markers, so nothing would be taken (at 60 it
+                    // sends them on as batches: PS2X_LEVELB_AT60).
                     std::fprintf(stderr, "[lbgpu] PS2X_LEVELB=1 with PS2X_FRAME_RATE_COOKED60=%s set: level B needs COOKED60=0 (the GS "
                                          "thread's front end sees its markers only in the raw stream); level B off\n", cooked);
+                else if (!(toa_lbgpu::g_runs = new (std::nothrow) toa_lbgpu::Run[toa_lbgpu::kRuns]))
+                    std::fprintf(stderr, "[lbgpu] no memory for the %u-run ring (%zu MB); level B off\n", toa_lbgpu::kRuns,
+                                 sizeof(toa_lbgpu::Run) * toa_lbgpu::kRuns >> 20);
                 else
                 {
                     // Level B brings COOKED60=0 when it is not set (main.cpp's above-60 list sets it to 0 already
                     // when level B is on; this covers 60 and the other renderers).
-                    if (!cooked || !*cooked)
+                    if ((!cooked || !*cooked) && !toa_lbgpu::markBatchesAsked())
                     {
 #if defined(_WIN32)
                         _putenv_s("PS2X_FRAME_RATE_COOKED60", "0");
@@ -601,7 +613,8 @@ namespace
                     real::g_learnOnly = learn && std::strcmp(learn, "1") == 0;
                     const char *exact = std::getenv("PS2X_LEVELB_EXACT");
                     real::g_exact = exact && std::strcmp(exact, "1") == 0;
-                    toa_lbgpu::g_runs = new toa_lbgpu::Run[toa_lbgpu::kRuns];
+                    if (toa_lbgpu::autoAsked() && toa_lbgpu::markBatchesAsked())
+                        toa_lbgpu::g_take.store(false, std::memory_order_relaxed); // the field60 guard opens it
                     toa_lbgpu::g_mode = 4;
                     std::fprintf(stderr, "[lbgpu] level B mode 4 (PS2X_LEVELB=1): level B runs drawn by vs_vu1, not run on the VU (a key's first "
                                          "run and every %u-th one checked on the CPU), %u-run ring%s%s\n",

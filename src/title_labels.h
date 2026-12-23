@@ -14,7 +14,7 @@ namespace toa::title_labels
 {
     // Result: a TIM2 with 4 pictures 256x32 4 bit (0 NEW GAME + selected, 1 unselected, 2 LOAD GAME selected,
     // 3 unselected), each with picture 3's header and CLUT; empty + `why` when the source is not the expected file
-    // (another disc build, a patch, the JP disc): then the caller uses buildPlain().
+    // (for example, a patched logo). The caller then uses buildPlain().
     struct Built
     {
         std::vector<uint8_t> tim2;

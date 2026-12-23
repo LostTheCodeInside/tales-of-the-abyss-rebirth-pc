@@ -37,21 +37,32 @@ namespace toa::l2_switch
 {
 namespace
 {
-    constexpr uint32_t kBattlePtr = 0x5D86E0u, kGamePtr = 0x5D7808u, kPadPtr = 0x5D8078u;
+    constexpr uint32_t kBattlePtr = TOA_A(0x5D86E0u), kGamePtr = TOA_A(0x5D7808u), kPadPtr = TOA_A(0x5D8078u);
     constexpr uint32_t kItem = 0x619u;                                   // g_Game: number of Moon Selectors
+    constexpr uint32_t kCtl = 0x249u, kAlive = 0x24Bu;                   // actor: mode / number / controller; > 2 = standing
+#ifdef TOA_REGION_JP
+    constexpr uint32_t kCount = 0x2288u, kOrder = 0x228Au;               // battle: party size, party order
+    constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D00u;
+    constexpr uint32_t kRoleFreeRun = 0x22B6u;
+    constexpr uint32_t kHud = 0xC3F5Cu;
+    constexpr uint32_t kPhase = 0x2268u, kHold = 0x2270u, kStop = 0x2278u, kLock = 0x227Cu;
+    constexpr uint32_t kCutIn = 0x2334u, kMystic = 0x2254u;
+#else
     constexpr uint32_t kCount = 0x2290u, kOrder = 0x2292u;               // battle: party size, party order
     constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D10u;
-    constexpr uint32_t kCtl = 0x249u, kAlive = 0x24Bu;                   // actor: mode / number / controller; > 2 = standing
     constexpr uint32_t kRoleFreeRun = 0x22BEu;
     constexpr uint32_t kHud = 0xC401Cu;
+    constexpr uint32_t kPhase = 0x2270u, kHold = 0x2278u, kStop = 0x2280u, kLock = 0x2284u;
+    constexpr uint32_t kCutIn = 0x233Cu, kMystic = 0x225Cu;
+#endif
     constexpr uint32_t kHeld = 0x38u, kPressed = 0x40u, kRepeat = 0x48u; // pad table entry 0 (controller 1)
     constexpr uint32_t kLeft = 0x8000u, kRight = 0x2000u, kL2 = 0x1u;
 
-    constexpr uint32_t kFrame = 0x64D7B0u;
-    constexpr uint32_t kRotate = 0x67C7F0u, kRotateEnd = 0x67CD40u;
-    constexpr uint32_t kHudCopy = 0x6716E0u, kHudCopyEnd = 0x671750u;
-    constexpr uint32_t kClearAi = 0x65CAD0u, kClearAiEnd = 0x65CAE0u;
-    constexpr uint32_t kSfx = 0x6AD320u;
+    constexpr uint32_t kFrame = TOA_A(0x64D7B0u);
+    constexpr uint32_t kRotate = TOA_A(0x67C7F0u), kRotateEnd = TOA_A(0x67CD40u);
+    constexpr uint32_t kHudCopy = TOA_A(0x6716E0u), kHudCopyEnd = TOA_A(0x671750u);
+    constexpr uint32_t kClearAi = TOA_A(0x65CAD0u), kClearAiEnd = TOA_A(0x65CAE0u);
+    constexpr uint32_t kSfx = TOA_A(0x6AD320u);
 
     PS2Runtime::RecompiledFunction g_frame = nullptr, g_rotate = nullptr, g_hudCopy = nullptr, g_clearAi = nullptr;
 
@@ -148,15 +159,15 @@ namespace
     // Why the game would not open the battle menu now (0x64D7B0) or would not take the switch in it (0x682350).
     const char *refused(const uint8_t *rdram, uint32_t battle)
     {
-        if (load32(rdram, battle + 0x2270u) != 2u || (load32(rdram, battle + 0x2280u) & 1u) != 0u)
+        if (load32(rdram, battle + kPhase) != 2u || (load32(rdram, battle + kStop) & 1u) != 0u)
             return "the fight is not running";
         if (!anyStanding(rdram, battle, 0u) || !anyStanding(rdram, battle, 1u))
             return "the fight is over";
-        if ((load32(rdram, battle + 0x2278u) & 0x1Fu) != 0u) // pause, menu, target view, escape
+        if ((load32(rdram, battle + kHold) & 0x1Fu) != 0u) // pause, menu, target view, escape
             return "the battle is held";
         if (rdram[battle + 0x17FAu] != 0u || (rdram[battle + 0x17F8u] & 0x10u) == 0u)
             return "screen fade";
-        if (load32(rdram, battle + 0x233Cu) != 0u || load32(rdram, battle + 0x225Cu) != 0u)
+        if (load32(rdram, battle + kCutIn) != 0u || load32(rdram, battle + kMystic) != 0u)
             return "cut-in or mystic arte";
         return nullptr;
     }
@@ -209,7 +220,7 @@ namespace
             // Not available at all: the press stays what it is in the game.
             if (rdram[game + kItem] == 0u)
                 why = "no Moon Selector";
-            else if ((load32(rdram, battle + 0x2284u) & 0x60u) != 0u) // the fight's script locks the menu or the switch
+            else if ((load32(rdram, battle + kLock) & 0x60u) != 0u) // the fight's script locks the menu or the switch
                 why = "locked in this fight";
             else if (r.size < 2u || (rdram[r.actor[0] + kCtl] >> 6) != 0u)
                 why = "nobody to switch to";

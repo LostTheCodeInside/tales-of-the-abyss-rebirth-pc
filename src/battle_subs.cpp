@@ -1,4 +1,5 @@
 #include "battle_subs.h"
+#include "battle_subs_fade.h"
 #include "battle_subs_text.h"
 
 #include "ps2_runtime.h"
@@ -19,9 +20,16 @@
 #include <string>
 #include <string_view>
 
-// The text goes into release builds only, like the generated game code: generated/battle_subs_text.inc, a list of
-// string literals. A build without it has no subtitles.
-#if __has_include("../generated/battle_subs_text.inc")
+// The text goes into release builds only, like the generated game code: generated/battle_subs_text.inc (toa_jp:
+// generated-jp/, what its own voices say, in romaji), a list of string literals. A build without it has no subtitles.
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+#if __has_include("../generated-jp/battle_subs_text.inc")
+static const char *const kBuiltIn[] = {
+#include "../generated-jp/battle_subs_text.inc"
+};
+#define TOA_BATTLE_SUBS_BUILT_IN 1
+#endif
+#elif __has_include("../generated/battle_subs_text.inc")
 static const char *const kBuiltIn[] = {
 #include "../generated/battle_subs_text.inc"
 };
@@ -51,26 +59,39 @@ void sub_002A4680_0x2a4680(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 // Once per battle step the game updates its windows in 0x67B500. After that call, at most one window call is made by a
 // tail jump with the game's own return address: a call that has to wait is resumed by the game's own code, and nothing
 // of it is host state. Which line is on screen is host state: after a state load both windows are closed.
+//
+// A line fades in and out at its full size (battle_subs_fade.h; PS2X_BATTLE_SUBS_FADE=0: the window's own opening and
+// closing, which grow and shrink the text). The game's animation is cut to one step, a line that goes stays an open
+// window until nothing of it can be seen, and the next line opens in the other window meanwhile. The letters are drawn
+// from copies with the colour and the alpha of that moment; the game's own nodes are never written.
 namespace toa::battle_subs
 {
 namespace
 {
-    constexpr uint32_t kVoice = 0x2D96B0u, kVoiceReturn = 0x6AC8A8u;
-    constexpr uint32_t kUpdate = 0x67B500u, kUpdateEnd = 0x67B5A0u;  // windows, once per battle step
-    constexpr uint32_t kOpen = 0x67B5A0u, kClose = 0x2A62A0u;
-    constexpr uint32_t kOpenFixed = 0x2A53F0u;                       // (manager, slot, 0, flags, name, text)
+    constexpr uint32_t kVoice = TOA_A(0x2D96B0u), kVoiceReturn = TOA_A(0x6AC8A8u);
+    constexpr uint32_t kUpdate = TOA_A(0x67B500u), kUpdateEnd = TOA_A(0x67B5A0u);  // windows, once per battle step
+    constexpr uint32_t kOpen = TOA_A(0x67B5A0u), kClose = TOA_A(0x2A62A0u);
+    constexpr uint32_t kOpenFixed = TOA_A(0x2A53F0u);                       // (manager, slot, 0, flags, name, text)
     constexpr uint32_t kFixedFlags = 0x1120080u;                     // a set place, no tail; as 0x67B5A0: no button ends it, no prompt
     constexpr uint32_t kWindowFrom = 0x568u;                         // window: where its opening starts (0x2A1560)
     constexpr uint32_t kWindowPlace = 0x598u;                        // window: x, y of its middle on a 640x480 screen; new: 320, 240
-    constexpr uint32_t kHas = 0x2A6500u, kHasEnd = 0x2A6560u;        // (manager, slot): the window exists
-    constexpr uint32_t kWritten = 0x2A4680u, kWrittenEnd = 0x2A4720u; // (manager, slot): open, and all of the text is there
-    constexpr uint32_t kWhole = 0x2A4610u;                           // (manager, slot): the whole text at once
-    constexpr uint32_t kPlayers = 0x615148u;                           // voice channel -> its player (12 bytes each)
-    constexpr uint32_t kBattle = 0x5D86E0u;                          // pointer to the battle work
-    constexpr uint32_t kManager = 0x1F70u, kCount = 0x2290u, kOrder = 0x2292u;
+    constexpr uint32_t kHas = TOA_A(0x2A6500u), kHasEnd = TOA_A(0x2A6560u);        // (manager, slot): the window exists
+    constexpr uint32_t kWritten = TOA_A(0x2A4680u), kWrittenEnd = TOA_A(0x2A4720u); // (manager, slot): open, and all of the text is there
+    constexpr uint32_t kWhole = TOA_A(0x2A4610u);                           // (manager, slot): the whole text at once
+    constexpr uint32_t kPlayers = TOA_A(0x615148u);                           // voice channel -> its player (12 bytes each)
+    constexpr uint32_t kBattle = TOA_A(0x5D86E0u);                          // pointer to the battle work
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    constexpr uint32_t kManager = 0x1F70u, kPhase = 0x2268u, kCount = 0x2288u, kOrder = 0x228Au;
+    constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D00u;
+    constexpr uint32_t kActorName = 0x28u, kActorChar = 0x24Cu, kActorPlace = 0x2850u;
+    constexpr uint32_t kActorChannel = 0x2B80u, kActorAsked = 0x2BBCu; // its voice channel; steps since a voice was asked for
+#else
+    constexpr uint32_t kManager = 0x1F70u, kPhase = 0x2270u, kCount = 0x2290u, kOrder = 0x2292u;
     constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D10u;
     constexpr uint32_t kActorName = 0x28u, kActorChar = 0x24Cu, kActorPlace = 0x2860u;
     constexpr uint32_t kActorChannel = 0x2B90u, kActorAsked = 0x2BCCu; // its voice channel; steps since a voice was asked for
+#endif
+    constexpr uint32_t kFightSteps = 0x224Cu, kFighting = 2u;        // steps of the fight: it stands still in the fight's menu; its phase
     constexpr uint32_t kSlot = 10u;                                  // and 11
     constexpr uint32_t kLinger = 20u, kShortest = 60u;               // steps (60 per second)
     constexpr uint32_t kScratch = 0x2000u;                           // strings: this far below the stack pointer
@@ -83,42 +104,52 @@ namespace
     struct Line
     {
         bool on = false, shown = false;
-        uint32_t clip = 0u, actor = 0u, begin = 0u, next = 0u, last = 0u, quiet = 0u, shownAt = 0u;
+        uint32_t clip = 0u, actor = 0u, begin = 0u, next = 0u, last = 0u, quiet = 0u, shownAt = 0u, seen = 0u, letters = 0u;
     };
     Line g_line;
     uint32_t g_open = 0u, g_close = 0u; // bit 0: window 10, bit 1: window 11; opened by a line / still to be closed
     uint32_t g_typing = 0u;             // the window whose text is to be shown whole; 0: none
     uint32_t g_step = 0u;               // window updates so far, 60 per second; the battle's own counters stop at its end
     uint32_t g_battle = 0u, g_loads = 0u;
+    uint32_t g_fightStep = 0u;          // the fight's own step count at the last window update
     uint32_t g_back = 0u, g_sp = 0u;    // of the update that runs: where it returns to; 0: its window calls are done
     float g_artePlace[2] = {320.0f, 340.0f}; // the other lines (Mystic Artes): centred just above the HP / TP row;
     bool g_arteFixed = true;                 // PS2X_BATTLE_SUBS_PLACE=x,y another place, =balloon over the speaker (tests)
     uint32_t g_toPlace = 0u;            // the window that gets g_place at the next step; 0: none
     float g_place[2] = {};              // its place: g_artePlace, or the victory talk's (bottom kept above the results' row)
     // After a fight: the results screen's own message bar starts at y 313 (pictures 12-19), so the victory
-    // talk's lowest line ends at y 302, centred; a second line grows upward (lines kTalkLine apart, place = middle).
-    constexpr float kTalkBottom = 302.0f, kTalkLine = 24.0f;
-    constexpr uint32_t kMenuOpen = 0x638A04u;                     // not 0 while a full-screen menu is up: the scene is not drawn (0x215910)
-    constexpr uint32_t kDraw = 0x2A1560u;                         // draws a window of the fixed-place kind
-    uint32_t g_middle = 0u;             // the number of the victory talk's window (in the middle); 0: none
+    // talk's lowest line ends at y 302, centred; a second line grows upward (place = middle).
+    constexpr float kTalkBottom = 302.0f;
+    // Text size in the game's 480 lines (16; the game's windows have 18). Its lines are size * 30 / 23 + 1
+    // apart (0x33B980): 21 here, 24 in the game's size.
+    uint32_t g_textSize = 16u;          // PS2X_BATTLE_SUBS_SIZE
+    float lineHeight() { return static_cast<float>(g_textSize * 30u / 23u + 1u); }
+    constexpr uint32_t kMenuOpen = TOA_A(0x638A04u);                     // not 0 while a full-screen menu is up: the scene is not drawn (0x215910)
+    constexpr uint32_t kDraw = TOA_A(0x2A1560u);                         // draws a window of the fixed-place kind
+    uint32_t g_middle = 0u;             // bit per caption window that is a victory talk (in the middle)
     PS2Runtime::RecompiledFunction g_draw = nullptr;
     // Style "plain" (default; PS2X_BATTLE_SUBS_STYLE=game keeps the game's window): a fixed-place caption is drawn without
     // its frame and name plate: the line turns dark and the name text object, drawn over it, carries a white copy of the
     // line 1 unit up-left (the game's text has no outline flag, and a second draw from the draw hook is not safe).
-    constexpr uint32_t kFrame = 0x2A16E0u;                        // draws the frame pieces (f12, window)
-    constexpr uint32_t kPlate = 0x2A2F40u;                        // (window): the name's plate, drawn when the window has a name
-    constexpr uint32_t kColour = 0x2ABCA0u;                       // (text object, RGBA; 0x80 = full)
+    constexpr uint32_t kFrame = TOA_A(0x2A16E0u);                        // draws the frame pieces (f12, window)
+    constexpr uint32_t kPlate = TOA_A(0x2A2F40u);                        // (window): the name's plate, drawn when the window has a name
+    constexpr uint32_t kColour = TOA_A(0x2ABCA0u);                       // (text object, RGBA; 0x80 = full)
     constexpr uint32_t kLineText = 0x460u;                        // window: the line's text object
     constexpr uint32_t kWhite = 0xFF808080u, kShade = 0xFF000000u;
     constexpr uint32_t kNameText = 0x3B0u;                        // window: the name's text object (drawn before the line)
     constexpr uint32_t kNamePlace = 0x5BCu;                       // window: x, y of the name (as kWindowPlace)
     constexpr uint32_t kNameSize = 0x5B4u, kLineSize = 0x5B8u;    // window: text sizes the init below builds with
-    constexpr uint32_t kInit = 0x2A3420u;                         // window init (window, 0, flags, name, text): builds both texts
+    constexpr uint32_t kInit = TOA_A(0x2A3420u);                         // window init (window, 0, flags, name, text): builds both texts
     uint32_t g_shadowName = 0u;         // the name string of a plain caption being opened: its text is the line (the white copy)
     uint32_t g_paintName = 0u;          // a plain caption window whose white copy (name text) is painted at the next step
     bool g_plain = true;
     uint32_t g_paint = 0u;              // a plain caption window whose line (the shadow) turns dark at the next step
     uint32_t g_fixed = 0u;              // bit per caption window (slot - kSlot) opened at a set place
+    constexpr uint32_t kOpenSteps = 0x5D8u, kCloseSteps = 0x5DCu; // window: length of its opening / closing (12 / 4)
+    bool g_fadeOn = true;
+    Fades g_fades;
+    uint32_t g_leaving = 0u;            // bit per caption window that fades out; it closes when nothing of it is seen
+    bool fades(uint32_t i) { return g_fadeOn && g_plain && (g_fixed >> i) & 1u; }
     PS2Runtime::RecompiledFunction g_frame = nullptr, g_plate = nullptr, g_init = nullptr;
     // In front of the characters (also after the battle): a caption's glyphs are 2D nodes of the first
     // layer of the 2D list (0x33F630 -> 0x363EF0 -> 0x3687D0); the later layers (Mystic Arte caster and light, effects)
@@ -126,12 +157,12 @@ namespace
     // entry of the battle's post-2D callback 0x67D310 (mode cb3, right after the whole list): the 2D list's render states,
     // the glyphs, then the callback. Guest calls are chained (each returns to 0x67D310's entry), never nested in a host
     // call. PS2X_BATTLE_SUBS_LATE=0: drawn in the 2D list as before.
-    constexpr uint32_t kPost = 0x67D310u, kPostEnd = 0x67D360u;
-    constexpr uint32_t kRenderState = 0x5E8C48u;                  // pointer to RW's RenderStateSet (state, value)
+    constexpr uint32_t kPost = TOA_A(0x67D310u), kPostEnd = TOA_A(0x67D360u);
+    constexpr uint32_t kRenderState = TOA_A(0x5E8C48u);                  // pointer to RW's RenderStateSet (state, value)
     constexpr uint32_t k2dStates[8][2] = {{7, 2}, {6, 0}, {8, 0}, {14, 0}, {10, 5}, {11, 6}, {9, 2}, {12, 1}}; // as 0x33F630
     uint32_t g_postAt = 0u;             // 1 + g_step at the last entry of 0x67D310; 0: not seen
     bool g_lateOn = true;
-    constexpr uint32_t kNodeDraw = 0x3687D0u;                    // draws one 2D node (a glyph of a text among them)
+    constexpr uint32_t kNodeDraw = TOA_A(0x3687D0u);                    // draws one 2D node (a glyph of a text among them)
     constexpr uint32_t kTextLine = 0x3B4u, kTextName = 0x464u;   // window: its line's / name's text object
     constexpr uint32_t kTextFirst = 4u, kGlyphNext = 0x184u;     // text object: its first glyph node; glyph: the next one
     std::vector<uint32_t> g_glyphs;     // the captions' glyph nodes held back from this frame's 2D list, in its order
@@ -141,14 +172,26 @@ namespace
     // of the node below the stack (the game's node is never written: a state saved mid-draw keeps it as it was; the
     // game does not lay the vertices out again each frame, probe 12-19).
     constexpr uint32_t kVerts = 0x40u, kVertStride = 0x40u, kNodeSize = 0x188u, kCopyBelow = 0x2000u;
+    // Each vertex: x, y first, red, green, blue, alpha as floats 0-255 at +0x20 (0x33EC00, both releases).
+    constexpr uint32_t kVertColour = 0x20u, kSystem = TOA_A(0x5D802Cu);
     struct Draw { uint32_t node; float dx, dy; };
     std::vector<Draw> g_draws;          // this chain's draws: the dark copies, then the other glyphs, in list order
     std::vector<std::pair<uint32_t, uint32_t>> g_shadeOf; // (dark glyph, its white glyph), sorted, made with g_mine
-    std::vector<uint32_t> g_mine;       // the captions' glyph nodes (sorted), made once per frame
+    struct Glyph
+    {
+        uint32_t node = 0u, window = 0u; // window: 0 / 1
+        bool dark = false;               // of the name text: the edge
+        bool operator<(const Glyph &o) const { return node < o.node; }
+    };
+    std::vector<Glyph> g_mine;          // the captions' glyph nodes (sorted), made once per frame
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    std::string g_shown[2];                           // the captions' texts, window by window
+    std::vector<std::pair<uint32_t, float>> g_shifts; // (glyph, how far right it is drawn), sorted, made with g_mine
+#endif
     uint32_t g_mineFrame = 0u;          // 1 + g_step of g_mine
     PS2Runtime::RecompiledFunction g_nodeDrawGame = nullptr;
     uint32_t g_post = 0u, g_postRa = 0u; // chain step at 0x67D310 (0: idle) and its caller's return address
-    constexpr uint32_t kPostCaller = 0x11A450u; // after the battle frame's call of the mode's cb3 (0x11A448, its only caller)
+    constexpr uint32_t kPostCaller = TOA_A(0x11A450u); // after the battle frame's call of the mode's cb3 (0x11A448, its only caller)
     uint32_t g_postArgs[4] = {};        // the callback's a0-a3, given back to it after the chain
     bool g_inLate = false;              // the chained glyph draw runs
     PS2Runtime::RecompiledFunction g_postDraw = nullptr;
@@ -161,6 +204,25 @@ namespace
         if (inRam(address, 4u))
             std::memcpy(&v, rdram + address, 4u);
         return v;
+    }
+
+    // What is on screen has to go: a caption fades first, any other window closes at once.
+    void leave(uint32_t bits)
+    {
+        for (uint32_t i = 0u; i < 2u; ++i)
+        {
+            if ((bits & (1u << i)) == 0u)
+                continue;
+            if (!fades(i))
+            {
+                g_close |= 1u << i;
+                continue;
+            }
+            if (g_log)
+                std::fprintf(stderr, "[subs] window %u fades out from %.2f at step %u\n", kSlot + i, g_fades.alpha(i, g_step), g_step - g_line.begin);
+            g_fades.leave(i, g_step);
+            g_leaving |= 1u << i, g_open &= ~(1u << i);
+        }
     }
 
     bool victory(uint32_t clip) { return afterFight(clip); }
@@ -239,7 +301,7 @@ namespace
                     g_line.on = true, g_line.clip = clip, g_line.actor = actor;
                     g_line.begin = g_step;
                     g_line.next = first, g_line.last = last;
-                    g_close |= g_open; // what is on screen belongs to the line before
+                    leave(g_open); // what is on screen belongs to the line before
                 }
                 if (g_log)
                     std::fprintf(stderr, "[subs] clip %u actor %x: %s\n", clip, actor, g_line.clip == clip ? "shown" : "dropped, another line is on");
@@ -248,7 +310,7 @@ namespace
             {
                 if (g_log)
                     std::fprintf(stderr, "[subs] clip %u cut off by %u\n", g_line.clip, clip);
-                g_line.on = false, g_close |= g_open;
+                g_line.on = false, leave(g_open);
             }
         }
         sub_002D96B0_0x2d96b0(rdram, ctx, runtime);
@@ -261,6 +323,11 @@ namespace
         rdram[at + n] = 0u;
     }
 
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    // The Japanese font's letters have their own widths too, but its space is 20 units wide (USA: 8). The text stays as it is;
+    // tighten() moves the letters when they are drawn.
+    std::string centred(const uint8_t *, std::string_view text) { return std::string(text); }
+#else
     // A character's width in the game's font (0x380FA0), in the font's own unit.
     float charWidth(const uint8_t *rdram, char ch)
     {
@@ -314,6 +381,7 @@ namespace
         return out;
     }
 
+#endif
     // The manager's window of a number, 0 without one: a tree of left, right, parent, number, window.
     uint32_t findWindow(const uint8_t *rdram, uint32_t manager, uint32_t slot)
     {
@@ -343,9 +411,10 @@ namespace
             if (g_close != 0u || g_battle != 0u)
                 g_line = {};
             g_loads = loads, g_battle = battle, g_open = 0u, g_typing = 0u, g_toPlace = 0u, g_middle = 0u, g_fixed = 0u,
-            g_paint = 0u, g_paintName = 0u, g_shadowName = 0u;
+            g_paint = 0u, g_paintName = 0u, g_shadowName = 0u, g_leaving = 0u;
+            g_fades.reset();
         }
-        if (!g_line.on && g_close == 0u && g_open == 0u)
+        if (!g_line.on && g_close == 0u && g_open == 0u && g_leaving == 0u)
             return false;
         const uint32_t manager = load32(rdram, battle + kManager);
         if (manager == 0u || !inRam(manager & 0x1FFFFFFFu, 0x50u))
@@ -353,6 +422,12 @@ namespace
 
         const uint32_t step = g_step;
         const Cue *cue = nullptr;
+        // Steps in which the caption can be read: not while the fight stands still (its menu; the windows' steps go on there)
+        // or a full-screen menu is up. After the fight its count stands still for good.
+        const uint32_t fightStep = load32(rdram, battle + kFightSteps);
+        if ((fightStep != g_fightStep || load32(rdram, battle + kPhase) != kFighting) && load32(rdram, kMenuOpen) == 0u)
+            ++g_line.seen;
+        g_fightStep = fightStep;
         if (g_line.on)
         {
             if (speaks(rdram, g_line.actor))
@@ -360,20 +435,30 @@ namespace
             if (g_line.quiet == 0u)
                 g_line.quiet = step;
             if (step - g_line.quiet > kLinger && (!g_line.shown || step - g_line.shownAt >= kShortest))
-                g_line.on = false, g_close |= g_open;
+                g_line.on = false, leave(g_open);
             else if (g_line.next < g_line.last &&
                      uint64_t(step - g_line.begin) * 1000u >= uint64_t(g_table.cues[g_line.next].start) * 60u)
                 cue = &g_table.cues[g_line.next];
+            else if (g_open != 0u && g_line.shown && overstays(g_line.seen, g_line.letters))
+            {
+                if (g_log)
+                    std::fprintf(stderr, "[subs] clip %u: its caption goes after %u steps, the voice goes on\n", g_line.clip, g_line.seen);
+                leave(g_open); // the line stays on until the voice ends: its rank counts, and its next caption still comes
+            }
         }
         if (cue)
-            g_close |= g_open;
+            leave(g_open);
+        for (uint32_t i = 0u; i < 2u; ++i)
+            if ((g_leaving >> i) & 1u && g_fades.gone(i, step))
+                g_leaving &= ~(1u << i), g_close |= 1u << i;
         const auto exists = [&](uint32_t slot)
         { return !leaf(rdram, ctx, runtime, &sub_002A6500_0x2a6500, kHas, kHasEnd, manager, slot) || GPR_U32(ctx, 2) != 0u; };
         for (uint32_t i = 0u; i < 2u; ++i)
         {
             if ((g_close & (1u << i)) == 0u)
                 continue;
-            g_close &= ~(1u << i), g_open &= ~(1u << i);
+            g_close &= ~(1u << i), g_open &= ~(1u << i), g_leaving &= ~(1u << i);
+            g_fades.closed(i);
             if (!exists(kSlot + i))
                 continue;
             SET_GPR_S32(ctx, 4, static_cast<int32_t>(manager));
@@ -395,6 +480,7 @@ namespace
                     std::fprintf(stderr, "[subs] window %u written at step %u\n", g_typing, step - g_line.begin);
                 if (g_plain && (g_fixed >> (g_typing - kSlot)) & 1u)
                     g_paint = g_typing;
+                g_fades.whole(g_typing - kSlot, step);
                 g_typing = 0u;
                 return false;
             }
@@ -436,7 +522,10 @@ namespace
             return false;
         const uint32_t slot = !exists(kSlot) ? kSlot : kSlot + 1u;
         if (slot != kSlot && exists(slot))
+        {
+            g_fades.room(step); // two lines are still going
             return false; // both still close: the next step looks again
+        }
         ++g_line.next;
 
         uint32_t actor = cue->member ? member(rdram, battle, cue->member) : g_line.actor;
@@ -448,6 +537,9 @@ namespace
             return false;
         const bool middle = victory(g_line.clip), fixed = middle || g_arteFixed;
         const std::string shown = fixed ? centred(rdram, cue->text) : cue->text;
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+        g_shown[slot - kSlot] = shown.substr(0u, kTextMax);
+#endif
         copyString(rdram, textAt, shown.data(), shown.size(), kTextMax);
         if (fixed && g_plain)
         {
@@ -465,7 +557,7 @@ namespace
                     ++n;
             copyString(rdram, nameAt, n != 0u ? reinterpret_cast<const char *>(rdram + from) : "", n, kNameMax);
         }
-        g_line.shown = true, g_line.shownAt = step;
+        g_line.shown = true, g_line.shownAt = step, g_line.seen = 0u, g_line.letters = static_cast<uint32_t>(cue->text.size());
         if (g_log)
             std::fprintf(stderr, "[subs] clip %u step %u: %s: %s\n", g_line.clip, step - g_line.begin,
                          reinterpret_cast<const char *>(rdram + nameAt), cue->text.c_str());
@@ -479,9 +571,10 @@ namespace
             {
                 const auto end = shown.begin() + static_cast<std::ptrdiff_t>(std::min<size_t>(shown.size(), kTextMax)); // as copyString keeps it
                 const float lines = 1.0f + static_cast<float>(std::count(shown.begin(), end, '\n'));
-                g_place[0] = 320.0f, g_place[1] = kTalkBottom - lines * kTalkLine / 2.0f;
+                g_place[0] = 320.0f, g_place[1] = kTalkBottom - lines * lineHeight() / 2.0f;
             }
-            g_middle = middle ? slot : 0u;
+            g_middle = middle ? g_middle | 1u << (slot - kSlot) : g_middle & ~(1u << (slot - kSlot));
+            g_fades.opened(slot - kSlot);
             SET_GPR_S32(ctx, 4, static_cast<int32_t>(manager));
             SET_GPR_U32(ctx, 5, slot);
             SET_GPR_U32(ctx, 6, 0u);
@@ -510,7 +603,7 @@ namespace
             return 0u;
         const uint32_t manager = load32(rdram, battle + kManager);
         for (uint32_t i = 0u; i < 2u; ++i)
-            if (((g_fixed >> i) & 1u || g_middle == kSlot + i) && findWindow(rdram, manager, kSlot + i) == window)
+            if (((g_fixed | g_middle) >> i) & 1u && findWindow(rdram, manager, kSlot + i) == window)
                 return kSlot + i;
         return 0u;
     }
@@ -526,7 +619,7 @@ namespace
         if (caption == 0u)
             return g_draw(rdram, ctx, runtime);
         const uint32_t back = GPR_U32(ctx, 31);
-        if (caption == g_middle && load32(rdram, kMenuOpen) != 0u)
+        if ((g_middle >> (caption - kSlot)) & 1u && load32(rdram, kMenuOpen) != 0u)
         {
             ctx->pc = back;
             return;
@@ -541,13 +634,14 @@ namespace
         g_draw(rdram, ctx, runtime);
     }
 
-    // A plain caption's white copy is its name text: built at the line's size.
+    // A plain caption's white copy is its name text: both are built at the captions' own size.
     void init(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t window = GPR_U32(ctx, 4) & 0x1FFFFFFFu;
         if (g_shadowName != 0u && ctx->pc == kInit && GPR_U32(ctx, 7) == g_shadowName && inRam(window, 0x5F0u))
         {
-            std::memcpy(rdram + window + kNameSize, rdram + window + kLineSize, 4u);
+            std::memcpy(rdram + window + kNameSize, &g_textSize, 4u);
+            std::memcpy(rdram + window + kLineSize, &g_textSize, 4u);
             g_shadowName = 0u;
         }
         g_init(rdram, ctx, runtime);
@@ -570,8 +664,9 @@ namespace
         (plate ? g_plate : g_frame)(rdram, ctx, runtime);
     }
 
-    // A moved duplicate of a glyph node below the stack pointer (as the strings, kScratch); 0: no room there.
-    uint32_t movedCopy(uint8_t *rdram, uint32_t sp, uint32_t node, float dx, float dy)
+    // A duplicate of a glyph node below the stack pointer (as the strings, kScratch), moved, and with a colour and alpha of
+    // its own when `glyph` is given; 0: no room there.
+    uint32_t copyOf(uint8_t *rdram, uint32_t sp, uint32_t node, float dx, float dy, const Glyph *glyph)
     {
         if ((sp >> 28) == 7u || (sp & 0x1FFFFFFFu) < kCopyBelow + kNodeSize || !inRam(node, kNodeSize))
             return 0u;
@@ -579,12 +674,26 @@ namespace
         if (!inRam(copy, kNodeSize) || (copy < node + kNodeSize && node < copy + kNodeSize)) // never over the node itself
             return 0u;
         std::memmove(rdram + copy, rdram + node, kNodeSize);
+        float rgba[4] = {};
+        if (glyph)
+        {
+            // As 0x2ABCA0 hands kWhite and kShade on: 0x80 is full with the flag at *0x5D802C + 0xF9, 0xFF without it.
+            const uint32_t system = load32(rdram, kSystem) & 0x1FFFFFFFu;
+            const float full = inRam(system, 0x100u) && (rdram[system + 0xF9u] & 2u) != 0u ? 128.0f : 255.0f;
+            const float alpha = g_fades.alpha(glyph->window, g_step);
+            if (!glyph->dark)
+                rgba[0] = rgba[1] = rgba[2] = full;
+            rgba[3] = 255.0f * (glyph->dark ? Fades::edge(alpha) : alpha);
+        }
         for (uint32_t v = 0u; v < 4u; ++v)
         {
+            const uint32_t at = copy + kVerts + v * kVertStride;
             float xy[2];
-            std::memcpy(xy, rdram + copy + kVerts + v * kVertStride, sizeof(xy));
+            std::memcpy(xy, rdram + at, sizeof(xy));
             xy[0] += dx, xy[1] += dy;
-            std::memcpy(rdram + copy + kVerts + v * kVertStride, xy, sizeof(xy));
+            std::memcpy(rdram + at, xy, sizeof(xy));
+            if (glyph)
+                std::memcpy(rdram + at + kVertColour, rgba, sizeof(rgba));
         }
         return copy;
     }
@@ -598,16 +707,83 @@ namespace
             g_draws.clear(), g_shadeOf.clear();
     }
 
+    // The game's main loop calls the fourth callback of the mode that runs, and only a battle sets it to 0x67D310. Outside a
+    // battle the window lists here are old: a letter or picture of a menu may have got the address of a caption's letter.
+    constexpr uint32_t kGame = TOA_A(0x5D7808u), kModeCallback = 0x3A8u;
+    bool inBattle(const uint8_t *rdram) { return load32(rdram, (load32(rdram, kGame) & 0x1FFFFFFFu) + kModeCallback) == kPost; }
+
     bool lateNow() { return g_lateOn && g_fixed != 0u && g_postAt != 0u && g_step + 1u - g_postAt <= 2u; }
 
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    // Where the letters of a caption go: the words as close as on the USA disc, every line in the middle of the caption. The game sets
+    // the lines to the left, and a space has no glyph. white / dark: the line's two texts, glyph for glyph.
+    void tighten(const uint8_t *rdram, std::string_view text, const std::vector<uint32_t> &white, const std::vector<uint32_t> &dark)
+    {
+        constexpr float kUnits = 512.0f / 22.5f, kExcess = 12.0f, kLast = 13.0f; // font units per glyph box, a space's too much, a line's last letter
+        const auto x = [&](uint32_t node, uint32_t vertex)
+        {
+            float v;
+            std::memcpy(&v, rdram + node + kVerts + vertex * kVertStride, 4u);
+            return v;
+        };
+        struct Row { size_t first = 0u, count = 0u; float width = 0.0f; };
+        std::vector<Row> rows(1u);
+        std::vector<float> pull(white.size());
+        size_t k = 0u, spaces = 0u;
+        for (const char c : text)
+        {
+            if (c == '\n')
+                rows.push_back({k}), spaces = 0u;
+            else if (c == ' ')
+                ++spaces;
+            else if (k < white.size())
+            {
+                pull[k] = static_cast<float>(spaces) * kExcess;
+                ++rows.back().count, ++k;
+            }
+            else
+                return; // not this text
+        }
+        if (k != white.size() || k == 0u)
+            return;
+        const float unit = (x(white[0], 2u) - x(white[0], 0u)) / kUnits, left = x(white[0], 0u);
+        if (!(unit > 0.0f && unit < 8.0f))
+            return;
+        float right = left;
+        for (Row &row : rows)
+            if (row.count != 0u)
+            {
+                const size_t last = row.first + row.count - 1u;
+                const float end = x(white[last], 0u) + kLast * unit;
+                right = std::max(right, end), row.width = end - pull[last] * unit - x(white[row.first], 0u);
+            }
+        for (const Row &row : rows)
+            for (size_t i = row.first; i < row.first + row.count; ++i)
+            {
+                const float dx = (left + right - row.width) / 2.0f - x(white[row.first], 0u) - pull[i] * unit;
+                g_shifts.emplace_back(white[i], dx);
+                if (dark.size() == white.size())
+                    g_shifts.emplace_back(dark[i], dx);
+            }
+    }
+    float shiftOf(uint32_t node)
+    {
+        const auto it = std::lower_bound(g_shifts.begin(), g_shifts.end(), std::make_pair(node, -1.0e9f));
+        return it != g_shifts.end() && it->first == node ? it->second : 0.0f;
+    }
+#endif
+
     // The glyph nodes of the fixed-place captions' texts (line and name, the white copy), for this frame.
-    const std::vector<uint32_t> &mine(const uint8_t *rdram)
+    const std::vector<Glyph> &mine(const uint8_t *rdram)
     {
         if (g_mineFrame == g_step + 1u)
             return g_mine;
         g_mineFrame = g_step + 1u; // per update step: never older than this frame's windows
         g_mine.clear();
         g_shadeOf.clear();
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+        g_shifts.clear();
+#endif
         const uint32_t battle = load32(rdram, kBattle) & 0x1FFFFFFFu;
         const uint32_t manager = battle != 0u && inRam(battle, 0x100u) ? load32(rdram, battle + kManager) : 0u;
         for (uint32_t i = 0u; i < 2u && manager != 0u; ++i)
@@ -624,7 +800,7 @@ namespace
                 uint32_t node = load32(rdram, text + kTextFirst) & 0x1FFFFFFFu;
                 for (uint32_t n = 0u; node != 0u && inRam(node, 0x1B0u) && n < 1024u; ++n)
                 {
-                    g_mine.push_back(node);
+                    g_mine.push_back({node, i, at == kTextName});
                     (at == kTextLine ? white : dark).push_back(node);
                     node = load32(rdram, node + kGlyphNext) & 0x1FFFFFFFu;
                 }
@@ -632,26 +808,63 @@ namespace
             if (g_plain && white.size() == dark.size()) // the dark copy is the same line: glyph for glyph
                 for (size_t k = 0u; k < dark.size(); ++k)
                     g_shadeOf.emplace_back(dark[k], white[k]);
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+            tighten(rdram, g_shown[i], white, dark);
+#endif
         }
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+        std::sort(g_shifts.begin(), g_shifts.end());
+#endif
         std::sort(g_mine.begin(), g_mine.end());
         std::sort(g_shadeOf.begin(), g_shadeOf.end());
         return g_mine;
+    }
+    // The caption's glyph this node is, or null.
+    const Glyph *glyphOf(const std::vector<Glyph> &set, uint32_t node)
+    {
+        const auto it = std::lower_bound(set.begin(), set.end(), Glyph{node});
+        return it != set.end() && it->node == node ? &*it : nullptr;
     }
 
     // 0x3687D0 in the 2D list: a caption's glyph is not drawn there but after the whole list (postDraw), in the same order.
     void nodeDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        if (ctx->pc == kNodeDraw)
-            dropOnLoad();
-        if (ctx->pc == kNodeDraw && !g_inLate && lateNow() && g_glyphs.size() < 2048u)
+        if (ctx->pc != kNodeDraw)
+            return g_nodeDrawGame(rdram, ctx, runtime);
+        if (!inBattle(rdram))
+        {
+            if (g_fixed != 0u || !g_mine.empty() || !g_glyphs.empty()) // the next battle starts without them
+                g_fixed = 0u, g_mine.clear(), g_shadeOf.clear(), g_mineFrame = 0u, g_glyphs.clear();
+            return g_nodeDrawGame(rdram, ctx, runtime);
+        }
+        dropOnLoad();
+        const bool late = lateNow();
+        if (!g_inLate && (late || (g_fadeOn && g_fixed != 0u)))
         {
             const uint32_t node = GPR_U32(ctx, 4) & 0x1FFFFFFFu;
-            const std::vector<uint32_t> &set = mine(rdram);
-            if (std::binary_search(set.begin(), set.end(), node))
+            if (const Glyph *glyph = glyphOf(mine(rdram), node))
             {
-                g_glyphs.push_back(node);
-                ctx->pc = GPR_U32(ctx, 31);
-                return;
+                const bool fading = fades(glyph->window);
+                if (fading && g_fades.alpha(glyph->window, g_step) <= 0.0f)
+                {
+                    ctx->pc = GPR_U32(ctx, 31); // nothing of it is seen
+                    return;
+                }
+                if (late && g_glyphs.size() < 2048u)
+                {
+                    g_glyphs.push_back(node);
+                    ctx->pc = GPR_U32(ctx, 31);
+                    return;
+                }
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+                if (const float dx = shiftOf(node); fading || dx != 0.0f)
+                    if (const uint32_t copy = copyOf(rdram, GPR_U32(ctx, 29), node, dx, 0.0f, fading ? glyph : nullptr))
+                        SET_GPR_U32(ctx, 4, copy);
+#else
+                if (fading)
+                    if (const uint32_t copy = copyOf(rdram, GPR_U32(ctx, 29), node, 0.0f, 0.0f, glyph))
+                        SET_GPR_U32(ctx, 4, copy);
+#endif
             }
         }
         g_nodeDrawGame(rdram, ctx, runtime);
@@ -712,8 +925,16 @@ namespace
         }
         if (step < 9u + n)
         {
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+            Draw d = g_draws[step - 9u];
+            d.dx += shiftOf(d.node);
+#else
             const Draw &d = g_draws[step - 9u];
-            const uint32_t node = d.dx != 0.0f || d.dy != 0.0f ? movedCopy(rdram, GPR_U32(ctx, 29), d.node, d.dx, d.dy) : d.node;
+#endif
+            const Glyph *glyph = glyphOf(g_mine, d.node);
+            if (glyph && !fades(glyph->window))
+                glyph = nullptr; // in the colours the game's node has
+            const uint32_t node = glyph || d.dx != 0.0f || d.dy != 0.0f ? copyOf(rdram, GPR_U32(ctx, 29), d.node, d.dx, d.dy, glyph) : d.node;
             if (node == 0u) // no room for the copy: that copy is left out, the next step comes back here
             {
                 ctx->pc = kPost;
@@ -754,6 +975,12 @@ namespace
             {
                 std::memcpy(rdram + window + kWindowPlace, g_place, sizeof(g_place));
                 std::memcpy(rdram + window + kWindowFrom, g_place, sizeof(g_place)); // its opening grows there, not from 320,240
+                if (fades(g_toPlace - kSlot)) // full size at once, and gone at once when it has faded out
+                {
+                    constexpr uint32_t kOneStep = 1u;
+                    std::memcpy(rdram + window + kOpenSteps, &kOneStep, 4u);
+                    std::memcpy(rdram + window + kCloseSteps, &kOneStep, 4u);
+                }
             }
             g_toPlace = 0u;
         }
@@ -847,8 +1074,18 @@ void install(PS2Runtime &runtime)
         else if (std::sscanf(place, "%f,%f", &xy[0], &xy[1]) == 2 && xy[0] >= 0.0f && xy[0] <= 640.0f && xy[1] >= 0.0f && xy[1] <= 480.0f)
             g_artePlace[0] = xy[0], g_artePlace[1] = xy[1];
     }
+    if (const char *size = std::getenv("PS2X_BATTLE_SUBS_SIZE"); size && std::atoi(size) >= 10 && std::atoi(size) <= 30)
+        g_textSize = static_cast<uint32_t>(std::atoi(size));
     if (const char *late = std::getenv("PS2X_BATTLE_SUBS_LATE"); late && std::strcmp(late, "0") == 0)
         g_lateOn = false;
+    if (const char *fade = std::getenv("PS2X_BATTLE_SUBS_FADE"); (fade && std::strcmp(fade, "0") == 0) || !g_plain)
+        g_fadeOn = false;
+    if (g_lateOn || g_fadeOn)
+    {
+        g_nodeDrawGame = runtime.lookupFunction(kNodeDraw);
+        if (!g_nodeDrawGame || g_nodeDrawGame == &nodeDraw || !runtime.replaceFunction(kNodeDraw, &nodeDraw))
+            g_lateOn = g_fadeOn = false;
+    }
     if (g_lateOn)
     {
         PS2Runtime::RecompiledFunction *post = btlSlot(kPost);
@@ -857,9 +1094,6 @@ void install(PS2Runtime &runtime)
         else
         {
             g_postDraw = *post;
-            g_nodeDrawGame = runtime.lookupFunction(kNodeDraw);
-            if (!g_nodeDrawGame || g_nodeDrawGame == &nodeDraw || !runtime.replaceFunction(kNodeDraw, &nodeDraw))
-                g_lateOn = false;
             for (uint32_t at = kPost; at < kPostEnd; at += 4u)
                 if (PS2Runtime::RecompiledFunction *entry = btlSlot(at); entry && *entry == g_postDraw)
                     *entry = &postDraw;

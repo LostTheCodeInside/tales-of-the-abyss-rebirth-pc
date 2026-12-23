@@ -2,6 +2,7 @@
 // The backend table behind ps2_host_backend.h (n3 S2): one function pointer per seam function. Internal to the host
 // backend files (ps2_host_backend.cpp, ps2_host_backend_raylib.cpp, ps2_host_backend_sdl3.cpp).
 #include "ps2_host_backend.h"
+#include "ps2_host_cursor.h"
 
 struct HostBackendOps
 {
@@ -34,6 +35,10 @@ struct HostBackendOps
     float (*mouseWheel)();
     void (*cursorEnable)();
     void (*cursorDisable)();
+    // The hidden pointer (ps2_host_cursor.h): the facts since the last call (focused and keep are the caller's), and
+    // the window's pointer shown or not.
+    HostCursorFacts (*cursorFacts)();
+    void (*cursorShow)(bool shown);
 
     void (*legacyUploadFrame)(HostLegacyTexture &tex, const uint8_t *rgba, uint32_t width, uint32_t height);
     void (*legacyUnloadTexture)(HostLegacyTexture &tex);

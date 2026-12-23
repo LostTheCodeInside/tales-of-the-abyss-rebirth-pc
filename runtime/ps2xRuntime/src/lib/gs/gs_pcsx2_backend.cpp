@@ -4,6 +4,8 @@
 #include "runtime/gs/gs_aspect.h"
 #include "runtime/ps2_movie_view.h"
 #include "runtime/ps2_display_options.h" // aspectCap (#24)
+#include "runtime/ps2_widescreen.h"
+#include "runtime/ps2_hold.h" // gameNow
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_fast_forward.h"
 #include "gif_interp.h" // src/render/interp (toa_interp): PS2X_FRAME_RATE=120
@@ -93,11 +95,13 @@ namespace
                    hz > 1.0f ? 1000.0 / static_cast<double>(hz) : 0.0);
     }
 
-    void movieAspect();
+    std::atomic<uint32_t> g_clientWidth{0u};
+    std::atomic<uint32_t> g_clientHeight{0u};
+    void movieView(const Pcsx2GsPrivRegs *regs);
 
     void timedVsync(const Pcsx2GsApi *api, const Pcsx2GsPrivRegs *regs)
     {
-        movieAspect();
+        movieView(regs);
         const auto start = std::chrono::steady_clock::now();
         api->vsync(regs);
         const auto end = std::chrono::steady_clock::now();
@@ -111,7 +115,10 @@ namespace
 
     const Pcsx2GsApi *g_api = nullptr;
     void(PS2X_PCSX2GS_CALL *g_setAspect)(uint32_t) = nullptr; // pcsx2gs_set_aspect, when the library has it
-    void(PS2X_PCSX2GS_CALL *g_setCustomAspect)(float) = nullptr; // pcsx2gs_set_custom_aspect (21:9 / 32:9), when the library has it
+    void(PS2X_PCSX2GS_CALL *g_setCustomAspect)(float) = nullptr; // pcsx2gs_set_custom_aspect (wider than 16:9), when the library has it
+    // pcsx2gs_set_crop / pcsx2gs_draws (a movie without the black bars in its frames), when the library has them
+    void(PS2X_PCSX2GS_CALL *g_setCrop)(uint32_t, uint32_t) = nullptr;
+    uint64_t(PS2X_PCSX2GS_CALL *g_draws)() = nullptr;
     uint64_t(PS2X_PCSX2GS_CALL *g_vramMb)() = nullptr;          // pcsx2gs_vram_mb, when the library has it
     // pcsx2gs_set_panel / pcsx2gs_present_again (the settings panel, overlay-1212), when the library has them
     void(PS2X_PCSX2GS_CALL *g_setPanel)(const uint8_t *, uint32_t, uint32_t, int32_t, int32_t, uint32_t) = nullptr;
@@ -125,8 +132,8 @@ namespace
         if (const char *aspect = std::getenv("PS2X_ASPECT"); aspect && *aspect)
         {
             const std::string value(aspect);
-            // 21:9 (= 64:27, as widescreen.h parseK) and 32:9: the wide view modes (widescreen-1212), a free ratio in PCSX2
-            const float custom = value == "21:9" ? 64.0f / 27.0f : value == "32:9" ? 32.0f / 9.0f : 0.0f;
+            // The wide view's modes other than 16:9 are a free ratio in PCSX2
+            const float custom = value == "16:9" ? 0.0f : ps2_widescreen::ratio(value);
             if (custom > 0.0f && g_setCustomAspect)
             {
                 g_setCustomAspect(custom);
@@ -152,22 +159,87 @@ namespace
         }
     }
 
-    // A movie's frame is a 4:3 picture whatever the aspect choice for the game (ps2_movie_view.h; the bars in the frame
-    // stay here: the library shows whole pictures). Not with stretch. GS thread, before a present.
-    void movieAspect()
+    // How many of the game's own pictures were shown so far: a flip after more draws than a movie frame, a clear and
+    // the library's own merges need (ps2_movie_view::Reader ends a stopped movie's rows there).
+    uint64_t gamePictures(const Pcsx2GsPrivRegs *regs)
     {
-        static const bool used = []
+        static uint64_t lastDraws = 0u, lastFb = 0u, pictures = 0u;
+        static bool drawn = false;
+        const uint64_t draws = g_draws();
+        const uint64_t fb = regs->regset1[(regs->regset1[0] & 1u) ? 7 : 9]; // DISPFB1 / DISPFB2
+        if (draws - lastDraws > 8u)
+            drawn = true;
+        if (fb != lastFb && drawn)
+        {
+            ++pictures;
+            drawn = false;
+        }
+        lastDraws = draws;
+        lastFb = fb;
+        return pictures;
+    }
+
+    // A movie (ps2_movie_view.h): only the rows of its frame that hold the picture (the library's own crop, which keeps
+    // the picture's shape), and 4:3 for the whole frame whatever the aspect choice for the game, but not with stretch.
+    // GS thread, before a present.
+    void movieView(const Pcsx2GsPrivRegs *regs)
+    {
+        static ps2_movie_view::Reader reader;
+        // The clock that stands still while the settings panel holds the game: a movie held for longer than a second keeps its rows.
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(ps2x::hold::gameNow().time_since_epoch()).count();
+        const uint64_t tick = static_cast<uint64_t>(ms) / 16u;
+        ps2_movie_view::Rows rows = reader.read(tick);
+        if (g_setCrop && g_draws)
+        {
+            // A stopped movie's last frame keeps its rows while the display has the size it had for the movie (512x448).
+            static uint64_t size[2] = {};
+            if (rows.count)
+            {
+                size[0] = regs->regset1[8]; // DISPLAY1, DISPLAY2
+                size[1] = regs->regset1[10];
+            }
+            const bool same = size[0] == regs->regset1[8] && size[1] == regs->regset1[10];
+            rows = reader.read(tick, same ? 512u : 0u, same ? ps2_movie_view::kFrameRows : 0u, gamePictures(regs));
+            const uint32_t top = rows.count ? rows.top : 0u;
+            const uint32_t bottom = rows.count && rows.top + rows.count < ps2_movie_view::kFrameRows ? ps2_movie_view::kFrameRows - rows.top - rows.count : 0u;
+            static uint32_t shownTop = 0u, shownBottom = 0u;
+            if (top != shownTop || bottom != shownBottom)
+            {
+                shownTop = top;
+                shownBottom = bottom;
+                g_setCrop(top, bottom);
+            }
+            // Stretch: the rows fill the window too (the library's crop alone keeps their shape in it).
+            static const bool stretch = []
+            {
+                const char *v = std::getenv("PS2X_ASPECT");
+                return v && std::strcmp(v, "stretch") == 0;
+            }();
+            static float filled = 0.0f;
+            const uint32_t w = g_clientWidth.load(std::memory_order_relaxed), h = g_clientHeight.load(std::memory_order_relaxed);
+            const float fill = stretch && g_setCustomAspect && top + bottom != 0u && w && h
+                                   ? static_cast<float>(w) / static_cast<float>(h) * static_cast<float>(rows.count) / static_cast<float>(ps2_movie_view::kFrameRows)
+                                   : 0.0f;
+            if (fill != filled)
+            {
+                filled = fill;
+                if (fill > 0.0f)
+                    g_setCustomAspect(fill);
+                else
+                    applyAspectEnv(false);
+            }
+        }
+        static const bool ownAspect = []
         {
             const char *v = std::getenv("PS2X_ASPECT");
             return v && *v && std::strcmp(v, "stretch") != 0 && std::strcmp(v, "4:3") != 0;
         }();
-        if (!used)
+        if (!ownAspect)
             return;
-        static ps2_movie_view::Reader reader;
-        static int shown = 0; // 0 the game's choice, 1 a movie (4:3), 2 a skit under a wider wide view (16:9, #24)
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        const bool movie = reader.read(static_cast<uint64_t>(ms) / 16u).count != 0u;
-        const int want = movie ? 1 : ps2_host_display::aspectCap() > 0.0f ? 2 : 0;
+        static int shown = 0; // 0 the game's choice, 1 a movie or the boot logos (4:3), 2 a skit under a wider wide view (16:9, #24)
+        const bool movie = rows.count != 0u;
+        const float cap = ps2_host_display::aspectCap();
+        const int want = movie || (cap > 0.0f && cap <= ps2_widescreen::kGameRatio) ? 1 : cap > 0.0f ? 2 : 0;
         if (want == shown)
             return;
         shown = want;
@@ -191,8 +263,6 @@ namespace
     Window g_child = 0;
 #endif
     std::atomic<uint64_t> g_presents{0u};
-    std::atomic<uint32_t> g_clientWidth{0u};
-    std::atomic<uint32_t> g_clientHeight{0u};
 
     std::filesystem::path exeDirectory() { return GSPcsx2Backend::ExeFolder(); }
 
@@ -492,6 +562,8 @@ bool GSPcsx2Backend::Requested()
         g_api = getApi ? getApi(PCSX2GS_API_VERSION) : nullptr;
         g_setAspect = reinterpret_cast<void(PS2X_PCSX2GS_CALL *)(uint32_t)>(symbol("pcsx2gs_set_aspect"));
         g_setCustomAspect = reinterpret_cast<void(PS2X_PCSX2GS_CALL *)(float)>(symbol("pcsx2gs_set_custom_aspect"));
+        g_setCrop = reinterpret_cast<void(PS2X_PCSX2GS_CALL *)(uint32_t, uint32_t)>(symbol("pcsx2gs_set_crop"));
+        g_draws = reinterpret_cast<uint64_t(PS2X_PCSX2GS_CALL *)()>(symbol("pcsx2gs_draws"));
         g_vramMb = reinterpret_cast<uint64_t(PS2X_PCSX2GS_CALL *)()>(symbol("pcsx2gs_vram_mb"));
         g_setPanel = reinterpret_cast<void(PS2X_PCSX2GS_CALL *)(const uint8_t *, uint32_t, uint32_t, int32_t, int32_t, uint32_t)>(
             symbol("pcsx2gs_set_panel"));

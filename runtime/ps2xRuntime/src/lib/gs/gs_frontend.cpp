@@ -206,6 +206,7 @@ namespace
         uint32_t loopsLeft = 0u; // loops not finished yet, including the partial one
         uint32_t regIndex = 0u;  // first register of the partial loop
         bool padOdd = false;     // REGLIST: the original tag had an odd register count (8-byte pad at its end)
+        float packedQ = 1.0f;    // PACKED: the Q of the last ST that no RGBAQ has taken yet
     };
     GifTagContinuation g_gifCont;
 
@@ -216,11 +217,11 @@ namespace
     }
 
     void saveGifContinuation(GifTagContinuation &cont, uint64_t tagLo, uint64_t tagHi, uint32_t loopsLeft, uint32_t regIndex,
-                             bool padOdd)
+                             bool padOdd, float packedQ)
     {
         if (!gifContinuationEnabled() || loopsLeft == 0u)
             return;
-        cont = {true, tagLo, tagHi, loopsLeft, regIndex, padOdd};
+        cont = {true, tagLo, tagHi, loopsLeft, regIndex, padOdd, packedQ};
     }
 
     // GS::setIsolated: the inner GS objects with their own continuation (every other GS shares g_gifCont).
@@ -810,7 +811,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
                 ++packets;
                 const bool contSame = contA.active == contB.active && contA.tagLo == contB.tagLo && contA.tagHi == contB.tagHi &&
                                       contA.loopsLeft == contB.loopsLeft && contA.regIndex == contB.regIndex &&
-                                      contA.padOdd == contB.padOdd;
+                                      contA.padOdd == contB.padOdd && std::memcmp(&contA.packedQ, &contB.packedQ, 4) == 0;
                 if (!same(a, b) || !contSame || backA->hash != backB->hash || backA->calls != backB->calls)
                 {
                     if (++differ <= 16u)
@@ -2063,6 +2064,9 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             regs.emplace_back(0x45u, m_dthe);
             regs.emplace_back(0x46u, m_colclamp);
             regs.emplace_back(0x49u, uint64_t{m_pabe});
+            uint32_t q; // RGBAQ: a tag with ST and XYZ alone takes its colour and Q from the last one
+            std::memcpy(&q, &m_curQ, 4);
+            regs.emplace_back(0x01u, uint64_t{m_curR} | (uint64_t{m_curG} << 8) | (uint64_t{m_curB} << 16) | (uint64_t{m_curA} << 24) | (uint64_t{q} << 32));
             for (const int i : {1, 0}) // context 2 first: context 1's TEX0 loads the CLUT last
             {
                 const GSContext &c = m_ctx[i];
@@ -2145,6 +2149,23 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
         }
     });
 
+    // white-1222: a PACKED ST sets S and T at once, its Q only with the next RGBAQ of the tag (1 at a tag's start), as on the GS. Tales of the Abyss sends the drops of its
+    // sprays as sprites ST RGBAQ XYZ ST XYZ: both corners have the first ST's Q, and the second ST's holds whatever was in VU memory.
+    float packedQ = 1.0f;
+    const auto writePacked = [&](uint8_t reg, uint64_t lo, uint64_t hi)
+    {
+        if (reg == 0x02u)
+        {
+            const float q = m_curQ;
+            writeRegisterPacked(reg, lo, hi);
+            packedQ = m_curQ;
+            m_curQ = q;
+            return;
+        }
+        writeRegisterPacked(reg, lo, hi);
+        if (reg == 0x01u)
+            m_curQ = packedQ;
+    };
     uint32_t offset = 0;
     while (offset + 16 <= sizeBytes)
     {
@@ -2161,6 +2182,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             nloop = gifCont.loopsLeft;
             startReg = gifCont.regIndex;
             regPadOdd = gifCont.padOdd;
+            packedQ = gifCont.packedQ;
             gifCont.active = false;
         }
         else
@@ -2168,7 +2190,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             tagLo = loadLE64(data + offset);
             tagHi = loadLE64(data + offset + 8);
             offset += 16;
-            m_curQ = 1.0f;
+            packedQ = 1.0f;
             nloop = static_cast<uint32_t>(tagLo & 0x7FFF);
         }
 
@@ -2268,6 +2290,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                                 m_curG = static_cast<uint8_t>((lo >> 32) & 0xFF);
                                 m_curB = static_cast<uint8_t>(hi & 0xFF);
                                 m_curA = static_cast<uint8_t>((hi >> 32) & 0xFF);
+                                m_curQ = packedQ;
                                 break;
                             case 0x02:
                             {
@@ -2276,9 +2299,9 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                                 const uint32_t qBits = static_cast<uint32_t>(hi & 0xFFFFFFFF);
                                 std::memcpy(&m_curS, &sBits, 4);
                                 std::memcpy(&m_curT, &tBits, 4);
-                                std::memcpy(&m_curQ, &qBits, 4);
-                                if (m_curQ == 0.0f)
-                                    m_curQ = 1.0f;
+                                std::memcpy(&packedQ, &qBits, 4);
+                                if (packedQ == 0.0f)
+                                    packedQ = 1.0f;
                                 break;
                             }
                             case 0x03:
@@ -2318,20 +2341,20 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         struct Snap
                         {
                             uint8_t r, g, b, a, fog;
-                            float q, s, t;
+                            float q, packedQ, s, t;
                             uint16_t u, v;
                             GSVertex queue[kMaxVerts];
                             int count, index;
                         };
                         auto take = [&](Snap &sn)
                         {
-                            sn = {m_curR, m_curG, m_curB, m_curA, m_curFog, m_curQ, m_curS, m_curT, m_curU, m_curV, {}, m_vtxCount, m_vtxIndex};
+                            sn = {m_curR, m_curG, m_curB, m_curA, m_curFog, m_curQ, packedQ, m_curS, m_curT, m_curU, m_curV, {}, m_vtxCount, m_vtxIndex};
                             std::copy(std::begin(m_vtxQueue), std::end(m_vtxQueue), std::begin(sn.queue));
                         };
                         auto put = [&](const Snap &sn)
                         {
                             m_curR = sn.r; m_curG = sn.g; m_curB = sn.b; m_curA = sn.a; m_curFog = sn.fog;
-                            m_curQ = sn.q; m_curS = sn.s; m_curT = sn.t; m_curU = sn.u; m_curV = sn.v;
+                            m_curQ = sn.q; packedQ = sn.packedQ; m_curS = sn.s; m_curT = sn.t; m_curU = sn.u; m_curV = sn.v;
                             std::copy(std::begin(sn.queue), std::end(sn.queue), std::begin(m_vtxQueue));
                             m_vtxCount = sn.count;
                             m_vtxIndex = sn.index;
@@ -2341,7 +2364,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         auto same = [&](const Snap &x, const Snap &y)
                         {
                             bool ok = x.r == y.r && x.g == y.g && x.b == y.b && x.a == y.a && x.fog == y.fog &&
-                                      bits(x.q) == bits(y.q) && bits(x.s) == bits(y.s) && bits(x.t) == bits(y.t) &&
+                                      bits(x.q) == bits(y.q) && bits(x.packedQ) == bits(y.packedQ) && bits(x.s) == bits(y.s) && bits(x.t) == bits(y.t) &&
                                       x.u == y.u && x.v == y.v && x.count == y.count && x.index == y.index;
                             for (int i = 0; i < kMaxVerts && ok; ++i)
                             {
@@ -2356,7 +2379,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         take(start);
                         for (uint32_t loop = 0, o = offset; loop < nloop; ++loop)
                             for (uint32_t r = 0; r < nreg; ++r, o += 16u)
-                                writeRegisterPacked(regs[r], loadLE64(data + o), loadLE64(data + o + 8));
+                                writePacked(regs[r], loadLE64(data + o), loadLE64(data + o + 8));
                         take(generic);
                         put(start);
                         runFast();
@@ -2405,7 +2428,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                     const uint8_t *q = data + offset;
                     for (uint32_t loop = 0; loop < nloop; ++loop)
                         for (uint32_t r = 0; r < nreg; ++r, q += 16)
-                            writeRegisterPacked(regs[r], loadLE64(q), loadLE64(q + 8));
+                            writePacked(regs[r], loadLE64(q), loadLE64(q + 8));
                     m_spanOn = false;
                     if (m_spanPrims)
                         m_backend->SubmitSpan(m_spanBatch.state, m_spanVerts.data(), m_spanPrims, m_spanBatch.vertexCount);
@@ -2420,7 +2443,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 {
                     if (offset + 16 > sizeBytes)
                     {
-                        saveGifContinuation(gifCont, tagLo, tagHi, nloop - loop, r, false);
+                        saveGifContinuation(gifCont, tagLo, tagHi, nloop - loop, r, false, packedQ);
                         if (m_rawGif)
                             iconRawGif(*m_backend, data, sizeBytes);
                         m_backend->Flush();
@@ -2439,7 +2462,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                             // Raw GIF back end: the rest waits as it is and the tag resumes from a continuation, so
                             // the back end receives the original byte stream (a re-tagged rest would not continue
                             // the tag it is in the middle of).
-                            gifCont = {true, tagLo, tagHi, nloop - loop, r, false};
+                            gifCont = {true, tagLo, tagHi, nloop - loop, r, false, packedQ};
                             bool releaseNow = false;
                             {
                                 std::lock_guard<std::mutex> stallLock(g_stallMutex);
@@ -2496,7 +2519,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                         return;
                     }
                     offset += 16;
-                    writeRegisterPacked(regs[r], lo, hi);
+                    writePacked(regs[r], lo, hi);
                 }
             }
         }
@@ -2508,7 +2531,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 {
                     if (offset + 8 > sizeBytes)
                     {
-                        saveGifContinuation(gifCont, tagLo, tagHi, nloop - loop, r, regPadOdd);
+                        saveGifContinuation(gifCont, tagLo, tagHi, nloop - loop, r, regPadOdd, packedQ);
                         if (m_rawGif)
                             iconRawGif(*m_backend, data, sizeBytes);
                         m_backend->Flush();
@@ -2527,7 +2550,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
             if (offset + imageBytes > sizeBytes)
             {
                 imageBytes = (sizeBytes - offset) & ~15u;
-                saveGifContinuation(gifCont, tagLo, tagHi, nloop - imageBytes / 16u, 0u, false);
+                saveGifContinuation(gifCont, tagLo, tagHi, nloop - imageBytes / 16u, 0u, false, packedQ);
             }
             processImageData(data + offset, imageBytes);
             offset += imageBytes;
@@ -2566,7 +2589,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
                                                 {
-        m_curQ = 1.0f;
+        float packedQ = 1.0f; // as in processGIFPacket
 
         recordGifTagDebugEventUnlocked(sizeBytes, tag.nloop, GIF_FMT_PACKED, tag.nreg);
 
@@ -2582,7 +2605,15 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
                 const uint64_t lo = loadLE64(data + offset);
                 const uint64_t hi = loadLE64(data + offset + 8u);
                 offset += 16u;
+                const float q = m_curQ;
                 writeRegisterPacked(tag.regs[r], lo, hi);
+                if (tag.regs[r] == 0x02u)
+                {
+                    packedQ = m_curQ;
+                    m_curQ = q;
+                }
+                else if (tag.regs[r] == 0x01u)
+                    m_curQ = packedQ;
             }
         }
 
@@ -3015,6 +3046,13 @@ void GS::latchDeclinedPresent()
 // EE thread, at the field's end (EeScheduler, before the game's vsync handlers): the place PCSX2's GS presents.
 void GS::selfPresentAtVblank()
 {
+    // The field count only grows, so no claim is ever past the field that ends here, except after a state load, which takes
+    // the count back: every present was then refused until it had grown past the last claim, and the window kept the old
+    // picture for as many fields as had passed since the state was saved. Here, every field: a main loop that still claims
+    // with the count from before the load is put right one field later.
+    if (m_privRegs && s_selfPresentClaim.load(std::memory_order_acquire) > m_privRegs->vsyncTick.load(std::memory_order_acquire) + 1u)
+        s_selfPresentClaim.store(0u, std::memory_order_release);
+
     // =wait (tests): the EE takes the lock and the present slot as the main loop would (Present waits for it), so
     // every field is presented in the GS queue's order, whatever the host's speed: the knob-off reference of h1_gate.
     const bool wait = presentAtVsyncWait();
@@ -3601,10 +3639,24 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
                 // run's vertex packet: the back end draws it with this front end's GS state now, and the front end does
                 // what a non-sprite draw does to its display source.
                 const uint32_t type = toa_lbgpu::realType(value);
-                if (toa_lbgpu::t_native && toa_lbgpu::isReal(value) && (type == toa_lbgpu::kRealBegin || type == toa_lbgpu::kRealPass))
+                const bool real = toa_lbgpu::isReal(value), drawKind = real && (type == toa_lbgpu::kRealBegin || type == toa_lbgpu::kRealPass);
+                if (toa_lbgpu::t_native && drawKind)
                 {
                     const GSPrimitiveBatch tpl = buildDrawBatch(0);
                     if (hook(value, &tpl))
+                        updatePreferredDisplaySourceForDraw(tpl);
+                }
+                else if (real && !toa_lbgpu::t_native && !m_rawGif && m_backend && !isolatedOf(this) &&
+                         toa_lbgpu::g_markBatches.load(std::memory_order_relaxed))
+                {
+                    // heavy-1222 (PS2X_LEVELB_AT60=1): the marker goes to the GS thread in order as a batch
+                    // (gs_levelb.h kMarkBatch), with this front end's GS state now for a begin / pass marker. The back end
+                    // takes a begin / pass as a draw (lbReal), so the display source follows it here.
+                    const GSPrimitiveBatch tpl = drawKind ? buildDrawBatch(0) : GSPrimitiveBatch{};
+                    GSPrimitiveBatch mark = tpl;
+                    toa_lbgpu::packMark(mark, value, drawKind);
+                    m_backend->Submit(mark);
+                    if (drawKind)
                         updatePreferredDisplaySourceForDraw(tpl);
                 }
                 else

@@ -16,6 +16,7 @@
 | [Material Icons](https://fonts.google.com/icons) (Google) | the launcher's icons, `launcher/ui/icons.svg` | Apache-2.0, `licenses/Material-Icons-APACHE-2.0.txt` |
 | [Roboto](https://github.com/googlefonts/roboto) (Google, Copyright 2015) | the in-game settings panel's text (a Latin subset built into toa, `src/overlay/roboto_ttf.h`) | Apache-2.0, `licenses/Roboto-APACHE-2.0.txt` |
 | [Noto Serif](https://github.com/notofonts/latin-greek-cyrillic) (Google, Copyright 2015) | the autosave notice's text (a Latin subset of Regular and Bold built into toa, `src/overlay/noto_serif_ttf.h`) | OFL-1.1, `licenses/NotoSerif-OFL.txt` |
+| [Noto Sans CJK JP, Noto Serif CJK JP](https://github.com/notofonts/noto-cjk) (Adobe / Google) | the Japanese side-quest names in the Port panel and its messages (a subset built into toa_jp, `src/overlay/noto_jp.h`) | OFL-1.1, `licenses/NotoCJK-OFL.txt` |
 | [Redump](http://redump.org/disc/3798/) | the reference hashes of the USA disc in `tools/disc.py` | - |
 | [decomp.me compiler builds](https://github.com/decompme/compilers) and [wibo](https://github.com/decompals/wibo) | test compiles that identified the game's compiler ([finding 002](findings/002-compiler.md)); not part of the build | - |
 

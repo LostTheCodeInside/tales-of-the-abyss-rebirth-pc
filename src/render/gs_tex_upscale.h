@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -69,14 +70,16 @@ namespace toa::render
     std::string texDiskCacheVersion();
 
     // The paced runner's budget (esrall-af-1202): each presented frame lets the network spend PS2X_NATIVE_TEX_PACE_MS GPU
-    // ms (default 1; 0: off, one submit a run as before), banked up to two frames' worth (a slice over the bank runs once
-    // the bank is full and leaves a debt the next frames pay). A late present (its interval over 1.5 x the median of the
+    // ms (default: what the GPU has left, tex_pace_rate.h; 0: off, one submit a run as before), banked up to two frames' worth (a slice over the bank runs once
+    // the bank is full and leaves a debt the next frames pay). A late present (its interval over 1.3 x the median of the
     // last 32 plus 1 ms) empties the bank and holds the network for 8 presents. With no present for 0.5 s (no game
     // window: the pre-bake, a pause without presents) slices run free. Called by the present thread after each present.
     void texUpscalePresented(double intervalMs);
     // The same from the Vulkan device's show thread (PS2X_FRAME_RATE_WARP_SHOWTHREAD): the interval between two of its real
     // vkQueuePresentKHR calls. While that thread runs, the presenter's own calls are hand-offs and do not feed the budget.
     void texUpscalePresentedShow(double intervalMs);
+    // texbudget-1222: a paced run asked for a slice in the last 2 s, the device times its submissions for it (vk_device.cpp timingNow).
+    bool texUpscaleWantsGpuTime();
     // Budget in ms per presented frame (0: the paced runner is off).
     double texUpscalePaceMs();
 
@@ -112,6 +115,7 @@ namespace toa::render
         // max(1, h >> i) of level 0's size, one after another; null: level 0 only.
         std::shared_ptr<const std::vector<uint32_t>> mips;
         uint8_t levels = 1;
+        bool flatAlpha = false; // afsamp-1222, with levels: every texel of the copy has the same alpha (weighting by it changes nothing)
     };
 
     // The mip levels of a `width` x `height` RGBA8 copy at `scale` texels per 1x texel, by an exact 2x2 box (rounded) from
@@ -188,6 +192,7 @@ namespace toa::render
             uint32_t width = 0, height = 0;
             uint8_t wrap = 0;
             std::vector<uint32_t> texels;
+            std::chrono::steady_clock::time_point asked{}; // texbudget-1222: how long the scene shows it without the network's copy
         };
         struct Urgent // the item picture: the network thread serves it before anything else, also between tiles
         {
@@ -218,6 +223,9 @@ namespace toa::render
         size_t m_aiBytes = 0;
         Urgent *m_urgent = nullptr;
         bool m_aiBusy = false, m_aiStarted = false, m_standIn = false;
+        std::chrono::steady_clock::time_point m_aiAsked{}; // of the job in work (m_aiBusy)
+        double m_waitSum = 0.0, m_waitMax = 0.0, m_waitLeft = 0.0; // seconds: of the copies handed over; the oldest texture still without one at the end
+        uint64_t m_waitDone = 0, m_waitOpen = 0;
         std::condition_variable m_aiWake, m_urgentDone;
         std::thread m_aiThread;
         uint64_t m_esrJobs = 0, m_esrRuled = 0, m_esrMemory = 0, m_esrDisk = 0, m_esrNet = 0, m_esrFailed = 0, m_esrDropped = 0;

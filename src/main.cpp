@@ -38,6 +38,12 @@
 #include "overlay/port_overlay.h"
 #include "cutscene_skip.h"
 #include "side_quests.h"
+#include "sq_map_marks.h"
+#include "skit_player.h"
+#include "extras_menu.h"
+#include "bgm_player.h"
+#include "log_page.h"
+#include "text_log.h"
 
 #include "ps2_runtime.h"
 #include "ps2_host_backend.h"
@@ -46,6 +52,7 @@
 #include "runtime/gs/present_stats.h"    // fps-cap-1214 P1: the present lines' refresh where the host gives none
 #if defined(PS2X_ENABLE_DEBUG_UI)
 #include "ps2_debug_panel.h"
+#include "ps2_host_cursor.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
 #if defined(TOA_HOST_UI)
 #include "host_ui.h"
@@ -78,6 +85,7 @@
 #include <system_error>
 // After ps2_runtime.h: display_auto.h includes <windows.h> on Windows, whose EXCEPTION_BREAKPOINT macro clashes with that header's enum.
 #include "display_auto.h"
+#include "tex_cache_size.h"
 #include "widescreen.h" // widescreen-1212 side tree
 #if defined(__APPLE__) && defined(__has_include)
 #if __has_include(<SDL3/SDL.h>)
@@ -347,7 +355,7 @@ namespace
         const bool vsyncFromEnvironment = environment("PS2X_PCSX2_VSYNC") != nullptr;
         setDefault("PS2X_PCSX2_VSYNC", get("Display", "Vsync"));               // 0 off, 1 FIFO, 2 mailbox
         setDefault("PS2X_ASPECT", get("Display", "Aspect"));                   // 4:3, 16:9, stretch
-        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 32:9 (widescreen-1212)
+        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 43:18, 32:9 (ps2_widescreen.h)
         // Towns, dungeons and the world map at 60 game ticks (field60): experimental, off by default since GitHub issue 25 (the
         // launcher's [Game] Field60 = 1 turns it on as PS2X_FIELD_60=2; the load guard goes back to 30 where the computer is too
         // slow). No key, 0 or anything else: off. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) does not
@@ -378,9 +386,9 @@ namespace
         const std::string hdIcons = get("Display", "NativeHdIcons");
         if (hdIcons == "0" || hdIcons == "1")
             setDefault("PS2X_NATIVE_HD_ICONS", hdIcons);
-        // AI texture cache size cap in MB (texcache-size-1203, launcher Settings; default 2048 in gs_tex_upscale.cpp): a whole
-        // number 1024..65536, anything else is left out (one log line). Read by the game and by --prebake-textures.
-        if (const std::string cacheMb = get("Display", "NativeTexCacheMB"); !cacheMb.empty())
+        // AI texture cache size cap in MB (texcache-size-1203, launcher Settings): a whole number 1024..65536; missing or "auto": by Scale and the
+        // drive's room (tex_cache_size.h, below); anything else is left out (one log line). Read by the game and by --prebake-textures.
+        if (const std::string cacheMb = get("Display", "NativeTexCacheMB"); !cacheMb.empty() && cacheMb != "auto")
         {
             const bool digits = cacheMb.size() <= 5 && cacheMb[0] != '0' && cacheMb.find_first_not_of("0123456789") == std::string::npos;
             if (digits && std::stoi(cacheMb) >= 1024 && std::stoi(cacheMb) <= 65536)
@@ -613,22 +621,45 @@ namespace
             // presents/s +13.9 with the VU thread 85 -> 54 % busy, sai_t00e +4.8 with 91 -> 34 %, 0 CPU check fails. Off at 60 and
             // below, and when COOKED60 other than 0 is in the environment; PS2X_LEVELB in the environment (0 or 1) = no default, but
             // with 1 the list still sets COOKED60=0 where it is unset. Level B itself starts in main() after this list
-            // (toa_lbgpu::start). macOS too (mac-k37).
+            // (toa_lbgpu::start). Only where level B is built in: a macOS build has none (src/render/vu1/CMakeLists.txt), so there the
+            // list's COOKED60=1 stays (measured on a Mac at 120, 2026-12-22: the same pictures, less work on the GS thread).
+#if defined(TOA_LEVELB)
             {
                 const int rateNow = rateDefault;
                 const char *levelbEnv = environment("PS2X_LEVELB");
                 const char *cookedEnv = environment("PS2X_FRAME_RATE_COOKED60");
                 const bool cookedOn = cookedEnv && std::atoi(cookedEnv) != 0;
+                // At 60 (heavy-1222): with field60 on by itself where the GPU has room (below); else by hand only (PS2X_LEVELB_AT60=1): it takes
+                // load off the CPU, but where the GPU is the limit (Engeve) the pictures come less evenly. Never next to a test output that needs every run (gs_levelb.h needsEveryRun).
+                const char *levelb60 = environment("PS2X_LEVELB_AT60");
                 if (levelbEnv)
                 {
                     std::fprintf(stderr, "[lbgpu] level B: set by the environment (PS2X_LEVELB=%s), no default\n", levelbEnv);
                     if (rateNow > 60 && std::string(levelbEnv) == "1")
                         setDefault("PS2X_FRAME_RATE_COOKED60", "0");
                 }
+                else if (rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0) && levelb60 && std::strcmp(levelb60, "1") == 0 && !toa_lbgpu::needsEveryRun())
+                {
+                    // heavy-1222: level B at 60. The cooked stream stays on; the markers go to the GS thread as batches
+                    // (gs_levelb.h kMarkBatch).
+                    setDefault("PS2X_LEVELB", "1");
+                    std::fprintf(stderr, "[lbgpu] level B: on at 60 fps (PS2X_LEVELB_AT60=1)\n");
+                }
+                else if (const char *f60 = environment("PS2X_FIELD_60");
+                         rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0) && (!levelb60 || !*levelb60 || std::strcmp(levelb60, "auto") == 0) && f60 &&
+                         (std::strcmp(f60, "1") == 0 || std::strcmp(f60, "2") == 0) && !toa_lbgpu::needsEveryRun())
+                {
+                    // tat302-1222: with field60 on, level B by itself where the GPU has room (field60.cpp levelBTick); PS2X_LEVELB_AT60=0: off.
+                    setDefault("PS2X_LEVELB_AT60", "auto");
+                    setDefault("PS2X_LEVELB", "1");
+                    std::fprintf(stderr, "[lbgpu] level B: by itself at 60 fps where the GPU has room (PS2X_LEVELB_AT60=auto)\n");
+                }
                 else if (rateNow <= 60)
                     std::fprintf(stderr, "[lbgpu] level B: default off at %d fps (on above 60)\n", rateNow);
                 else if (cookedOn)
                     std::fprintf(stderr, "[lbgpu] level B: off: PS2X_FRAME_RATE_COOKED60=%s set by the environment\n", cookedEnv);
+                else if (const char *output = toa_lbgpu::needsEveryRun())
+                    std::fprintf(stderr, "[lbgpu] level B: off: the output of %s needs every VU1 run\n", output);
                 else
                 {
                     setDefault("PS2X_LEVELB", "1");
@@ -636,6 +667,9 @@ namespace
                     std::fprintf(stderr, "[lbgpu] level B: default on at %d fps (PS2X_LEVELB=1, PS2X_FRAME_RATE_COOKED60=0)\n", rateNow);
                 }
             }
+#else
+            std::fprintf(stderr, "[lbgpu] level B: not in this build\n");
+#endif
             // engeve-un (2026-12-13, on the user's word): PS2X_FRAME_RATE_WARP_SHOW_UNSHOWN=1, a real frame whose warp window got no
             // show at all is shown in the next free slot instead of never reaching the screen (PC packet engeve-gate-1213, Engeve
             // with field60 forced: real frames/s 22.8 -> 51.0 at 144, 26.5 -> 51.9 at 120, 44.1 -> 51.2 at 240, present p99
@@ -761,15 +795,13 @@ namespace
         setDefault("PS2X_BUTTON_ICONS", get("Input", "ButtonIcons"));
         setDefault("PS2X_FAST_LOAD", get("Game", "FastLoad"));      // 0 off, log: with diagnostics; empty: on (since 2026-11-14)
         setDefault("PS2X_SKIP_INTRO", get("Game", "SkipIntro"));    // 1: logos, and the movie when a save exists
-#ifdef TOA_REGION_JP
-        setDefault("TOA_AUTOSAVE", "off"); // the card writer is USA code so far (src/autosave_title_jp.cpp)
-#endif
         setDefault("TOA_AUTOSAVE", get("Game", "Autosave"));        // on (empty) | off | log
         setDefault("TOA_TITLE_MENU", get("Game", "TitleMenu"));     // on (empty) | off
         setDefault("TOA_NGPLUS_GRADE", get("Game", "NewGamePlusGrade")); // Grade the New Game+ shop shows (empty: 10000)
         setDefault("PS2X_EXTRA_ARTES", get("Game", "ExtraArtes"));  // 1: a second page of artes, L1 in battle (issue 12); empty: off
         setDefault("PS2X_L2_SWITCH", get("Game", "L2Switch"));     // 1: L2 + D-pad left / right changes the character in battle (Moon Selector); empty: off
         setDefault("PS2X_SIDEQUEST_MARKERS", get("Game", "SideQuestMarkers")); // off | missable (empty) | all; toa_jp: always off
+        setDefault("PS2X_STORY_MARKER", get("Game", "StoryMarker")); // on (empty) | off: the main quest's star on the world map
         // Save format: one file per save (savedata/SLUS-21386, with save-NN.json) is the default since 2026-11-17.
         // [Game] SaveFormat = card keeps the card file memcards/Mcd001.ps2 (hidden option: no row in the launcher);
         // toasave is the same as no key. Anything else is the default. The environment still wins.
@@ -1026,6 +1058,18 @@ int main(int argc, char *argv[])
     {
         setDefault("PS2X_NATIVE_ESRGAN_WEIGHTS", (exeDir / "models" / "realesr-animevideov3.toaesr").string());
         setDefault("PS2X_NATIVE_TEX_CACHE", texCacheOff ? std::string("0") : texCache.string());
+        // The player has not chosen a size: the default for this Scale, if the drive has the room (the launcher's row shows the same).
+        const char *cacheDir = environment("PS2X_NATIVE_TEX_CACHE");
+        if (!environment("PS2X_NATIVE_TEX_CACHE_MB") && cacheDir && *cacheDir && std::string(cacheDir) != "0")
+        {
+            const char *scaleNow = environment("PS2X_GS_SCALE");
+            const int scale = scaleNow && *scaleNow ? std::atoi(scaleNow) : 1;
+            const toa::tex_cache_size::Room room = toa::tex_cache_size::roomOf(fs::path(cacheDir));
+            const uint32_t mb = toa::tex_cache_size::defaultMB(scale, room);
+            setDefault("PS2X_NATIVE_TEX_CACHE_MB", std::to_string(mb));
+            std::fprintf(stderr, "[display] texture cache: %u MB by default at Scale %d (holds %.1f GB, %.1f GB free on its drive%s)\n", mb, scale, room.held / 1073741824.0, room.free / 1073741824.0,
+                         room.known ? "" : ", not readable");
+        }
     }
 #if defined(TOA_LEVELB)
     toa_lbgpu::start(); // level B (PS2X_LEVELB): after the knob list above, before the game threads start
@@ -1233,6 +1277,8 @@ int main(int argc, char *argv[])
                 auto *panel = static_cast<PS2DebugPanel *>(userData);
                 panel->draw(rt);
                 GSPcsx2Backend::SetHostUiVisible(panel->isVisible());
+                if (panel->isVisible())
+                    hostCursorKeep();
             },
             [](PS2Runtime &, void *userData) { static_cast<PS2DebugPanel *>(userData)->shutdown(); },
             &debugPanel);
@@ -1279,7 +1325,8 @@ int main(int argc, char *argv[])
         toa::extra_artes::install(runtime);   // PS2X_EXTRA_ARTES=1: second arte / shortcut page (issue 12)
         toa::l2_switch::install(runtime);     // PS2X_L2_SWITCH=1: change the character with L2 + D-pad in battle
         toa::battle_subs::install(runtime);   // subtitles for victory talks and Mystic Arte lines (issues 11, 15)
-        toa::side_quests::install(runtime);   // side-quest toasts / area notes, the panel's Side quests tab (USA)
+        toa::side_quests::install(runtime);   // side-quest toasts / area notes, the panel's Side quests tab
+        toa::sq_map_marks::install(runtime);  // side-quest marks on the 2D world map
         toa::state_image::install(runtime); // a save state of another disc image is refused, not loaded
         {
             const char *autosave = std::getenv("TOA_AUTOSAVE");
@@ -1288,7 +1335,12 @@ int main(int argc, char *argv[])
         toa::autosave_card::install(runtime, paths.mcRoot.parent_path()); // the writer of those saves
         if (!toa::autosave_card::available())
             toa::overlay::dropAutosaveNotice(); // the notice would promise autosaves that this run cannot make
+        toa::skit_player::install(runtime); // replay of a seen skit (issue 11)
+        toa::bgm_player::install(runtime);
+        toa::extras_menu::install(runtime, paths.cdImage, dataDir); // the camp menu's Extras: skits to replay, music (issue 11)
+        toa::text_log::install(runtime);      // the last lines of the message windows (issue 11)
         toa::title_menu::install(runtime, paths.cdImage); // Continue, New Game+ and Load Game in the title menu
+        toa::log_page::install(runtime);      // the log as a menu page, also over a talk or a skit; after title_menu
         toa::skip_intro::install(runtime, paths.mcRoot.parent_path() / "Mcd001.ps2"); // SkipIntro=1
         if (const char *f60 = std::getenv("PS2X_FIELD_60"); f60 && (std::string_view(f60) == "1" || std::string_view(f60) == "2"))
         {

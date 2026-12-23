@@ -68,6 +68,13 @@ namespace toa::render
         static std::atomic<double> value{0.0};
         return value;
     }
+    // guard2-1222 (the device adds, the wrapper reads; two threads with PS2X_NATIVE_RENDER_THREAD=1): total ms the GS thread waited for room or an image in the show queue
+    // while the presenter only held a show back for its time (its own pacing). A wait on a present or acquire call is not in here.
+    inline std::atomic<double> &warpShowPaceWaitMs()
+    {
+        static std::atomic<double> value{0.0};
+        return value;
+    }
     inline double presentGridEnv(const char *name, double def, double hi)
     {
         const char *v = std::getenv(name);
@@ -175,6 +182,17 @@ namespace toa::render
         static std::vector<double> value;
         return value;
     }
+    // A stretch at 30 ticks: is the ring's newest picture one of this stretch, so that in-betweens may start from it? After a keep: `had` before it, `kept` its
+    // answer, `heldFlip`: the picture was an early flip's (gs_flip_hold.h). Such a flip brings no picture, so when nothing is kept for it nothing changes: false at the
+    // start of the stretch stays false, and inside it the ring's newest picture is still the one on the screen. A real picture that was not kept: false.
+    inline bool stretchHasPicture(bool had, bool kept, bool heldFlip) { return kept || (heldFlip && had); }
+    // guardpark-1222: the second in-between pictures shown while a map is at 30 ticks with the later window (PS2X_FIELD_60_PARK_LAG=1), all so far: written
+    // by the frame-rate wrapper (GS thread), read by the field60 guard, which leaves their GPU time out: 60 ticks do not need them.
+    inline std::atomic<uint64_t> &parkSecondShows()
+    {
+        static std::atomic<uint64_t> value{0};
+        return value;
+    }
     // blk60-1220: the game's mode word says battle (g_Game+0x3AC low 12 bits == 8); written once per field by the EE thread's field hook
     // (autosave.cpp tick), read by the frame-rate wrapper on the GS thread (a field late at most).
     inline std::atomic<bool> &gameInBattle()
@@ -191,6 +209,15 @@ namespace toa::render
         static std::atomic<bool> value{false};
         return value;
     }
+    // fell-1222: the stretch at 30 ticks began with a fall-back of the guard straight from 60 (field60.cpp, EE thread), so it lasts for seconds: the later window
+    // (gs_native_frame_rate.cpp ParkLag) starts at once. After a battle, a map entry or a talk it is false: there the field is often at 30 for a second only.
+    inline std::atomic<bool> &fieldFellTo30()
+    {
+        static std::atomic<bool> value{false};
+        return value;
+    }
+    // One game frame: `fell` = the answer before it, `was60` = the frame before ran in the field at 60, `field` / `at60` = this one, `guard` = the guard holds 30 (not a map entry waiting for its first step up).
+    inline bool fellTo30(bool fell, bool was60, bool field, bool at60, bool guard) { return field && !at60 && (fell || (was60 && guard)); }
     // blk60-1220: the frame-rate wrapper's last real frame had in-between slots (warp direct with in-betweens on, not the battle lock); set
     // by the wrapper, read by the device's default present queue cap (4 with in-betweens, 2 without).
     inline std::atomic<bool> &warpBetweensLive()

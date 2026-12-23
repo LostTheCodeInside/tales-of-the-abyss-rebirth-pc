@@ -5,7 +5,7 @@
 //
 //   render_proto <f.gsr> <out prefix> [--from N] [--to N] [--scale N] [--backend vulkan|d3d12] [--gpu NAME] [--debug]
 //                [--batches FIRST-LAST] [--textures DIR] [--fixed] [--no-blend-floor] [--sw-rounding]
-//                [--vu1 <f.v1t> --runs <runs.txt> [--vu1-snap | --vu1-float]]
+//                [--vu1 <f.v1t> --runs <runs.txt>]
 //
 // Writes <out>_native.png (at the scale), <out>_native1x.png (box-filtered to 1x), <out>_gs.png (the GS's frame
 // buffer at --to), <out>_start.png (at --from), <out>_diff.png (largest channel difference x4 at 1x) and <out>.json
@@ -15,8 +15,7 @@
 // writes every decoded texture, --no-blend-floor blends with the GPU's rounding in fixed mode (no floor emulation),
 // --sw-rounding truncates Gouraud colour and fog like the port's software GS (the reference) to check the rest exactly.
 // Level B: --vu1 with the same frame's PS2X_VU1_TRACE recording and a run list (vu1_layout.py plan) draws those VU1
-// runs from their VU memory instead of their primitives; positions snap to 1/16 pixel at 1x (--vu1-snap/--vu1-float
-// choose).
+// runs from their VU memory instead of their primitives.
 #include "../gs_memory.h"
 #include "../gs_renderer.h"
 
@@ -344,7 +343,7 @@ namespace
     {
         std::fprintf(stderr, "usage: render_proto <f.gsr> <out prefix> [--from N] [--to N] [--scale N] [--backend vulkan|d3d12] "
                              "[--gpu NAME] [--debug] [--batches FIRST-LAST] [--textures DIR] [--fixed] [--no-blend-floor] [--sw-rounding] "
-                             "[--vu1 <f.v1t> --runs <runs.txt> [--vu1-snap|--vu1-float]]\n");
+                             "[--vu1 <f.v1t> --runs <runs.txt>]\n");
     }
 }
 
@@ -364,7 +363,6 @@ int main(int argc, char **argv)
     size_t onlyFirst = 0, onlyLast = SIZE_MAX;
     bool blendFloor = true, exact = true, swRounding = false;
     const char *vu1Path = nullptr, *runsPath = nullptr;
-    int vu1Snap = -1; // -1: at 1x only
     std::string textureDir;
     for (int i = 3; i < argc; ++i)
     {
@@ -400,10 +398,6 @@ int main(int argc, char **argv)
             vu1Path = argv[++i];
         else if (a == "--runs" && hasValue)
             runsPath = argv[++i];
-        else if (a == "--vu1-snap")
-            vu1Snap = 1;
-        else if (a == "--vu1-float")
-            vu1Snap = 0;
         else
         {
             usage();
@@ -541,7 +535,6 @@ int main(int argc, char **argv)
     const uint32_t notEmulated = 0; // JSON field kept: the renderer keeps its targets coherent with every memory write
     size_t nextRun = 0;
     uint32_t passesDrawn = 0; // of the current level B run: bit 0 first pass, bit 1 second
-    const bool snap = vu1Snap < 0 ? scale == 1 : vu1Snap == 1;
     for (size_t i = first; i < last; ++i)
     {
         const Record &r = records[i];
@@ -568,7 +561,7 @@ int main(int argc, char **argv)
                 const uint32_t pass = run.kind == 2 && b.state.prim.ctxt ? 1u : 0u;
                 if (run.record < vuMemory.size() && !(passesDrawn & (1u << pass)) && (run.kind == 2 || index == run.first))
                 {
-                    renderer.submitVu1(vuMemory[run.record].data(), run.top, run.itop, run.kind, b, snap, pass == 1u);
+                    renderer.submitVu1(vuMemory[run.record].data(), run.top, run.itop, run.kind, b, pass == 1u);
                     passesDrawn |= 1u << pass;
                 }
                 break;
@@ -710,8 +703,8 @@ int main(int argc, char **argv)
         if (st.inexact[k])
             std::printf("  inexact: %s in %u draws\n", GSRenderer::inexactName(k), st.inexact[k]);
     if (vu1Path)
-        std::printf("level B: %u VU1 runs (%u triangles) drawn from VU memory%s, %u triangles through level A\n", st.vu1Runs,
-                    st.vu1Triangles, snap ? " (snapped to 1/16 pixel)" : " (float positions)", st.triangles);
+        std::printf("level B: %u VU1 runs (%u triangles) drawn from VU memory, %u triangles through level A\n", st.vu1Runs,
+                    st.vu1Triangles, st.triangles);
     const char *mode = renderer.exact() ? (swRounding ? "exact, software-GS rounding" : "exact")
                                         : (swRounding ? "fixed-function, software-GS rounding" : "fixed-function");
     const DeviceCounters dc = device->counters();

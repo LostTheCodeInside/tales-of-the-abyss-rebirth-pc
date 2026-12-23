@@ -26,6 +26,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_fps_bar.h"
 #include "ps2_host_backend.h"
+#include "ps2_host_cursor.h"
 #include "ps2_host_ui.h"
 #include "ps2_iop_host.h"
 #include "ps2_host_input.h"
@@ -567,6 +568,8 @@ namespace ps2_host_display
             }
             startGpuNs = gpuNs;
             startGpuNotes = gpuNotes;
+            if (fpsLog)
+                std::fprintf(stderr, "[fps-bar] text: %s\n", bar.c_str());
             text = bar;
             {
                 std::lock_guard<std::mutex> lock(ps2_host_display::overlayMutex);
@@ -2524,8 +2527,32 @@ void PS2Runtime::handleBreak(uint8_t *rdram, R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_BREAKPOINT);
 }
 
+// spr-fast-1222: the scratchpad is plain memory, so an aligned access to its main window (0x70000000-0x70003FFF) goes straight
+// to it. Everything else (the 0xF0000000 alias, unaligned addresses, registers, VU memory) takes the path below as before.
+// PS2X_SPR_FAST=0 turns it off (an A/B in one build).
+namespace ps2x
+{
+    extern std::atomic<bool> g_completedDmacPending; // ps2_memory.cpp
+}
+
+namespace
+{
+    bool g_sprFast = true; // set in run() before the game thread starts
+
+    template <typename T>
+    PS2_FORCEINLINE uint8_t *sprFast(PS2Memory &memory, uint32_t vaddr)
+    {
+        const uint32_t offset = vaddr - PS2_SCRATCHPAD_BASE;
+        if (offset < PS2_SCRATCHPAD_SIZE && (offset & (sizeof(T) - 1u)) == 0u && g_sprFast)
+            return memory.getScratchpad() + offset;
+        return nullptr;
+    }
+}
+
 void PS2Runtime::drainCompletedDmacHandlers(uint8_t *rdram)
 {
+    if (g_sprFast && !ps2x::g_completedDmacPending.load(std::memory_order_acquire))
+        return; // nothing finished: no lock, no vector (every guest word store comes here)
     for (uint32_t cause : m_memory.consumeCompletedDmacCauses())
     {
         ps2_syscalls::dispatchDmacHandlersForCause(rdram, this, cause);
@@ -3058,6 +3085,12 @@ uint32_t PS2Runtime::reserveAsyncCallbackStack(uint32_t size, uint32_t alignment
 
 uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *spr = sprFast<uint8_t>(m_memory, vaddr)) [[likely]]
+    {
+        uint8_t value;
+        std::memcpy(&value, spr, sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read8(vaddr);
@@ -3071,6 +3104,12 @@ uint8_t PS2Runtime::Load8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *spr = sprFast<uint16_t>(m_memory, vaddr)) [[likely]]
+    {
+        uint16_t value;
+        std::memcpy(&value, spr, sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read16(vaddr);
@@ -3084,6 +3123,12 @@ uint16_t PS2Runtime::Load16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *spr = sprFast<uint32_t>(m_memory, vaddr)) [[likely]]
+    {
+        uint32_t value;
+        std::memcpy(&value, spr, sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read32(vaddr);
@@ -3097,6 +3142,12 @@ uint32_t PS2Runtime::Load32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *spr = sprFast<uint64_t>(m_memory, vaddr)) [[likely]]
+    {
+        uint64_t value;
+        std::memcpy(&value, spr, sizeof(value));
+        return value;
+    }
     try
     {
         return m_memory.read64(vaddr);
@@ -3110,6 +3161,8 @@ uint64_t PS2Runtime::Load64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 
 __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 {
+    if (const uint8_t *spr = sprFast<__m128i>(m_memory, vaddr & ~0xFu)) [[likely]]
+        return _mm_loadu_si128(reinterpret_cast<const __m128i *>(spr));
     try
     {
         return m_memory.read128(vaddr & ~0xFu);
@@ -3124,6 +3177,11 @@ __m128i PS2Runtime::Load128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr)
 void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 1u, value, 0u, "WRITE8", ctx);
+    if (uint8_t *spr = sprFast<uint8_t>(m_memory, vaddr)) [[likely]]
+    {
+        std::memcpy(spr, &value, sizeof(value));
+        return;
+    }
     try
     {
         m_memory.write8(vaddr, value);
@@ -3137,6 +3195,11 @@ void PS2Runtime::Store8(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint8
 void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint16_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 2u, value, 0u, "WRITE16", ctx);
+    if (uint8_t *spr = sprFast<uint16_t>(m_memory, vaddr)) [[likely]]
+    {
+        std::memcpy(spr, &value, sizeof(value));
+        return;
+    }
     try
     {
         m_memory.write16(vaddr, value);
@@ -3150,6 +3213,12 @@ void PS2Runtime::Store16(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint32_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 4u, value, 0u, "WRITE32", ctx);
+    if (uint8_t *spr = sprFast<uint32_t>(m_memory, vaddr)) [[likely]]
+    {
+        std::memcpy(spr, &value, sizeof(value));
+        drainCompletedDmacHandlers(rdram); // as after every word store
+        return;
+    }
     try
     {
         m_memory.write32(vaddr, value);
@@ -3164,6 +3233,11 @@ void PS2Runtime::Store32(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint
 void PS2Runtime::Store64(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, uint64_t value)
 {
     ps2TraceGuestWrite(rdram, vaddr, 8u, value, 0u, "WRITE64", ctx);
+    if (uint8_t *spr = sprFast<uint64_t>(m_memory, vaddr)) [[likely]]
+    {
+        std::memcpy(spr, &value, sizeof(value));
+        return;
+    }
     try
     {
         m_memory.write64(vaddr, value);
@@ -3179,6 +3253,11 @@ void PS2Runtime::Store128(uint8_t *rdram, R5900Context *ctx, uint32_t vaddr, __m
     alignas(16) uint64_t _parts[2];
     _mm_storeu_si128(reinterpret_cast<__m128i *>(_parts), value);
     ps2TraceGuestWrite(rdram, vaddr & ~0xFu, 16u, _parts[0], _parts[1], "WRITE128", ctx);
+    if (uint8_t *spr = sprFast<__m128i>(m_memory, vaddr & ~0xFu)) [[likely]]
+    {
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(spr), value);
+        return;
+    }
     try
     {
         m_memory.write128(vaddr & ~0xFu, value);
@@ -3453,6 +3532,9 @@ void PS2Runtime::run()
     {
         const char *fastPath = std::getenv("PS2X_EE_DISPATCH_FASTPATH");
         g_ps2xEeDispatchFastPath = !(fastPath && *fastPath == '0');
+        const char *spr = std::getenv("PS2X_SPR_FAST");
+        g_sprFast = !(spr && *spr == '0');
+        std::fprintf(stderr, "[ee] scratchpad: direct path %s (PS2X_SPR_FAST)\n", g_sprFast ? "on" : "off");
     }
     m_cpuContext.r[4] = _mm_setzero_si128();
     m_cpuContext.r[5] = _mm_setzero_si128();
@@ -3546,11 +3628,13 @@ void PS2Runtime::run()
     uint32_t lastHashHeight = 0u;
     bool hadHash = false;
     ps2_host_display::FpsOverlay fpsOverlay;
+    bool panelOpen = false; // the settings panel, as of the last host frame
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         if (hostWindowMinimized())
         {
             hostWindowPollEvents();
+            hostCursorTick(false);
             ps2_host_input::sample();
             if (hostWindowShouldClose())
             {
@@ -3769,6 +3853,9 @@ void PS2Runtime::run()
             lastSource = source;
             lastSwap = now;
         }
+        // The pointer hides after three seconds without the mouse, never while the settings panel, the in-game menu or
+        // the debug panel (hostCursorKeep) is open.
+        hostCursorTick(panelOpen || ps2x::menu::isOpen());
 #if !defined(PLATFORM_VITA)
         if (m_debugUiInitCallback && !hostUiFrame && hostKeyPressed(HostKey::F1) &&
             (hostKeyDown(HostKey::LeftShift) || hostKeyDown(HostKey::RightShift)))
@@ -3801,6 +3888,7 @@ void PS2Runtime::run()
         // overlay-1212: the in-game settings panel (F1, or SELECT + START held); while it is up the game is held and the
         // keys below that act on the game wait.
         const ps2x::hold::PanelResult panel = ps2x::hold::panelFrame(fpsOverlay.visible);
+        panelOpen = panel.open;
         if (panel.fps >= 0 && fpsOverlay.visible != (panel.fps != 0))
         {
             fpsOverlay.visible = panel.fps != 0;
@@ -3814,6 +3902,8 @@ void PS2Runtime::run()
             ps2x::savestate::requestQuickSave();
         if (!panel.open && hostKeyPressed(HostKey::F9))
             ps2x::savestate::requestQuickLoad();
+        if (!panel.open && hostKeyPressed(HostKey::F6))
+            ps2x::hold::logKeyPresses.fetch_add(1u, std::memory_order_relaxed);
         if (hostKeyPressed(HostKey::F3))
             fpsOverlay.visible = !fpsOverlay.visible;
         if (!panel.open && hostKeyPressed(HostKey::F8))
@@ -3861,6 +3951,7 @@ void PS2Runtime::run()
         }
     }
 
+    hostCursorRelease(); // the game's threads may take a moment to end, with the window still there
     requestStop();
     if (gameThread.joinable())
     {

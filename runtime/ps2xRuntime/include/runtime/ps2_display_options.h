@@ -7,7 +7,7 @@ namespace ps2_host_display
 {
     void setAspect(float aspect);
     float aspect();
-    // An upper bound for aspect() while > 0 (#24: skits at 16:9 under a wider wide view), 0 = none. aspectCap() for the
+    // An upper bound for aspect() while > 0 (skits at 16:9 under a wider wide view, the boot logos at 4:3), 0 = none. aspectCap() for the
     // presenters that keep their own ratio (the PCSX2 GS library).
     void setAspectCap(float cap);
     float aspectCap();

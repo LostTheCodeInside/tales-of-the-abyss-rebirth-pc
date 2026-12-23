@@ -159,7 +159,8 @@ namespace toa::render
 #ifdef _WIN32
         HANDLE h = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        m_lockRefused = h == INVALID_HANDLE_VALUE;
+        if (m_lockRefused)
             return false;
         OVERLAPPED at{};
         if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &at))
@@ -171,7 +172,8 @@ namespace toa::render
         m_writeLock = reinterpret_cast<intptr_t>(h);
 #else
         const int fd = ::open(file.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0)
+        m_lockRefused = fd < 0;
+        if (m_lockRefused)
             return false;
         if (::flock(fd, LOCK_EX | LOCK_NB) != 0)
         {
@@ -203,6 +205,12 @@ namespace toa::render
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return takeWriter(false);
+    }
+
+    bool TexDiskCache::refusesWriting()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_writeLock == -1 && m_lockRefused;
     }
 
     void TexDiskCache::releaseWriter()
@@ -277,8 +285,54 @@ namespace toa::render
                 scanPack(it->path());
         }
         recount();
+        if (writes)
+            unpinOverShare();
         if (writes && m_stats.bytes > m_cap)
             evict();
+    }
+
+    void TexDiskCache::unpinOverShare()
+    {
+        // A cache made before the share, or a lowered cap. Nothing is removed here: past the cap evict() takes them like the other runtime packs.
+        if (m_stats.pinnedBytes <= m_cap / 100u * kPinnedOverPercent)
+            return;
+        std::vector<size_t> order;
+        for (size_t i = 0; i < m_packs.size(); ++i)
+            if (!m_packs[i].dead && m_packs[i].pinned)
+                order.push_back(i);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return m_packs[a].touched < m_packs[b].touched; });
+        uint64_t files = 0, bytes = 0;
+        for (size_t i : order)
+        {
+            if (m_stats.pinnedBytes <= pinnedCap())
+                break;
+            if (!unpinPack(i))
+                continue; // in use by another process: tried again at the next start
+            ++files;
+            bytes += allocated(m_packs[i]);
+            recount();
+        }
+        if (files)
+            std::fprintf(stderr, "[tex-upscale] esrgan disk cache: %llu files (%llu MB) of prepared textures may be removed again: together they took more than %llu %% of the cap\n",
+                         static_cast<unsigned long long>(files), static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(kPinnedPercent));
+    }
+
+    bool TexDiskCache::unpinPack(size_t pack)
+    {
+        Pack &p = m_packs[pack];
+        for (auto &[name, w] : m_writers)
+            if (w.file && w.pack == pack)
+                closeWriter(w);
+        std::string name = p.path.filename().string();
+        name[0] = 'r';
+        const fs::path to = p.path.parent_path() / name;
+        std::error_code ec;
+        fs::rename(p.path, to, ec);
+        if (ec)
+            return false;
+        p.path = to;
+        p.pinned = false;
+        return true;
     }
 
     void TexDiskCache::scanPack(const fs::path &file)
@@ -579,18 +633,8 @@ namespace toa::render
             Pack &p = m_packs[i];
             if (p.dead || !p.pinned || p.scale == scale)
                 continue;
-            for (auto &[name, w] : m_writers)
-                if (w.file && w.pack == i)
-                    closeWriter(w);
-            std::string name = p.path.filename().string();
-            name[0] = 'r';
-            const fs::path to = p.path.parent_path() / name;
-            std::error_code ec;
-            fs::rename(p.path, to, ec);
-            if (ec)
+            if (!unpinPack(i))
                 continue; // in use by another process: tried again next time
-            p.path = to;
-            p.pinned = false;
             for (const auto &[key, at] : m_index)
                 moved += at.pack == i ? 1u : 0u;
         }

@@ -26,7 +26,7 @@ namespace
     constexpr int kFirstPic = 3, kLastPic = 12;
     constexpr uint32_t kPicBytes = 0x1070u;     // header 0x30 + 4 bit 256x32 + 16 colour CLUT
     constexpr size_t kPicsAt = 0x43520u;        // picture 3 in the retail file (after the logo and copyright lines)
-    // SHA-256 of pictures 3-12 (0x43520-0x4D980) of the USA S_TOA_LOGO.TM2 (TO7ROOT.CVM, 317,824 bytes).
+    // SHA-256 of pictures 3-12 (0x43520-0x4D980) of S_TOA_LOGO.TM2 on both USA and JP discs (TO7ROOT.CVM, 317,824 bytes).
     constexpr const char *kPicsSha = "041329a8fc2dcbe3e6850df227e1069b091e87f0e9d59f2c549f346956865073";
 
     using Px = std::pair<int, int>; // (x, y)

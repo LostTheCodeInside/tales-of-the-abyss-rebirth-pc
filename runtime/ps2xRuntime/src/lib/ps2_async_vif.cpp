@@ -1,3 +1,4 @@
+#include "runtime/vu_load.h"
 #include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ee_scheduler.h"
@@ -40,6 +41,7 @@ extern "C"
     __declspec(dllimport) int WINAPI DuplicateHandle(HANDLE, HANDLE, HANDLE, HANDLE *, unsigned long, int, unsigned long);
     __declspec(dllimport) int WINAPI CloseHandle(HANDLE);
     __declspec(dllimport) int WINAPI GetThreadTimes(HANDLE, Ps2xFileTime *, Ps2xFileTime *, Ps2xFileTime *, Ps2xFileTime *);
+    __declspec(dllimport) int WINAPI QueryThreadCycleTime(HANDLE, unsigned long long *);
 }
 #endif
 
@@ -567,6 +569,22 @@ namespace ps2x::asyncvif
             }
         }
 
+        // tat302-1222: the VU thread after each job (runtime/vu_load.h)
+        void noteVuLoad(std::chrono::steady_clock::duration job)
+        {
+            ps2x::vuload::busyNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(job).count()), std::memory_order_relaxed);
+            ps2x::vuload::cycles.store(s_vu1Completed.load(std::memory_order_relaxed), std::memory_order_relaxed);
+#if defined(_WIN32)
+            unsigned long long used = 0u;
+            if (QueryThreadCycleTime(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-2)), &used)) // -2: the calling thread
+                ps2x::vuload::cpu.store(static_cast<int64_t>(used), std::memory_order_relaxed);
+#else
+            timespec ts{};
+            if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+                ps2x::vuload::cpu.store(static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec, std::memory_order_relaxed);
+#endif
+        }
+
         void run(Worker &worker)
         {
             ThreadNaming::SetCurrentThreadName("VUThread");
@@ -655,6 +673,7 @@ namespace ps2x::asyncvif
                 { const char *v = std::getenv("PS2X_MTVU_TEST_VU_SLOW"); return v ? std::atof(v) : 0.0; }();
                 if (slow > 1.0)
                     std::this_thread::sleep_for(std::chrono::duration_cast<Clock::duration>((Clock::now() - jobStart) * (slow - 1.0)));
+                noteVuLoad(Clock::now() - jobStart);
                 publishGif(worker.gif);
                 traceEvent('E');
                 {
@@ -1253,6 +1272,7 @@ namespace ps2x::asyncvif
             const auto waited = std::chrono::steady_clock::now() - start;
             const double ms = 1e-3 * static_cast<double>(std::chrono::duration_cast<std::chrono::microseconds>(waited).count());
             ++window.waits;
+            ps2x::vuload::settleNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(waited).count()), std::memory_order_relaxed);
             window.sumMs += ms;
             window.worstMs = std::max(window.worstMs, ms);
             if (waitStatsEnabled())

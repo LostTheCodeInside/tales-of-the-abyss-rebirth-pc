@@ -4,6 +4,14 @@
 (commit `0a1c016`, its `thirdparty/` folder) on 2026-10-31. The rest of this file is the Urban Reign port's; "this project"
 in it means that port.
 
+**Changed by this port since then** (GPL-3.0 section 5a), date of the last change:
+- `pcsx2/common/Assertions.cpp`, `pcsx2/pcsx2/GS/Renderers/Common/GSRenderer.cpp`, `.../DX11/GSDevice11.cpp` and `.h`:
+  2026-11-13 (`PS2X_GS_ROBUST`, recovery from a failed present or a lost device).
+- `pcsx2-gs/`: `compat/Bridge.cpp` 2026-12-23 (new exports `pcsx2gs_set_crop` and `pcsx2gs_draws`: movies without the black
+  bars in their frames), `compat/HostStubs.cpp` and `compat/pcsx2gs_host.h` 2026-12-18, `CMakeLists.txt` 2026-12-05,
+  `resources/README.md` and `test/GSTestX11.cpp` 2026-11-29, `compat/pcsx2gs_robust.h` 2026-11-13, `compat/PngLoader.inl`
+  2026-11-10.
+
 | folder | what | from | license |
 |---|---|---|---|
 | `pcsx2/` | PCSX2's GS (hardware renderer), `common/` and the libraries they use (fmt, imgui, cpuinfo, D3D12MA, xbyak, fast_float, WIL, xxhash) | [PCSX2/pcsx2](https://github.com/PCSX2/pcsx2) commit `2954ebe` (2026-10-11) | GPL-3.0 (`pcsx2/COPYING.GPLv3`); each library's license is in its folder |

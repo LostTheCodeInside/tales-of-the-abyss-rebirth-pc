@@ -57,6 +57,15 @@ cmake -S . -B build -DTOA_OPTIMIZE_MAX_KB=0
 build.bat
 ```
 
+A build made on Windows has no native renderer unless you give it a shader compiler: unpack a release of
+[DirectXShaderCompiler](https://github.com/microsoft/DirectXShaderCompiler/releases) and configure once with its
+`dxc.exe`. The copy in the Windows SDK cannot write the Vulkan shaders.
+
+```
+cmake -S . -B build -DTOA_DXC=C:\path\to\dxc\bin\x64\dxc.exe
+build.bat
+```
+
 ### The Japanese release
 
 The Japanese disc (SLPS-25586) builds to its own program, `toa_jp`, in its own folders: `disc-jp`, `build-jp` and

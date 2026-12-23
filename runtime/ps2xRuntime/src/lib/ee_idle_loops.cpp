@@ -44,6 +44,14 @@ namespace ps2x::ee_idle
             0x24100001u, TOA_A(0x8F829018u), 0x10400003u, 0x0200202Du, 0x0040F809u, 0x0240282Du, 0x1600FFF1u, 0x3C100001u,
         };
 
+        // Where one of the loop's own loads reads: its offset from $gp, the low half of its word. The offsets differ between
+        // the releases (the ones above are the USA's), and the words are compared with the game's code before any use.
+        constexpr uint32_t gpOffset(size_t word)
+        {
+            return static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(kKickLoopWords[word] & 0xFFFFu)));
+        }
+        constexpr uint32_t kQueueRead = gpOffset(0), kQueueWrite = gpOffset(2), kBusyCount = gpOffset(5), kHook = gpOffset(7);
+
         uint32_t read32(const uint8_t *rdram, uint32_t address)
         {
             uint32_t value = 0u;
@@ -148,9 +156,9 @@ namespace ps2x::ee_idle
         if (!g_stats.codeMatches)
             return;
         const uint32_t gp = GPR_U32(ctx, 28);
-        const bool queue = read32(rdram, gp - 0x5AE8u) != read32(rdram, gp - 0x5AE4u);
-        const bool count = read8(rdram, gp - 0x5AF0u) != 0u;
-        const bool hook = read32(rdram, gp - 0x6FE8u) != 0u;
+        const bool queue = read32(rdram, gp + kQueueRead) != read32(rdram, gp + kQueueWrite);
+        const bool count = read8(rdram, gp + kBusyCount) != 0u;
+        const bool hook = read32(rdram, gp + kHook) != 0u;
         if (!queue && !count)
             return; // the loop ends at its next test
         ++g_stats.checkpoints;

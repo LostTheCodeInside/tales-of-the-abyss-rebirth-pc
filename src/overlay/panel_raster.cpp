@@ -14,6 +14,9 @@
 
 #include "noto_serif_ttf.h"
 #include "roboto_ttf.h"
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+#include "noto_jp.h"
+#endif
 
 #define STBTT_STATIC
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -150,6 +153,30 @@ const Font &serifBold() {
     static const Font f = makeFont(kNotoSerifBoldTtf, 1.0);
     return f;
 }
+
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+// The Japanese names' characters for the panel (sans) and the messages (serif): no Latin, so no cap height.
+Font makeJpFont(const unsigned char *data, double lift) {
+    Font r;
+    for (int i = 0; i < 256; ++i)
+        r.lut[i] = uint8_t(std::lround(255.0 * std::pow(i / 255.0, lift)));
+    if (!stbtt_InitFont(&r.info, data, 0))
+        return r;
+    r.unitsPerEm = ttUSHORT(r.info.data + r.info.head + 18);
+    r.ok = r.unitsPerEm > 0;
+    return r;
+}
+
+const Font &sansJp() {
+    static const Font f = makeJpFont(kNotoSansJp, 0.8);
+    return f;
+}
+
+const Font &serifJp() {
+    static const Font f = makeJpFont(kNotoSerifJp, 1.0);
+    return f;
+}
+#endif
 
 // UTF-8 to code points; malformed bytes become '?'.
 std::vector<uint32_t> decode(const std::string &s) {
@@ -358,7 +385,43 @@ struct TextStyle {
 
 const Font &faceOf(const TextStyle &st) { return st.face ? *st.face : font(); }
 
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+constexpr int kJpFaceId = 4; // added to the Latin face's id
+struct TextRun {
+    std::vector<uint32_t> cps;
+    TextStyle st;
+};
+// Text with characters only the Japanese font has, cut into runs of one font each (same size, same baseline); empty for
+// all other text.
+std::vector<TextRun> fontRuns(const std::vector<uint32_t> &cps, const TextStyle &st) {
+    const Font &latin = faceOf(st), &jp = st.faceId == 0 ? sansJp() : serifJp();
+    const auto needsJp = [&](uint32_t cp) {
+        return !stbtt_FindGlyphIndex(&latin.info, int(cp)) && stbtt_FindGlyphIndex(&jp.info, int(cp));
+    };
+    std::vector<TextRun> runs;
+    if (st.faceId >= kJpFaceId || !jp.ok || std::none_of(cps.begin(), cps.end(), needsJp))
+        return runs;
+    for (const uint32_t cp : cps) {
+        TextStyle face = st;
+        if (needsJp(cp))
+            face.face = &jp, face.faceId += kJpFaceId;
+        if (runs.empty() || runs.back().st.faceId != face.faceId)
+            runs.push_back({{}, face});
+        runs.back().cps.push_back(cp);
+    }
+    return runs;
+}
+#endif
+
 float textWidth(const std::vector<uint32_t> &cps, TextStyle st) {
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    if (const std::vector<TextRun> runs = fontRuns(cps, st); !runs.empty()) {
+        float width = st.tracking * float(runs.size() - 1);
+        for (const TextRun &run : runs)
+            width += textWidth(run.cps, run.st);
+        return width;
+    }
+#endif
     const Font &f = faceOf(st);
     float scale = st.size / float(f.unitsPerEm), pen = 0;
     int prev = 0;
@@ -400,6 +463,13 @@ const Glyph &glyph(Canvas &cv, const Font &f, int faceId, int g, float size, int
 
 // Draws at pen x, baseline y (rounded to whole pixels); returns the end x.
 float drawText(Canvas &cv, float x, float baseline, const std::vector<uint32_t> &cps, TextStyle st, Rgb c) {
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    if (const std::vector<TextRun> runs = fontRuns(cps, st); !runs.empty()) {
+        for (const TextRun &run : runs)
+            x = drawText(cv, x, baseline, run.cps, run.st, c);
+        return x;
+    }
+#endif
     const Font &f = faceOf(st);
     float scale = st.size / float(f.unitsPerEm), pen = x;
     int by = int(std::lround(baseline)), prev = 0;
@@ -451,7 +521,7 @@ std::vector<uint32_t> fitText(const std::string &s, TextStyle &st, float maxW, f
     float factor = std::max(minFactor, maxW / w);
     st.size *= factor;
     st.tracking *= factor;
-    if (textWidth(cps, st) <= maxW)
+    if (textWidth(cps, st) <= maxW + 0.5f) // shrunk to just maxW: rounding must not cut it
         return cps;
     while (!cps.empty()) {
         cps.pop_back();
@@ -1155,7 +1225,7 @@ float skipPillWidth(float s) {
 } // namespace
 
 namespace {
-// The side-quest cards (mockup C, user OK 12-19): the boot notice's look (parchment with its grain, brown / gold double
+// The side-quest cards (mockup C): the boot notice's look (parchment with its grain, brown / gold double
 // frame, corner diamonds with dotted ends, Noto Serif) as a small card sized to its text. Toast 56 from the top-left
 // corner, 150 high; last chance = rust title + a thin rust bar inside the frame; note 112 from the top, centred.
 // Units: 1080p.
@@ -1235,11 +1305,16 @@ int panelListRowsFit(const PanelModel &head, float bottom) {
 bool panelCovers(const std::string &utf8) {
     if (!font().ok || !serif().ok || !serifBold().ok)
         return false;
-    for (const uint32_t cp : decode(utf8))
+    for (const uint32_t cp : decode(utf8)) {
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+        if (sansJp().ok && serifJp().ok && stbtt_FindGlyphIndex(&sansJp().info, int(cp)) && stbtt_FindGlyphIndex(&serifJp().info, int(cp)))
+            continue;
+#endif
         if (cp == '?' ? false
                       : !stbtt_FindGlyphIndex(&font().info, int(cp)) || !stbtt_FindGlyphIndex(&serif().info, int(cp)) ||
                             !stbtt_FindGlyphIndex(&serifBold().info, int(cp)))
             return false;
+    }
     return true;
 }
 

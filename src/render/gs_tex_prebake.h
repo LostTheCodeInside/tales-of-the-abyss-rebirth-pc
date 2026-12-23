@@ -50,7 +50,7 @@ namespace toa::render
         std::string iso;      // the game's disc image (UTF-8): the textures are read from its CVMs
         std::string cache;    // the disk cache folder (the game's PS2X_NATIVE_TEX_CACHE)
         std::string weights;  // the network (.toaesr)
-        uint64_t capBytes = 2048ull << 20u; // the cache's cap: pinned files stop there
+        uint64_t capBytes = 2048ull << 20u; // the cache's cap: pinned files stop at TexDiskCache::kPinnedPercent of it
         uint32_t scale = 2u;  // the store's scale: the play Scale, 2..4
         // --background: the launcher closed and the bake goes on alone (Windows: a tray icon). It pauses while the game
         // runs or the machine is on battery (the network's GPU memory freed) and resumes after, instead of ending.

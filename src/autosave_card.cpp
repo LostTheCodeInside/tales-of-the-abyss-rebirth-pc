@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <initializer_list>
@@ -1276,6 +1277,25 @@ namespace
     constexpr uint32_t kGlyphNext = 0x184u, kGlyphChar = 0x188u, kTextFirstGlyph = 0x4u;
     constexpr char kRowMark[] = "50 Auto";
     Handler g_text = nullptr, g_digits = nullptr;
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    // The Japanese font's letters fill their 10 x 12 cell down to its lower edge, where the row's play time begins. The
+    // word's letters get a lower cell with the same upper edge, so that they end clear of it; the row's own digits keep the
+    // game's size.
+    constexpr uint32_t kPlaceEntry = TOA_A(0x346560u), kRowPlaceRa = TOA_A(0x383FB0u); // puts a text at its place
+    constexpr uint32_t kGlyphHeight = 0x154u, kGlyphY = 0x174u; // the cell's height, and its middle within the text
+    constexpr float kRowHeight = 12.0f, kRowWordHeight = 10.5f;
+    Handler g_place = nullptr;
+#endif
+
+    // The glyph of digit `d`. The USA game keeps one byte per glyph, the Japanese game the full-width Shift-JIS pair.
+    bool glyphIs(uint32_t glyph, char d)
+    {
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+        return rd8(glyph + kGlyphChar) == 0x82u && rd8(glyph + kGlyphChar + 1u) == uint8_t(0x4F + (d - '0'));
+#else
+        return rd8(glyph + kGlyphChar) == uint8_t(d);
+#endif
+    }
 
     bool textIs(uint32_t at, std::string_view text)
     {
@@ -1448,8 +1468,8 @@ namespace
                 wrf(vertex + 0x14u, sb < 0 ? 0.0f : 1.0f);
                 wrf(vertex + 0x20u, 128.0f), wrf(vertex + 0x24u, 128.0f), wrf(vertex + 0x28u, 128.0f), wrf(vertex + 0x2Cu, alpha);
             }
-        // The texture raster render state (RwRenderStateSet keeps it at gp - 0x5AC0) is put back after the draw.
-        const uint32_t bound = rd32(GPR_U32((&at), 28) - 0x5AC0u);
+        // The texture raster render state (RwRenderStateSet keeps it at gp - 0x5AC0, USA) is put back after the draw.
+        const uint32_t bound = rd32(GPR_U32((&at), 28) - TOA_A(0x5AC0u));
         if (guestCall(rdram, at, runtime, rd32(kRenderStateSet), {1u, g_stamp}, sp) != 0u) // else: no stamp this pass
             guestCall(rdram, at, runtime, rd32(kIm2DPrimitive), {4u, verts, 4u}, sp);
         guestCall(rdram, at, runtime, rd32(kRenderStateSet), {1u, bound}, sp);
@@ -1569,7 +1589,7 @@ namespace
         // The glyphs are a list in text order: the call ends after "50", the rest is put back afterwards.
         const uint32_t first = rd32(object + kTextFirstGlyph);
         const uint32_t second = inRam(first, kGlyphChar + 1u) ? rd32(first + kGlyphNext) : 0u;
-        if (!inRam(second, kGlyphChar + 1u) || rd8(first + kGlyphChar) != '5' || rd8(second + kGlyphChar) != '0')
+        if (!inRam(second, kGlyphChar + 1u) || !glyphIs(first, '5') || !glyphIs(second, '0'))
             return g_digits(rdram, ctx, runtime);
         struct PutBack
         {
@@ -1579,6 +1599,30 @@ namespace
         wr32(second + kGlyphNext, 0u);
         g_digits(rdram, ctx, runtime);
     }
+
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    // The row's call right after its glyphs got their size (that function hands over to the scheduler half way, so nothing
+    // can be added at its end). Only "50 Auto" has glyphs after the number 50: any other row ends there.
+    void placeHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t object = GPR_U32(ctx, 5);
+        if (ctx->pc == kPlaceEntry && GPR_U32(ctx, 31) == kRowPlaceRa && inRam(object, kTextFirstGlyph + 4u)) [[unlikely]]
+        {
+            const uint32_t first = rd32(object + kTextFirstGlyph);
+            const uint32_t second = inRam(first, kGlyphChar + 2u) ? rd32(first + kGlyphNext) : 0u;
+            if (inRam(second, kGlyphChar + 2u) && glyphIs(first, '5') && glyphIs(second, '0'))
+            {
+                uint32_t glyph = rd32(second + kGlyphNext);
+                for (size_t n = 0; n < sizeof kRowMark && inRam(glyph, kGlyphChar + 2u); ++n, glyph = rd32(glyph + kGlyphNext))
+                {
+                    wr32(glyph + kGlyphHeight, std::bit_cast<uint32_t>(kRowWordHeight));
+                    wr32(glyph + kGlyphY, std::bit_cast<uint32_t>(rdf(glyph + kGlyphY) - (kRowHeight - kRowWordHeight) / 2.0f));
+                }
+            }
+        }
+        g_place(rdram, ctx, runtime);
+    }
+#endif
 }
 
 void install(PS2Runtime &runtime, const std::filesystem::path &memcards)
@@ -1630,6 +1674,10 @@ void install(PS2Runtime &runtime, const std::filesystem::path &memcards)
     if ((g_text = runtime.lookupFunction(kTextEntry)) != nullptr && (g_digits = runtime.lookupFunction(kDigitsEntry)) != nullptr &&
         runtime.replaceFunction(kTextEntry, &textHandler) && runtime.replaceFunction(kDigitsEntry, &digitsHandler))
         std::fprintf(stderr, "[autosave-card] the Save and Load lists show No. 50 as \"50 Auto\" while it holds the autosave\n");
+#if defined(TOA_REGION_JP) && TOA_REGION_JP
+    if ((g_place = runtime.lookupFunction(kPlaceEntry)) != nullptr)
+        runtime.replaceFunction(kPlaceEntry, &placeHandler);
+#endif
     if ((g_group = runtime.lookupFunction(kGroupEntry)) != nullptr && runtime.replaceFunction(kGroupEntry, &groupHandler))
         std::fprintf(stderr, "[autosave-card] the Load list marks No. 50 with an AUTO stamp while it holds the autosave\n");
     toa::save_commit::setBackground(&handOver);

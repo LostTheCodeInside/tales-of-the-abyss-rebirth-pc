@@ -39,6 +39,15 @@ if ($exeHex.IndexOf([BitConverter]::ToString($pub), [StringComparison]::Ordinal)
     throw "$Bin\toa_launcher.exe was not built with the key in launcher\release_key.inc: rebuild it"
 }
 
+# the updater compares the version compiled into the launcher: a build that skipped cmake can keep an older one
+$launcher = Get-Item (Join-Path $Bin "toa_launcher.exe")
+$stamp = $launcher.VersionInfo.FileVersion
+$number = $Version -replace '[-+].*$', ''
+$body = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($launcher.FullName))
+if ($stamp -ne $number -or $body.IndexOf("`0$number`0", [StringComparison]::Ordinal) -lt 0) {
+    throw "$Bin\toa_launcher.exe is stamped $stamp, not ${number}: run cmake on its build folder and rebuild it"
+}
+
 # no build machine folder in the programs (pdb paths come from /pdbaltpath:%_PDB%, toolchain-clang-cl.cmake)
 foreach ($b in $binFiles) {
     $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $Bin $b)))

@@ -6,6 +6,7 @@
 #include "runtime/ps2_fast_forward.h"
 #include "runtime/ps2_pnach.h"
 #include "GuestKernelMemory.h"
+#include "host_vsync_rules.h"
 #include "ps2x/iop/iop_subsystem.h"
 
 // Defined in ps2_memory.cpp: latches bits in INTC_STAT (W1C register).
@@ -18,6 +19,7 @@ const std::atomic<uint32_t> *ps2xGsSignalSerialAddress() noexcept;
 const std::atomic<uint32_t> *ps2xGsFinishSerialAddress() noexcept;
 // host_vsync.cpp: the host display's last vblank and refresh period.
 bool ps2xHostVsync(std::chrono::steady_clock::time_point &lastVblank, std::chrono::nanoseconds &period) noexcept;
+uint32_t ps2xHostVsyncMode(double &hz, bool &exact) noexcept;
 
 namespace
 {
@@ -74,7 +76,9 @@ namespace
     // present 1-3 ms after it raced that pickup (~5 images/s held twice and ~5 never shown); at 6-8 ms each image is
     // shown exactly once (tools/present_stats.py).
     // PS2X_VSYNC_LOCK_STATS=1 logs the phase error every ~5 s.
-    std::chrono::steady_clock::time_point lockToHostVsync(std::chrono::steady_clock::time_point target) noexcept
+    // Never on a variable refresh display, whose vblanks follow our presents (host_vsync_rules.h). onTime: the field before this one
+    // came at its scheduled time.
+    std::chrono::steady_clock::time_point lockToHostVsync(std::chrono::steady_clock::time_point target, bool onTime) noexcept
     {
         static int s_lock = -1;
         static bool s_stats = false;
@@ -91,25 +95,39 @@ namespace
         std::chrono::nanoseconds period{};
         if (!ps2xHostVsync(lastVblank, period))
             return target;
-        constexpr int64_t kEmulatedFieldNs = 16683400; // NTSC field (1001/60000 s)
+        using namespace ps2x::hostvsync;
         const int64_t periodNs = period.count();
-        // Refreshes per emulated field: 1 on a 60 Hz display, 2/3/4 at 120/180/240 Hz (each image then stays exactly
-        // that many refreshes). 0 = no whole multiple within 2% (75, 144, 165 Hz...): those cannot show 60 images a
-        // second evenly without VRR, so the clock is left alone.
-        int64_t multiple = 0;
-        for (int64_t n = 1; n <= 8 && multiple == 0; ++n)
-            if (periodNs * n >= kEmulatedFieldNs * 98 / 100 && periodNs * n <= kEmulatedFieldNs * 102 / 100)
-                multiple = n;
+        static PullWatch s_pulls;
+        static bool s_variable = false;
+        static uint32_t s_display = 0u, s_kept = 0u; // s_kept: fields a lock was refused although the measured rate would allow it
+        double modeHz = 0.0;
+        bool modeExact = false;
+        if (const uint32_t display = ps2xHostVsyncMode(modeHz, modeExact); display != s_display)
+        {
+            s_display = display;
+            s_pulls = PullWatch{};
+            s_variable = false;
+            s_kept = 0u;
+        }
+        int64_t multiple = refreshesPerField(periodNs);
+        if (multiple != 0 && (s_variable || !modeLocks(modeHz)))
+        {
+            multiple = 0;
+            if (++s_kept == 120u)
+                std::fprintf(stderr, "[vsync-lock] the display's mode is %.3f Hz, but its vblanks come at %.3f Hz: they follow our pictures (variable refresh, "
+                                     "G-Sync / FreeSync); not locked, the game keeps its own 59.94 Hz\n",
+                             modeHz, 1e9 / static_cast<double>(periodNs));
+        }
         static int64_t s_reportedMultiple = -1;
         if (multiple != s_reportedMultiple)
         {
             s_reportedMultiple = multiple;
             if (multiple == 0)
-                std::fprintf(stderr, "[vsync-lock] host display %.3f Hz: not a multiple of 59.94 Hz, not locked\n",
-                             1e9 / static_cast<double>(periodNs));
+                std::fprintf(stderr, "[vsync-lock] host display %.3f Hz: not a multiple of 59.94 Hz, not locked (mode %.3f Hz)\n",
+                             1e9 / static_cast<double>(periodNs), modeHz);
             else
-                std::fprintf(stderr, "[vsync-lock] host display %.3f Hz: emulated vblank locked to it, %lld refresh(es) per field (PS2X_VSYNC_LOCK=0 turns this off)\n",
-                             1e9 / static_cast<double>(periodNs), static_cast<long long>(multiple));
+                std::fprintf(stderr, "[vsync-lock] host display %.3f Hz: emulated vblank locked to it, %lld refresh(es) per field (PS2X_VSYNC_LOCK=0 turns this off) (mode %.3f Hz)\n",
+                             1e9 / static_cast<double>(periodNs), static_cast<long long>(multiple), modeHz);
         }
         if (multiple == 0)
             return target;
@@ -121,17 +139,9 @@ namespace
             const char *value = std::getenv("PS2X_VSYNC_PHASE_MS");
             return (value && *value ? std::atof(value) : 7.0) * 1e6;
         }();
-        const int64_t kTargetPhaseNs = static_cast<int64_t>(kTargetPhase60Ns * static_cast<double>(periodNs) / static_cast<double>(kEmulatedFieldNs));
-        constexpr int64_t kMaxStepNs = 250000;
-        int64_t phase = std::chrono::duration_cast<std::chrono::nanoseconds>(target - lastVblank).count() % periodNs;
-        if (phase < 0)
-            phase += periodNs;
-        int64_t error = phase - kTargetPhaseNs;
-        if (error > periodNs / 2)
-            error -= periodNs;
-        else if (error < -periodNs / 2)
-            error += periodNs;
-        const int64_t step = std::clamp<int64_t>(-error / 8, -kMaxStepNs, kMaxStepNs);
+        const int64_t error = phaseErrorNs(std::chrono::duration_cast<std::chrono::nanoseconds>(target - lastVblank).count(), periodNs, kTargetPhase60Ns);
+        const int64_t step = lockStepNs(error);
+        s_variable = s_pulls.field(step, onTime, modeExact ? modeHz : 0.0);
         if (s_stats)
         {
             static uint64_t fields = 0u;
@@ -3072,7 +3082,7 @@ void EeScheduler::processDueDeadlines()
                         fieldHost = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                             std::chrono::duration<double>(std::chrono::duration<double>(vblankPeriod()).count() / kTestSpeed.speed));
                 }
-                auto nextHost = lockToHostVsync(hostStart + fieldHost);
+                auto nextHost = lockToHostVsync(hostStart + fieldHost, hostStart == scheduled.hostDeadline);
                 if (kMinVblankGap.count() > 0)
                     nextHost = std::max(nextHost, now + kMinVblankGap);
                 scheduleEvent(scheduled.deadlineCycle + vblankPeriodCycles(), nextHost,

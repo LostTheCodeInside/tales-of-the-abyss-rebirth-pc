@@ -12,7 +12,7 @@ class PS2Runtime;
 // decides when.
 namespace toa::autosave_card
 {
-    inline constexpr unsigned kSlot = ps2x::toasave::kAutosaveSlot; // 0-based card slot: No. 50, the last of the Load list (USA disc)
+    inline constexpr unsigned kSlot = ps2x::toasave::kAutosaveSlot; // 0-based card slot: No. 50, the last of the Load list
 
     // Registers the writer with toa::autosave (call once after loadELF, before the game runs). `memcards` = the
     // memcards folder (its savedata/ sibling holds the toasave files and the ownership note autosave.json).

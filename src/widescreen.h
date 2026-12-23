@@ -1,4 +1,4 @@
-// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:9 | 21:9 | 32:9, default off) and the census probe
+// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:9 | 21:9 | 43:18 | 32:9, default off) and the census probe
 // (PS2X_WIDESCREEN_PROBE=1). Header-only, included once by main.cpp.
 //
 // S1 camera: the game's per-frame camera setup sub_0032DF90 sets the main RwCamera's view window from a horizontal FOV
@@ -21,6 +21,12 @@
 // camera gets x' = w / 2 + (x - w / 2) / k on its vertices (w = the camera raster's width), so after the stretch the 2D
 // shows at its 4:3 size in the middle; the vertex array is put back right after the call (only the packet changes). A
 // call whose x span covers 95 % of the width (fades, bars, full-screen copies) is left as it is.
+// (3) Skits: their pictures (portraits, frames, backgrounds) are flat 3D shapes of RenderWare's 2D toolkit, which fits a
+// skit's 640 x 480 page to the main camera's view window at the skit's start (sub_00308900). It read the widened window
+// there and stretched the page. In a skit it gets the 4:3 window, so the page stands in the middle like the squeezed 2D;
+// a shape as wide as the page is widened by k again when it is drawn, and a portrait beside the page is moved on to the
+// edge of the wide picture. The scenery behind a skit is the game's copy of its last field frame, drawn over the whole
+// screen: it has the wide view in it.
 // Off (unset, "off", "0" or anything unknown): nothing is bound, the game runs as before.
 #pragma once
 
@@ -29,6 +35,7 @@
 #include "runtime/ps2_save_state.h"
 #include "ps2x/state_io.h"
 #include "runtime/ps2_display_options.h"
+#include "runtime/ps2_widescreen.h"
 #include "runtime/gs/gs_flip_hold.h"
 
 #include <atomic>
@@ -54,6 +61,8 @@ void sub_001BC2A0_0x1bc2a0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 void sub_001BC650_0x1bc650(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Im2D indexed handler
 void sub_001BC910_0x1bc910(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Im2D indexed handler
 void sub_001BCBE0_0x1bcbe0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Im2D indexed handler
+void sub_00308900_0x308900(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Rt2dDeviceSetCamera
+void sub_00308D60_0x308d60(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // the 2D toolkit's matrix of the moment
 void sub_001BACF0_0x1bacf0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Im2D line writer
 void sub_001BAE58_0x1bae58(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // Im2D triangle writer
 void sub_00194218_0x194218(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime); // RwCameraEndUpdate
@@ -83,13 +92,13 @@ namespace detail
     constexpr uint32_t kViewBuildPersp = TOA_A(0x193658u), kViewBuildPar = TOA_A(0x193D70u), kWorkerSky = TOA_A(0x1B1E28u), kWorkerGeneric = TOA_A(0x18FD90u), kXfRet = TOA_A(0x18F958u);
 
     inline float g_k = 1.0f;
-    // #24: skits draw at 16:9 when the wide view is wider (21:9, 32:9): the squeeze and the camera use g_kNow (16:9's k
-    // while a skit runs, else g_k) and the present is held at 16:9 (ps2_host_display::setAspectCap), centred with bars.
+    // The logos before the opening movie are pictures as wide as the game's own picture, on black and on white: the squeeze
+    // would leave them alone and the present would stretch them, so the whole picture is held at 4:3 while they run
+    // (ps2_host_display::setAspectCap), and the squeeze and the camera use g_kNow (1 then, else g_k).
     // Set at each frame's end for the next frame.
     inline float g_kNow = 1.0f;
-    constexpr float kK169 = (16.0f / 9.0f) / (4.0f / 3.0f);
-    constexpr uint32_t kGamePtr = TOA_A(0x5D7808u); // g_Game; +0x3AC the mode word (low 12 bits 0xB: a skit)
-    inline bool g_skitCap = false;
+    constexpr uint32_t kGamePtr = TOA_A(0x5D7808u); // g_Game; +0x3AC the mode word (low 12 bits: 0 the logos, 0xB a skit)
+    inline float g_cap = 0.0f; // the shape the picture is held at now, 0 = the wide view's own
     inline bool g_probe = false;
 
     // 4:3 shadow of the widened main camera's viewMatrix (all EE-thread state: the recompiled EE code, guest threads
@@ -924,17 +933,142 @@ namespace detail
         if (ctx->pc == kFrameEnd)
             trace("FE%u ", 0u);
         sub_0032DEF0_0x32def0(rdram, ctx, runtime);
-        if (g_k > kK169)
+        if (g_k > 1.0f)
         {
             const uint32_t game = READ32(kGamePtr) & 0x1FFFFFFu;
-            const bool skit = game != 0u && game + 0x3B0u <= 0x2000000u && (READ32(game + 0x3ACu) & 0xFFFu) == 0xBu;
-            g_kNow = skit ? kK169 : g_k;
-            if (skit != g_skitCap)
+            const uint32_t mode = game != 0u && game + 0x3B0u <= 0x2000000u ? READ32(game + 0x3ACu) & 0xFFFu : ~0u;
+            const bool logos = mode == 0u; // the boot's logos and memory card page
+            g_kNow = logos ? 1.0f : g_k;
+            const float cap = logos ? ps2_widescreen::kGameRatio : 0.0f;
+            if (cap != g_cap)
             {
-                g_skitCap = skit;
-                ps2_host_display::setAspectCap(skit ? 16.0f / 9.0f : 0.0f);
-                std::fprintf(stderr, "[widescreen] %s\n", skit ? "skit: shown at 16:9" : "skit over: wide view again");
+                g_cap = cap;
+                ps2_host_display::setAspectCap(cap);
+                std::fprintf(stderr, "[widescreen] %s\n", logos ? "logos: shown at 4:3" : "wide view again");
             }
+        }
+    }
+
+    // Skits: RenderWare's 2D toolkit (see (3) at the top).
+    constexpr uint32_t kToolkitCamera = TOA_A(0x308900u), kToolkitMatrix = TOA_A(0x308D60u);
+    constexpr uint32_t kShapeRa = TOA_A(0x313A2Cu);     // its call in the shape's draw function: $s2 = the shape
+    constexpr uint32_t kToolkitWindow = TOA_A(0x6165E4u); // view window x 2: width, height
+    constexpr uint32_t kToolkitAspect = TOA_A(0x6166E8u); // width / height, 1
+    constexpr uint32_t kToolkitPage = TOA_A(0x616600u); // page -> camera space: right, up, at, position (4 words each)
+    constexpr uint32_t kToolkitDepth = TOA_A(0x6166C8u);
+    inline bool inSkit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t game = READ32(kGamePtr) & 0x1FFFFFFu;
+        return game != 0u && game + 0x3B0u <= PS2_RAM_SIZE && (READ32(game + 0x3ACu) & 0xFFFu) == 0xBu;
+    }
+
+    // How much wider than 4:3 the page is: 1, but in a state an older build saved inside a skit it was fitted to that
+    // run's wide window.
+    inline float pageK(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const float w = asFloat(READ32(kToolkitWindow)), h = asFloat(READ32(kToolkitWindow + 4u));
+        const float k = h > 0.0f ? w / (h * (4.0f / 3.0f)) : 1.0f;
+        return k > 1.01f && k < 4.0f ? k : 1.0f;
+    }
+
+    // Where a shape lies on the page: 0 its left edge, 1 its right edge.
+    struct Span { float lo = 0.0f, hi = 0.0f; };
+
+    // A portrait that waits or leaves beside the page is out of sight at 4:3; here the side bands would show it. The way
+    // out of the page is stretched instead: from where a shape's edge reaches the page's edge to where the shape is
+    // outside, it moves on by the width of the band, so it comes from and goes to the edge of the wide picture.
+    inline float bandShift(const Span &s, float k)
+    {
+        const float out = s.hi > 1.0f ? s.hi - 1.0f : s.lo < 0.0f ? -s.lo : 0.0f, width = s.hi - s.lo;
+        const float t = out <= 0.0f ? 0.0f : out >= width ? 1.0f : out / width;
+        const float shift = 0.5f * (k - 1.0f) * t * t * (3.0f - 2.0f * t);
+        return s.hi > 1.0f ? shift : -shift;
+    }
+
+    // The eyes and the mouth lie on the face, off its middle, and are drawn after it: a clearly smaller shape inside the
+    // last bigger one moves with that one.
+    struct Portrait
+    {
+        Span span;
+        float shift = 0.0f;
+        float shiftOf(const Span &s, float k)
+        {
+            constexpr float kSlack = 0.02f;
+            const float width = s.hi - s.lo;
+            if (width < 0.8f * (span.hi - span.lo) && s.lo >= span.lo - kSlack && s.hi <= span.hi + kSlack)
+                return shift;
+            span = s, shift = bandShift(s, k);
+            return shift;
+        }
+    };
+    inline Portrait g_portrait;
+
+    inline void toolkitCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool entry = ctx->pc == kToolkitCamera;
+        const uint32_t ra = GPR_U32(ctx, 31), cam = GPR_U32(ctx, 4);
+        sub_00308900_0x308900(rdram, ctx, runtime);
+        g_portrait = {};
+        if (!entry || ctx->pc != ra || cam == 0u || g_k == 1.0f || cam != mainCamera(rdram, ctx, runtime) || !inSkit(rdram, ctx, runtime))
+            return;
+        const float h = asFloat(READ32(kToolkitWindow + 4u)), w = h * (4.0f / 3.0f);
+        if (!(h > 0.0f) || !(asFloat(READ32(kToolkitWindow)) > w))
+            return; // already 4:3
+        WRITE32(kToolkitWindow, asBits(w));
+        WRITE32(kToolkitAspect, asBits(w / h));
+    }
+
+    // Where a shape lies on the page. page: the page's width in camera space.
+    inline bool spanOf(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t shape, float page, Span &span)
+    {
+        const auto ok = [](uint32_t a, uint32_t size) { return a != 0u && a < PS2_RAM_SIZE && size <= PS2_RAM_SIZE - a; };
+        const auto ptr = [&](uint32_t a) { return READ32(a) & 0x1FFFFFFFu; };
+        shape &= 0x1FFFFFFFu;
+        if (!(page > 0.0f) || !ok(shape, 0xC0u) || !ok(ptr(shape + 0xB0u), 12u))
+            return false;
+        const uint32_t geometry = ptr(ptr(shape + 0xB0u) + 8u);
+        if (!ok(geometry, 0x60u) || !ok(ptr(geometry + 0x5Cu), 0x18u))
+            return false;
+        const uint32_t n = READ32(geometry + 0x14u), verts = ptr(ptr(geometry + 0x5Cu) + 0x14u);
+        if (n == 0u || n > 65535u || !ok(verts, n * 12u))
+            return false;
+        const float rx = asFloat(READ32(kToolkitPage)), ux = asFloat(READ32(kToolkitPage + 0x10u)), x0 = asFloat(READ32(kToolkitPage + 0x30u));
+        span = {1e30f, -1e30f};
+        for (uint32_t i = 0u; i < n; ++i) // the camera's x grows to the left
+        {
+            const float x = 0.5f - (x0 + rx * asFloat(READ32(verts + i * 12u)) + ux * asFloat(READ32(verts + i * 12u + 4u))) / page;
+            span.lo = x < span.lo ? x : span.lo, span.hi = x > span.hi ? x : span.hi;
+        }
+        return true;
+    }
+
+    inline void toolkitMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t ra = GPR_U32(ctx, 31), shape = GPR_U32(ctx, 18);
+        const bool ours = ctx->pc == kToolkitMatrix && ra == kShapeRa;
+        sub_00308D60_0x308d60(rdram, ctx, runtime);
+        if (!ours || ctx->pc != ra || g_kNow == 1.0f || !inSkit(rdram, ctx, runtime))
+            return;
+        const float page = asFloat(READ32(kToolkitWindow)) * asFloat(READ32(kToolkitDepth)); // its width in camera space
+        Span span;
+        if (!spanOf(rdram, ctx, runtime, shape, page, span))
+            return;
+        const bool wide = span.hi - span.lo >= 0.95f;
+        const float shift = wide ? 0.0f : g_portrait.shiftOf(span, g_kNow);
+        const float fit = 1.0f / pageK(rdram, ctx, runtime), scale = wide ? fit * g_kNow : fit;
+        if (scale == 1.0f && shift == 0.0f)
+            return;
+        // The result is the page's matrix x the camera's: along the camera's right axis the rows get (scale - 1) times
+        // their own part, a portrait's position gets the shift. It is made anew at every call, nothing has to be put back.
+        const uint32_t out = GPR_U32(ctx, 2) & 0x1FFFFFFFu, camera = mainCamera(rdram, ctx, runtime);
+        const uint32_t right = (READ32(ADD32(camera, 4u)) & 0x1FFFFFFFu) + 0x50u;
+        if (out + 0x40u > PS2_RAM_SIZE || right + 12u > PS2_RAM_SIZE)
+            return;
+        for (uint32_t row = scale == 1.0f ? 3u : 0u; row < 4u; ++row)
+        {
+            const float more = (scale - 1.0f) * asFloat(READ32(kToolkitPage + row * 0x10u)) - (row == 3u ? shift * page * fit : 0.0f);
+            for (uint32_t c = 0u; c < 3u; ++c)
+                WRITE32(out + row * 0x10u + c * 4u, asBits(asFloat(READ32(out + row * 0x10u + c * 4u)) + more * asFloat(READ32(right + c * 4u))));
         }
     }
 
@@ -986,15 +1120,7 @@ namespace detail
 
     inline float parseK(const char *v)
     {
-        if (!v || !*v)
-            return 1.0f;
-        if (!std::strcmp(v, "16:9"))
-            return (16.0f / 9.0f) / (4.0f / 3.0f);
-        if (!std::strcmp(v, "21:9"))
-            return (64.0f / 27.0f) / (4.0f / 3.0f);
-        if (!std::strcmp(v, "32:9"))
-            return (32.0f / 9.0f) / (4.0f / 3.0f);
-        return 1.0f;
+        return v ? ps2_widescreen::widening(v) : 1.0f;
     }
 } // namespace detail
 
@@ -1022,7 +1148,7 @@ inline void install(PS2Runtime &runtime)
     const char *probe = std::getenv("PS2X_WIDESCREEN_PROBE");
     g_probe = probe && !std::strcmp(probe, "1");
     if (mode && *mode && g_k == 1.0f && std::strcmp(mode, "off") && std::strcmp(mode, "0"))
-        std::fprintf(stderr, "[widescreen] PS2X_WIDESCREEN=%s not known (off | 16:9 | 21:9 | 32:9): off\n", mode);
+        std::fprintf(stderr, "[widescreen] PS2X_WIDESCREEN=%s not known (%s): off\n", mode, ps2_widescreen::kModeList);
     {
         // The state file extension in every mode: a file saved with calls held is put right even when loaded with the
         // wide view off (an empty chunk is written then).
@@ -1049,10 +1175,11 @@ inline void install(PS2Runtime &runtime)
         bound = runtime.replaceFunction(k2DList, &list2d) && bound;
         bound = runtime.replaceFunction(kShowRaster, &showRaster) && bound;
     }
-    if (g_probe || g_k > kK169) // census counters; the skit check (#24)
-        bound = runtime.replaceFunction(kFrameEnd, &frameEnd) && bound;
+    bound = runtime.replaceFunction(kFrameEnd, &frameEnd) && bound; // census counters; the logo check
     bound = runtime.replaceFunction(TOA_A(0x1BACF0u), &im2dPtrHandler<TOA_A(0x1BACF0u), &sub_001BACF0_0x1bacf0, 2>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BAE58u), &im2dPtrHandler<TOA_A(0x1BAE58u), &sub_001BAE58_0x1bae58, 3>) && bound;
+    bound = runtime.replaceFunction(kToolkitCamera, &toolkitCamera) && bound;
+    bound = runtime.replaceFunction(kToolkitMatrix, &toolkitMatrix) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB008u), &im2dHandler<TOA_A(0x1BB008u), &sub_001BB008_0x1bb008, false>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB398u), &im2dHandler<TOA_A(0x1BB398u), &sub_001BB398_0x1bb398, false>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB730u), &im2dHandler<TOA_A(0x1BB730u), &sub_001BB730_0x1bb730, false>) && bound;

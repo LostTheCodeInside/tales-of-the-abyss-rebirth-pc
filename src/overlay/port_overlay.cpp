@@ -11,6 +11,7 @@
 #include "../l2_switch.h"
 #include "../title_menu.h"
 #include "../side_quests.h"
+#include "../sq_map_marks.h"
 #include "../render/live_knobs.h"
 #include "../render/native_present.h"
 #include "../render/render_device.h"
@@ -97,9 +98,11 @@ namespace toa::overlay
             int audio[panel_live::kAudioCount] = {100, 100, 100}, audioLoaded[panel_live::kAudioCount] = {100, 100, 100};
             bool game[panel_live::kGameCount] = {}, gameLoaded[panel_live::kGameCount] = {};
             bool gameKnown = false; // the live switches' values were read (at the first open; the panel's own after)
-            bool questTab = false; // the Side quests tab is there (USA, side_quests installed)
+            bool questTab = false; // the Side quests tab is there (side_quests installed)
             int questMode = 1, questLoaded = 1; // Off / Missable only / All, as shown and as at open
-            int questScroll = 0; // the Side quests tab: the first list entry shown (selected 1.. = list entry selected - 1)
+            bool storyOn = true, storyLoaded = true; // the Story row: the main quest's star on the world map
+            int questView = 0; // the List row: Open / Waiting / Done, Open each time the panel opens
+            int questScroll = 0; // the Side quests tab: the first list entry shown (selected questHead().. = the list's entries)
             // the ini's values as the panel shows them (loaded at open), and what the file had then
             config::Sections ini;
             std::vector<Choice> choices[RowCount];
@@ -238,12 +241,10 @@ namespace toa::overlay
             g.value[RowScale] = pick(g.choices[RowScale], scale, scale + "\xC3\x97");
 
             const std::string ws = valueOr(g.ini, "Display", "Widescreen", "off");
+            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"3440x1440", "43:18"}, {"32:9", "32:9"}};
 #if defined(TOA_REGION_JP) && TOA_REGION_JP
-            // Off and 16:9 only on this disc: another value runs as off (region_jp.h) and stays in toa.ini until a new pick.
-            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}};
-            g.value[RowWidescreen] = ws == "16:9" ? 1 : 0;
+            g.value[RowWidescreen] = std::max(0, indexOf(g.choices[RowWidescreen], ws));
 #else
-            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"32:9", "32:9"}};
             g.value[RowWidescreen] = pick(g.choices[RowWidescreen], ws, ws);
 #endif
 
@@ -276,11 +277,17 @@ namespace toa::overlay
         PanelModel settingsModel();
         std::vector<std::string> tabNames();
 
-        // The Side quests tab (the approved mockup): the Markers switch, then what is open now as a list that scrolls in the
-        // panel's fixed size ("[ ]" / "[x]", quest, town under it, status on the right), the spoiler line at the bottom.
-        // Names come from the disc; nothing to list: a plain line. bottom = where the rows end (the Settings tab's).
+        // The Side quests tab (the approved mockup): the Markers switch, the main quest's star on the world map (a switch of its
+        // own, also with the markers off) and which quests to list, then the list, which scrolls
+        // in the panel's fixed size ("[ ]" / "[x]", quest, town and part under it, status on the right), the spoiler line at
+        // the bottom. Nothing to list: a plain line. bottom = where the rows end (the Settings tab's).
+        int storyRows() { return sq_map_marks::available() ? 1 : 0; } // Story: not where the map marks are missing
+        int questHead() { return 2 + storyRows(); }                    // Show, (Story), List
+        side_quests::View questView() { return static_cast<side_quests::View>(g.questView); }
+        bool questList() { return g.questMode != 0 && side_quests::inGame(); } // off or no game: no List row
         PanelModel questModel(float bottom)
         {
+            using View = side_quests::View;
             PanelModel m;
             m.tabs = tabNames();
             m.tab = TabQuests;
@@ -290,30 +297,54 @@ namespace toa::overlay
             mode.options = {"Off", "Missable only", "All"};
             mode.value = g.questMode;
             m.rows.push_back(mode);
-            m.info = "Quests appear only after the game opens them. No spoilers for quests you have not found.";
+            if (storyRows() != 0)
+            {
+                PanelRow story;
+                story.look = PanelRow::Look::Show;
+                story.label = "Story:";
+                story.options = {"Off", "Star on the map"};
+                story.value = g.storyOn ? 1 : 0;
+                m.rows.push_back(story);
+            }
+            if (questList())
+            {
+                PanelRow view;
+                view.look = PanelRow::Look::Show;
+                view.label = "List:";
+                view.options = {"Open", "Waiting", "Closed"}; // Closed = done or missed
+                view.value = g.questView;
+                m.rows.push_back(view);
+            }
+            if (g.questMode != 0) // off: there is no list to explain
+                m.info = "Last chance first, then this town. No spoilers for quests you have not found.";
             m.status = g.status;
-            const std::vector<side_quests::Entry> list = g.questMode == 0 ? std::vector<side_quests::Entry>{} : side_quests::list();
-            const char *empty = g.questMode == 0 ? "Markers are off"
-                                : !side_quests::inGame() ? "Load a save to see side quests"
-                                : list.empty()           ? "No side quest open right now"
-                                                         : nullptr;
+            const std::vector<side_quests::Entry> list = questList() ? side_quests::list(questView()) : std::vector<side_quests::Entry>{};
+            const char *empty = g.questMode == 0               ? "Side-quest markers are off"
+                                : !side_quests::inGame()       ? "Load a save to see side quests"
+                                : !list.empty()                ? nullptr
+                                : questView() == View::Open    ? "No side quest open right now"
+                                : questView() == View::Waiting ? "No side quest waits for a later part"
+                                                               : "No side quest done yet";
             if (empty != nullptr)
             {
                 PanelRow row;
                 row.look = PanelRow::Look::Chips; // a plain line in the mockup's type
                 row.label = empty;
                 m.rows.push_back(row);
-                m.selected = g.selected < 0 ? -1 : 0;
+                m.selected = std::clamp(g.selected, -1, static_cast<int>(m.rows.size()) - 2);
                 return m;
             }
             const int total = static_cast<int>(list.size());
             const int fit = std::max(3, panelListRowsFit(m, bottom));
             const int shown = std::min(total, fit);
-            const int sel = std::clamp(g.selected, -1, total);
-            if (sel >= 1) // keep the selected entry in the window
-                g.questScroll = std::clamp(g.questScroll, sel - shown, sel - 1);
+            const int sel = std::clamp(g.selected, -1, questHead() + total - 1);
+            const int entry = sel - questHead();
+            if (entry >= 0) // keep the selected entry in the window
+                g.questScroll = std::clamp(g.questScroll, entry + 1 - shown, entry);
+            else
+                g.questScroll = 0; // on the rows above the list: from its top
             g.questScroll = std::clamp(g.questScroll, 0, total - shown);
-            m.list.listFirst = 1;
+            m.list.listFirst = questHead();
             m.list.offset = g.questScroll;
             m.list.total = total;
             for (int i = 0; i < shown; ++i)
@@ -323,36 +354,46 @@ namespace toa::overlay
                 PanelRow row;
                 row.quest = true;
                 row.stripe = (at & 1) != 0;
-                row.done = e.status == side_quests::Entry::Status::Done;
+                using Is = side_quests::Entry::Status;
+                row.done = e.status == Is::Done;
                 row.label = e.name;
                 row.hint = e.place;
+                if (e.parts > 1 && e.status != Is::Done)
+                {
+                    const std::string of = " of " + std::to_string(e.parts);
+                    row.hint += e.status == Is::Waiting || e.status == Is::Over ? " \xC2\xB7 " + std::to_string(e.done) + of + " parts done"
+                                                                                : " \xC2\xB7 part " + std::to_string(e.done + 1) + of;
+                }
                 switch (e.status)
                 {
-                case side_quests::Entry::Status::LastChance:
+                case Is::LastChance:
                     row.status = "Last chance: closes at the next story event";
                     row.statusColor = 0xf0aa5au;
                     break;
-                case side_quests::Entry::Status::Missable:
+                case Is::Missable:
                     row.status = "Missable: closes later in the story";
                     row.statusColor = 0xdcc878u;
                     break;
-                case side_quests::Entry::Status::Open:
-                    row.status = "Open";
+                case Is::Here:
+                case Is::Open:
+                    row.status = e.status == Is::Here ? "Open, in this town" : "Open";
                     row.statusColor = 0xaac8aau;
                     break;
-                case side_quests::Entry::Status::Done:
-                    row.status = "Done";
+                case Is::Waiting:
+                case Is::Done:
+                case Is::Over:
+                    row.status = e.status == Is::Waiting ? "Goes on later in the story" : e.status == Is::Done ? "Done" : "Over: a part was missed";
                     row.statusColor = 0x8c8c8cu;
                     break;
                 }
                 m.rows.push_back(std::move(row));
             }
-            m.selected = sel <= 0 ? sel : 1 + (sel - 1 - g.questScroll);
+            m.selected = entry < 0 ? sel : sel - g.questScroll;
             return m;
         }
 
-        // The Side quests tab's list length (0: nothing to choose below the Show row).
-        int questEntries() { return g.questMode == 0 ? 0 : static_cast<int>(side_quests::list().size()); }
+        // The Side quests tab's rows, the list's entries among them.
+        int questRows() { return questList() ? questHead() + static_cast<int>(side_quests::list(questView()).size()) : 1 + storyRows(); }
 
         std::vector<std::string> tabNames()
         {
@@ -367,10 +408,6 @@ namespace toa::overlay
         const char *gameBlocked(int item)
         {
             using namespace panel_live;
-#if defined(TOA_REGION_JP) && TOA_REGION_JP
-            if (item == L2Switch || item == ExtraArtes || item == TitleMenu || item == Autosave)
-                return "Not available on the Japanese disc yet";
-#endif
             if (item == Autosave && !autosave_card::available())
                 return "Not available in this run";
             if (item == L2Switch && !l2_switch::available())
@@ -753,9 +790,12 @@ namespace toa::overlay
             g.open = true;
             g.selected = 0;
             g.tab = 0;
-            g.questScroll = 0;
+            g.questScroll = g.questView = 0;
             if (g.questTab)
+            {
                 g.questMode = g.questLoaded = static_cast<int>(side_quests::mode());
+                g.storyOn = g.storyLoaded = sq_map_marks::story();
+            }
             g.status.clear();
             g.saveFailed = false;
             loadIni();
@@ -799,6 +839,8 @@ namespace toa::overlay
                     updates.push_back({"Display", kKeys[r], g.choices[r][static_cast<size_t>(g.value[r])].value});
             if (g.questTab && g.questMode != g.questLoaded)
                 updates.push_back({"Game", "SideQuestMarkers", side_quests::modeValue(static_cast<side_quests::Mode>(g.questMode))});
+            if (g.questTab && storyRows() != 0 && g.storyOn != g.storyLoaded)
+                updates.push_back({"Game", "StoryMarker", g.storyOn ? "on" : "off"});
             for (int i = 0; i < panel_live::kAudioCount; ++i)
                 if (g.audio[i] != g.audioLoaded[i])
                     updates.push_back({"Audio", panel_live::kAudioKeys[i], panel_live::volumeValue(g.audio[i])});
@@ -1137,7 +1179,7 @@ namespace toa::overlay
             const Clock::time_point now = Clock::now();
             g.fps = fpsVisible;
             if (!g.open)
-                g.questTab = side_quests::available(); // installed after the panel (USA only; toa_jp: never)
+                g.questTab = side_quests::available(); // installed after the panel
             if (g.noticePending && g_noticeDropped.load(std::memory_order_acquire))
                 g.noticePending = false;
             if (!g.open && g.noticePending && now >= g.noticeAt)
@@ -1223,11 +1265,11 @@ namespace toa::overlay
                     return result; // closed: the runtime keeps the pads blocked until every key is let go
                 }
                 bool changed = false;
-                // the focus runs -1 (the tab strip) .. the tab's last row; the Side quests tab: the Show row and the list's
-                // entries (the list scrolls with the focus)
+                // the focus runs -1 (the tab strip) .. the tab's last row; the Side quests tab: the Show, Story and List rows and
+                // the list's entries (the list scrolls with the focus)
                 const int rows = g.tab == TabAudio  ? panel_live::kAudioCount
                                  : g.tab == TabGame ? panel_live::kGameShownCount
-                                 : g.tab == TabQuests ? 1 + questEntries()
+                                 : g.tab == TabQuests ? questRows()
                                                       : RowCount;
                 const int first = -1, span = rows - first;
                 if (step(in, hb::kUp, now))
@@ -1290,6 +1332,24 @@ namespace toa::overlay
                             side_quests::setMode(static_cast<side_quests::Mode>(g.questMode)); // live; saved on close
                             changed = true;
                         }
+                    }
+                    else if (g.selected == 1 && g.tab == TabQuests && storyRows() != 0)
+                    {
+                        const bool next = delta ? delta > 0 : (in.pressed & hb::kAccept) ? !g.storyOn : g.storyOn;
+                        if (next != g.storyOn)
+                        {
+                            g.storyOn = next;
+                            sq_map_marks::setStory(next); // live; saved on close
+                            changed = true;
+                        }
+                    }
+                    else if (g.selected == questHead() - 1 && g.tab == TabQuests && questList())
+                    {
+                        const int next = delta ? std::clamp(g.questView + delta, 0, 2)
+                                         : (in.pressed & hb::kAccept) ? (g.questView + 1) % 3
+                                                                      : g.questView;
+                        changed = changed || next != g.questView;
+                        g.questView = next;
                     }
                     g.dirty = g.dirty || changed;
                     return finishTick(result, now);

@@ -75,7 +75,7 @@ namespace
                 << " zmask=" << c.zbuf.zmask << " tbp=" << c.tex0.tbp0 << " tpsm=" << static_cast<unsigned>(c.tex0.psm)
                 << " tex1=" << c.tex1 << " clamp=" << c.clamp << " alpha=" << c.alpha << " test=" << c.test
                 << std::dec;
-            for (uint32_t i = 0; i < batch.vertexCount; ++i)
+            for (uint32_t i = 0; i < batch.vertexCount && i < batch.vertices.size(); ++i)
             {
                 const GSVertex &v = batch.vertices[i];
                 out << " | " << v.x << "," << v.y << " z=" << v.z;

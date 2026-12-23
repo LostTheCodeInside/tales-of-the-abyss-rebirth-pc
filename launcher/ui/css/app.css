@@ -470,7 +470,7 @@ button { font: inherit; }
 }
 .preview.is-stretched .preview__picture { transform: scaleX(1.34); }
 /* Widescreen (settings.js paintPreview): the 4:3 picture widened to --ws-w x 140 (more to the sides, same height), drawn at
-   --ws-k to fit the 16:9 screen; 21:9 and 32:9 come out letterboxed, as the game keeps the ratio */
+   --ws-k to fit the 16:9 screen; the wider modes come out letterboxed, as the game keeps the ratio */
 .preview.is-wide .preview__picture { width: calc(var(--ws-w) * var(--ws-k)); height: calc(140px * var(--ws-k)); }
 .preview.is-wide .preview__wedge { left: calc((14px + var(--ws-side)) * var(--ws-k)); bottom: calc(14px * var(--ws-k)); width: calc(104px * var(--ws-k)); height: calc(104px * var(--ws-k)); }
 .preview.is-wide .preview__dot { top: calc(16px * var(--ws-k)); right: calc((16px + var(--ws-side)) * var(--ws-k)); width: calc(44px * var(--ws-k)); height: calc(44px * var(--ws-k)); box-shadow: inset 0 0 0 calc(6px * var(--ws-k)) var(--md-sys-color-tertiary); }

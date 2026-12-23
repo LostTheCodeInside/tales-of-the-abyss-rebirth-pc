@@ -460,6 +460,20 @@ PCSX2GS_EXPORT void pcsx2gs_set_aspect(uint32_t mode)
     EmuConfig.CurrentAspectRatio = mode == 2u ? AspectRatioType::Stretch : mode == 1u ? AspectRatioType::R16_9 : AspectRatioType::R4_3;
 }
 
+// Rows left out above and below the picture at every present (in the game's own rows, at any scale), the shape of the
+// rest kept: the port's movies, whose frames hold black bars. 0, 0 = the whole picture. GS thread only.
+PCSX2GS_EXPORT void pcsx2gs_set_crop(uint32_t top, uint32_t bottom)
+{
+    GSConfig.Crop[1] = EmuConfig.GS.Crop[1] = static_cast<int>(top);
+    GSConfig.Crop[3] = EmuConfig.GS.Crop[3] = static_cast<int>(bottom);
+}
+
+// The draws so far (PCSX2's own counter; each vsync's merge counts as one). GS thread only.
+PCSX2GS_EXPORT uint64_t pcsx2gs_draws()
+{
+    return GSState::s_n;
+}
+
 // The port's in-game settings panel (overlay-1212): an RGBA image (straight alpha) with its top left at x/y in client
 // pixels, over the screen dimmed with dim_rgba (R in the low byte, alpha in the top one); rgba = NULL hides it. Drawn at
 // every present from then on; any thread (the data is copied). Exported on its own so that the API table stays the same.

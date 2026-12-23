@@ -102,8 +102,16 @@ namespace toa::interp
 
         // After a present: the GIF send time of its pass (ms, -1 = unknown), the present call's time and when it
         // returned. measured = false (the simulated clock): counted only.
-        void Presented(double sendMs, double callMs, double doneMs, bool between, bool measured)
+        // guard-1222, guard2-1222: paceMs = the part of callMs in which our own presenter thread only held an earlier show back for its time.
+        // No display blocked there, so it is left out: counted, it widened the spacing to the rate the pictures come at, the full queue never
+        // emptied and the guard held itself (30 a second at Engeve instead of 60). A present or acquire call that blocks still counts.
+        void Presented(double sendMs, double callMs, double doneMs, bool between, bool measured, double paceMs = 0.0)
         {
+            if (paceMs > 0.0)
+            {
+                m_win.paceMs += std::min(paceMs, callMs);
+                callMs = std::max(callMs - paceMs, 0.0);
+            }
             ++(between ? m_win.betweens : m_win.reals);
             if (!measured)
                 return;
@@ -167,10 +175,10 @@ namespace toa::interp
             std::fprintf(stderr,
                          "[interp] budget %s: %.1f s, %u in-between and %u real presents, refused %u (game thread waits) %u "
                          "(no fit) %u (one display slot); pass %.2f ms (EMA), send %.2f, present call %.2f, %.2f ms between presents; display "
-                         "%.2f Hz, spacing %.3f ms, guard %u widens (%.1f s, hold %.0f s)\n",
+                         "%.2f Hz, spacing %.3f ms, guard %u widens (%.1f s, hold %.0f s), %.1f ms of waits for our own pacing left out\n",
                          tag, (nowMs - m_winStart) / 1000.0, m_win.betweens, m_win.reals, m_win.refused[GameWaits],
                          m_win.refused[NoFit], m_win.refused[OneSlot], passEmaMs, m_sendEma, m_callEma, m_gapEma, m_displayHz, m_spacing,
-                         m_win.widens, std::max(widened, 0.0) / 1000.0, m_holdMs / 1000.0);
+                         m_win.widens, std::max(widened, 0.0) / 1000.0, m_holdMs / 1000.0, m_win.paceMs);
             m_win = Window{};
             m_winStart = nowMs;
             if (m_widened > 0.0)
@@ -186,7 +194,7 @@ namespace toa::interp
         {
             uint32_t betweens = 0, reals = 0, widens = 0;
             uint32_t refused[Refusals] = {};
-            double widenedMs = 0.0;
+            double widenedMs = 0.0, paceMs = 0.0;
         };
         Window m_win;
         double m_winStart = -1.0;

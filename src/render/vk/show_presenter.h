@@ -243,6 +243,14 @@ namespace toa::render
                    (m_callStart < 0.0 || nowMs - m_callStart < spacingMs);
         }
 
+        // guard2-1222, the GS thread: ms the presenter has held shows back for their time so far (its own pacing: no present or acquire call),
+        // the hold in progress included. The difference over a wait of the GS thread = the part of it that no display or GPU caused.
+        double pacedMs() const
+        {
+            std::lock_guard<std::mutex> lk(m_mu);
+            return m_paced + (m_paceFrom >= 0.0 ? std::max(0.0, m_hooks.nowMs() - m_paceFrom) : 0.0);
+        }
+
         // boss-delay-1217, the GS thread, before an in-between (which never waits for room): false = skip it, cap + 1 shows already wait.
         bool betweenRoom(uint32_t cap)
         {
@@ -496,6 +504,11 @@ namespace toa::render
             if (at > 0.0)
             {
                 const double t0 = m_hooks.nowMs();
+                if (at > t0)
+                {
+                    std::lock_guard<std::mutex> lk(m_mu);
+                    m_paceFrom = t0;
+                }
                 for (;;)
                 {
                     const double left = at - m_hooks.nowMs();
@@ -518,6 +531,9 @@ namespace toa::render
                 m_startedGrid = m_gridAt;
                 m_callStart = startMs;
                 m_waiting = false;
+                if (m_paceFrom >= 0.0) // guard2-1222
+                    m_paced += std::max(0.0, startMs - m_paceFrom);
+                m_paceFrom = -1.0;
             }
             const ShowPresentResult r = m_hooks.present(job, wall, cpu);
             m_lastEnd = m_hooks.nowMs();
@@ -595,6 +611,7 @@ namespace toa::render
         double m_waitingTarget = -1.0; // m_mu: that job's target
         double m_startedGrid = -1.0;   // m_mu: m_gridAt of the last started show (< 0: none)
         double m_callStart = -1.0, m_callWall = -1.0; // pace-b-1220, m_mu: call in progress and last finished call (ms)
+        double m_paced = 0.0, m_paceFrom = -1.0; // guard2-1222, m_mu: the holds so far (ms), the start of the one in progress (< 0: none)
         uint32_t m_depth = 1;
         double m_minGap = 0.0;
         ps2x::present_stats::Window m_pstats{"native show thread", "post to present"}; // worker only (fps-cap-1214)

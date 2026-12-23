@@ -22,7 +22,7 @@ Not on Linux: AI texture upscaling (xBRZ and Hybrid work), the PCSX2 renderer an
 download the new archive and copy toa.ini and your savedata folder into the new folder.
 
 In the game, F1 (or SELECT + START held for a second) opens the settings. Widescreen: Settings > Screen in the
-launcher (Japanese disc: 16:9 only).
+launcher.
 
 Settings, keys and saves: PLAYING.md. Changes: CHANGELOG.md.
 

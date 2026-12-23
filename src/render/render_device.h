@@ -43,7 +43,7 @@ namespace toa::render
         uint32_t fbmsk;     // exact mode: FRAME.FBMSK
         uint32_t exactFlags; // exact mode: ExactFlag bits
         uint32_t vuTop;     // level B: the batch's first qword in VU memory
-        uint32_t vuInfo;    // level B: kind | qwords a vertex << 4 | 1 << 8 snap to 1/16 pixel | 1 << 9 second pass
+        uint32_t vuInfo;    // level B: kind | qwords a vertex << 4 | 1 << 9 second pass | 1 << 10 instanced
         uint32_t texScale;  // scale-native: texels per GS texel of a texture made at the target's scale (0 or 1: 1x)
         float gsOffset[2];  // level B: XYOFFSET / 16
     };
@@ -74,6 +74,7 @@ namespace toa::render
             MagCubic = 1u << 22,   // PS2X_NATIVE_TEX_FILTER=cubic: magnified pixels Catmull-Rom (GS_ANISO shaders only)
             AnisoCopy = 1u << 23,  // PS2X_NATIVE_AF_COPY: the anisotropic taps read an upscaled copy's mip levels (texScale > 1)
             AnisoNearest = 1u << 30, // with AnisoCopy: the taps of the nearest level only (default: two levels blended)
+            AnisoSampler = 1u << 31, // with AnisoCopy: the card's own sampler
         };
     }
 
@@ -134,12 +135,13 @@ namespace toa::render
         bool depthWrite = true;
         bool exact = false; // ps_exact on R32U targets: the other fields are unused
         bool vu1 = false;   // level B: vs_vu1 pulls a triangle strip's vertices from VU memory (Draw::vu)
+        bool own = false;   // exact: the texel is the frame buffer's own pixel (ownPixelSupported), no texture
 
         uint32_t packed() const
         {
             const uint32_t vertex = vu1 ? 1u << 17 : 0u;
             if (exact)
-                return 1u << 16 | vertex;
+                return 1u << 16 | vertex | (own ? 1u << 18 : 0u);
             return (blend ? 1u : 0u) | (static_cast<uint32_t>(src) << 1) | (static_cast<uint32_t>(dst) << 4) |
                    (static_cast<uint32_t>(op) << 7) | (static_cast<uint32_t>(colorMask) << 9) |
                    (static_cast<uint32_t>(depthTest) << 13) | (depthWrite ? 1u << 15 : 0u) | vertex;
@@ -410,6 +412,8 @@ namespace toa::render
     };
     static_assert(sizeof(GsMemoryConstants) == 112, "GsMemoryConstants must match gs_memory.hlsl");
 
+    inline constexpr uint32_t kGsMemoryDepthMask = 1u << 17; // GsMemoryConstants::flags of a Decode: the depth mask (Device::depthMaskSupported)
+
     struct GsMemoryOp
     {
         enum Kind : uint32_t
@@ -574,8 +578,15 @@ namespace toa::render
             return count == 1u ? createTexture(width, height, levels[0], false) : nullptr;
         }
         virtual bool textureLevelsSupported() const { return false; }
+        virtual uint32_t copySamplerTaps() const { return 0u; } // afsamp-1222: the anisotropy of the draws' samplers (0: none, DrawFlag::AnisoSampler is not drawn)
         // Level B: read-only data for the vertex shader.
         virtual std::unique_ptr<Buffer> createBuffer(const void *data, uint32_t bytes) = 0;
+        // Level B: one more empty VU buffer (createBuffer(nullptr, bytes)) made ahead of its use, its memory touched. False: no memory; the device
+        // goes on without an error.
+        virtual bool warmVuBuffer(uint32_t /*bytes*/) { return false; }
+        // Level B: the pipeline of its exact draws made ahead of its use. After an update the driver compiles it anew (about 0.5 s on a GTX 1650).
+        // False: not made (the first draw makes it); the device goes on without an error.
+        virtual bool warmVuPipeline() { return false; }
         // A render target (RGBA8 colour, D32F depth, or R32U for exact mode) with its first contents (4 bytes a pixel).
         virtual std::unique_ptr<Texture> createTarget(uint32_t width, uint32_t height, Format format, const void *initial) = 0;
 
@@ -603,6 +614,9 @@ namespace toa::render
             return nullptr;
         }
         virtual void endVertices(uint32_t count) { (void)count; }
+        // After a span too small for its scope (ended with 0): true if the next vertex buffers are larger, false if they
+        // stay as they are.
+        virtual bool growVertices() { return false; }
 
         // A target's contents, all of it or `area` (in its own pixels): RGBA8 bytes or floats, rows without padding.
         // Everything drawn before it is in them (the device submits and waits).
@@ -623,6 +637,11 @@ namespace toa::render
         // TargetTexels::mean is handled (Vulkan, gs_texels.hlsl -D TEXELS_MEAN): at an even scale the texel is the mean of the
         // block's 2x2 centre samples, the GS pixel's centre; false: the centre sample only (the caller does not ask).
         virtual bool texelsMeanSupported() const { return false; }
+        // The whole of an exact-mode target set to one raw value, in order with the draws; not inside a frame (Vulkan: clearTargetSupported).
+        virtual bool clearTarget(Texture &, uint32_t) { return false; }
+        virtual bool clearTargetSupported() const { return false; }
+        // PipelineKey::own can be drawn (Vulkan, gs_draw.hlsl -D OWN_PIXEL).
+        virtual bool ownPixelSupported() const { return false; }
         // grow-keep (PS2X_NATIVE_GROW_KEEP, seam-1126): `count` rectangles `areas` (each inside both targets, in their own
         // pixels) of target `from` into the same place of target `to`, pixel for pixel; both exact-mode targets (Format::R32U).
         // In order with the draws; not inside a frame. targetCopySupported: the device has it (Vulkan); else nobody asks.
@@ -651,6 +670,9 @@ namespace toa::render
         virtual bool gsMemoryWrite(const GsMemoryRange * /*ranges*/, size_t /*count*/) { return false; }
         virtual bool gsMemoryRead(const GsMemoryRange * /*ranges*/, size_t /*count*/) { return false; }
         virtual bool gsMemoryOp(const GsMemoryOp & /*op*/) { return false; }
+        // PS2X_NATIVE_DEPTH_MASK (gs_depth_mask.h): a Decode with kGsMemoryDepthMask gives each texel the palette entry of a 16-bit depth's high byte
+        // (Vulkan, with its shader); else nobody asks.
+        virtual bool depthMaskSupported() const { return false; }
 
         // Why the last call failed.
         virtual const std::string &error() const = 0;

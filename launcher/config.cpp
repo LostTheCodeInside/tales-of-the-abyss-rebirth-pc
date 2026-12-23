@@ -175,15 +175,16 @@ namespace toa::config
             {"Game", "Autosave", "on"},       // on | off: a game save into slot 50 after map changes (toa.exe: TOA_AUTOSAVE). No row in the page: toa.ini takes a hand-written off
             {"Game", "TitleMenu", "on"},      // on | off: Continue, New Game+ and Load Game in the title menu. No row in the page: toa.ini takes a hand-written off
             {"Game", "NewGamePlusGrade", "10000"}, // Grade the New Game+ shop shows (0-9999999). No row in the page
-            {"Game", "ExtraArtes", "0"}, // 1: a second page of artes and shortcuts (toa.exe: PS2X_EXTRA_ARTES; on only when "1"; USA disc)
-            {"Game", "L2Switch", "0"}, // 1: L2 + D-pad left / right changes the character in battle (toa.exe: PS2X_L2_SWITCH; on only when "1"; USA disc)
+            {"Game", "ExtraArtes", "0"}, // 1: a second page of artes and shortcuts (toa.exe: PS2X_EXTRA_ARTES; on only when "1")
+            {"Game", "L2Switch", "0"}, // 1: L2 + D-pad left / right changes the character in battle (toa.exe: PS2X_L2_SWITCH; on only when "1")
             {"Game", "Field60", "0"}, // 1: towns, dungeons and the world map at 60 game ticks (toa.exe: PS2X_FIELD_60=2; anything else: off). Experimental, default off since GitHub issue 25
-            {"Game", "SideQuestMarkers", "missable"}, // off | missable | all: side-quest toasts and the panel's Side quests tab (toa.exe: PS2X_SIDEQUEST_MARKERS; USA disc; no launcher row)
+            {"Game", "SideQuestMarkers", "missable"}, // off | missable | all: side-quest toasts and the panel's Side quests tab (toa.exe: PS2X_SIDEQUEST_MARKERS; no launcher row)
+            {"Game", "StoryMarker", "on"},            // on | off: the star on the world map where the main quest goes on (toa.exe: PS2X_STORY_MARKER; no launcher row)
             {"Game", "SaveFormat", "toasave"}, // toasave (default since 2026-11-17): one file per save in savedata/SLUS-21386 (+ json); card: memcards/Mcd001.ps2. No row in the page: toa.ini still takes a hand-written card
             {"Display", "Scale", "auto"}, // auto = from the monitor (default since disp-auto); an explicit 1-8 in toa.ini stays
             {"Display", "FrameRate", "auto"}, // default auto since 0.5.0: 60 | 120 (in-between frames on any monitor) | auto (from the monitor: 60 / 120 / 144 / 240)
             {"Display", "Aspect", "4:3"},
-            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 32:9: wider view to the sides (toa.exe: PS2X_WIDESCREEN; the game sets the present ratio to it)
+            {"Display", "Widescreen", "off"}, // off | 16:9 | 21:9 | 43:18 (3440x1440) | 32:9: wider view to the sides (toa.exe: PS2X_WIDESCREEN; the game sets the present ratio to it)
             {"Display", "Vsync", "2"},
             {"Display", "FXAA", "1"},
             {"Display", "Anisotropy", "0"},
@@ -193,7 +194,7 @@ namespace toa::config
             {"Display", "NativeTexFilter", "off"},  // Native (Vulkan): off | cubic (bicubic magnification), off by default
             {"Display", "NativeTexUpscale", "off"}, // Native (Vulkan): off | xbrz2 | hybrid2 (textures scaled 2x) | esrgan (almost every texture, by a network; the launcher bakes them ahead), off by default
             {"Display", "PrebakeBackground", "1"},   // esrgan, Windows: the bake goes on after the launcher closes (toa.exe --prebake-textures --background, a tray icon)
-            {"Display", "NativeTexCacheMB", "2048"}, // esrgan: the texture cache's size cap in MB (toa.exe sets PS2X_NATIVE_TEX_CACHE_MB from it; the environment wins)
+            {"Display", "NativeTexCacheMB", "auto"}, // esrgan: the texture cache's size cap in MB (toa.exe sets PS2X_NATIVE_TEX_CACHE_MB from it; the environment wins); auto: by Scale and the drive's room (src/tex_cache_size.h)
             {"Display", "PrebakeWhilePlaying", "1"}, // esrgan: the game bakes missing textures with spare GPU time (toa.exe: on unless "0")
             {"Display", "NativeHdIcons", "1"},      // Native (Vulkan): button icons from the port's own HD art above 1x; on by default (btn-hd-1130; toa.exe: on unless "0")
             {"Display", "NativePresentSharp", "1"}, // Native (Vulkan): the window present shrinks the picture with Lanczos-3; on by default (sharp-default-1128, macOS too; toa.exe: on unless "0")
@@ -216,10 +217,14 @@ namespace toa::config
             {"Input", "ButtonIcons", "playstation"}, // button icons: playstation (the game's own) | auto (last device used) | xbox | keyboard
             {"Cheats", "Builtin", ""}, // ids of cheats/builtin.pnach, comma separated (src/cheats.cpp; cheats-1211)
             {"Cheats", "Files", ""}, TOA_CHEATS_JP_KEYS // the player's .pnach files in <data folder>/cheats, ';' separated
-            {"Cheats", "ExpMultiplier", "1"}, // 1 | 2 | 4 | 8 | 16: battle rewards times N (src/mult_cheats.h; USA disc)
+            {"Cheats", "ExpMultiplier", "1"}, // 1 | 2 | 4 | 8 | 16: battle rewards times N (src/mult_cheats.h)
             {"Cheats", "GaldMultiplier", "1"},
             {"Cheats", "ArteUsageMultiplier", "1"},
-            {"Cheats", "NoEncounters", "0"}, // 1: enemies in towns and dungeons start no battle (src/mult_cheats.h; USA disc)
+            {"Cheats", "ExpMultiplierJP", "1"},
+            {"Cheats", "GaldMultiplierJP", "1"},
+            {"Cheats", "ArteUsageMultiplierJP", "1"},
+            {"Cheats", "NoEncounters", "0"}, // 1: enemies in towns and dungeons start no battle (src/mult_cheats.h)
+            {"Cheats", "NoEncountersJP", "0"},
             {"Launcher", "Theme", "system"},
             {"Launcher", "Resume", "0"},
             {"Launcher", "State", "quick.state"},
@@ -324,7 +329,7 @@ namespace toa::config
             return oneOf(value, {"off", "missable", "all"});
         if (section == "Game" && key == "SaveFormat")
             return oneOf(value, {"card", "toasave"});
-        if (section == "Game" && (key == "Autosave" || key == "TitleMenu"))
+        if (section == "Game" && (key == "Autosave" || key == "TitleMenu" || key == "StoryMarker"))
             return oneOf(value, {"on", "off"});
         if (section == "Game" && key == "NewGamePlusGrade")
             return !value.empty() && value.size() <= 7u &&
@@ -338,7 +343,7 @@ namespace toa::config
             if (key == "Aspect")
                 return oneOf(value, {"4:3", "16:9", "stretch"});
             if (key == "Widescreen")
-                return oneOf(value, {"off", "16:9", "21:9", "32:9"});
+                return oneOf(value, {"off", "16:9", "21:9", "43:18", "32:9"});
             if (key == "Vsync")
                 return oneOf(value, {"0", "1", "2"});
             if (key == "Anisotropy" || key == "NativeAnisotropy")
@@ -347,8 +352,10 @@ namespace toa::config
                 return oneOf(value, {"off", "cubic"});
             if (key == "NativeTexUpscale")
                 return oneOf(value, {"off", "xbrz2", "hybrid2", "esrgan"});
-            if (key == "NativeTexCacheMB") // a whole number of MB, 1024..65536 (the page offers whole GB, 1..64)
+            if (key == "NativeTexCacheMB") // auto, or a whole number of MB, 1024..65536 (the page offers whole GB, 1..64)
             {
+                if (value == "auto")
+                    return true;
                 if (value.empty() || value.size() > 5 || value[0] == '0' || value.find_first_not_of("0123456789") != std::string::npos)
                     return false;
                 const int mb = std::stoi(std::string(value));
@@ -380,9 +387,10 @@ namespace toa::config
             return oneOf(value, {"sinc", "off", "linear"});
         if (section == "Cheats" && (key == "Builtin" || key == "Files" TOA_CHEATS_JP_KEY_OK(key)))
             return cheats::validCheatsValue(std::string(value)); // entries are checked one by one (src/cheats.cpp, the page)
-        if (section == "Cheats" && (key == "ExpMultiplier" || key == "GaldMultiplier" || key == "ArteUsageMultiplier"))
+        if (section == "Cheats" && (key == "ExpMultiplier" || key == "GaldMultiplier" || key == "ArteUsageMultiplier" ||
+                                    key == "ExpMultiplierJP" || key == "GaldMultiplierJP" || key == "ArteUsageMultiplierJP"))
             return cheats::validMultiplier(std::string(value));
-        if (section == "Cheats" && key == "NoEncounters")
+        if (section == "Cheats" && (key == "NoEncounters" || key == "NoEncountersJP"))
             return oneOf(value, {"0", "1"});
         if (section == "Input" && key == "ButtonIcons")
             return oneOf(value, {"playstation", "auto", "xbox", "keyboard"});

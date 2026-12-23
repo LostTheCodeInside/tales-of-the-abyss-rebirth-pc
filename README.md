@@ -23,7 +23,7 @@ program for Windows, Linux and macOS. Same story, same battles, same world, now 
 load. The game's program is recompiled to C++ ahead of time, so there is no emulator and no BIOS in between.
 
 > [!IMPORTANT]
-> Bring your own disc: you need a disc image of the **USA release (SLUS-21386)** or, on Windows and Linux, the
+> Bring your own disc: you need a disc image of the **USA release (SLUS-21386)** or the
 > **Japanese release (SLPS-25586, experimental)**. Nothing from the game is included.
 
 <p align="center">
@@ -49,7 +49,7 @@ load. The game's program is recompiled to C++ ahead of time, so there is no emul
 
 ## What's new in 0.5.0
 
-- **Japanese disc:** play your own SLPS-25586 disc image, with its own saves (experimental, Windows and Linux).
+- **Japanese disc:** play your own SLPS-25586 disc image, with its own saves (experimental).
 - **Widescreen:** see more of the world on 16:9, 21:9 and 32:9 screens (experimental).
 - **In-game settings:** press F1, or hold SELECT + START for a second.
 - **Smoother above 60 fps:** evenly spaced frames on Windows and Linux.
@@ -63,7 +63,7 @@ Everything else is in the [changelog](CHANGELOG.md).
 | | |
 |:---:|---|
 | <img src="docs/images/tile-picture.svg" width="36" alt=""><br>**Picture** | 1x to 8x internal resolution, or matched to your monitor; 4:3, 16:9 or fill the window; the port's own Vulkan renderer, or PCSX2's GS renderer (Windows)<br><sub>PlayStation 2: 640×448, 4:3</sub> |
-| <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | Shows more of the world at 16:9, 21:9 or 32:9, with menus at their normal size (experimental; Japanese disc: 16:9 only)<br><sub>PlayStation 2: 4:3</sub> |
+| <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | Shows more of the world at 16:9, 21:9 or 32:9, with menus at their normal size (experimental)<br><sub>PlayStation 2: 4:3</sub> |
 | <img src="docs/images/tile-upscaling.svg" width="36" alt=""><br>**Upscaling** | Makes the game look sharper than it did on a PS2: texture upscaling (xBRZ, Hybrid, or AI on Windows), and texture packs in PCSX2's format (Windows and Linux)<br><sub>PlayStation 2: original textures</sub> |
 
 ### How it plays
@@ -107,7 +107,7 @@ No. The game's program was translated to native code ahead of time and runs dire
 can pick the port's own Vulkan renderer or, on Windows, PCSX2's GS renderer.
 
 **Which disc do I need?**  
-The USA release, SLUS-21386. An undubbed image made from the USA disc works too. On Windows and Linux you can also use
+The USA release, SLUS-21386. An undubbed image made from the USA disc works too. You can also use
 the Japanese release, SLPS-25586 (experimental). Other releases are not supported.
 
 **Does it run on Steam Deck?**  
@@ -128,10 +128,10 @@ Python 3: [docs/BUILDING.md](docs/BUILDING.md).
   holds rights to the game.
 - This repository and its releases contain **no game data**: no disc image, no files from the disc, no graphics,
   sound, music or movies. The game's executable holds the game's program translated to native code only; at every
-  start it reads the game's data from your disc image. The one exception is the battle subtitles: their English text was
-  written by listening to the voices and is built into the releases, not kept in this repository.
-- To play you need your own copy of the USA disc or, on Windows and Linux, the Japanese disc. Other releases are not
-  supported.
+  start it reads the game's data from your disc image. The one exception is the battle subtitles: their text (English for
+  the USA disc, romaji for the Japanese disc) was written by listening to the voices and is built into the releases, not
+  kept in this repository.
+- To play you need your own copy of the USA disc or the Japanese disc. Other releases are not supported.
 - The project sells nothing.
 
 ## Credits and licence

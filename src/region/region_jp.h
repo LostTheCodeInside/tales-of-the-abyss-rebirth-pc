@@ -43,14 +43,8 @@ std::vector<std::string> toaCheatsReload(const std::vector<std::string> &files);
 #define TOA_CHEATS_JP_KEY_OK(k) || (k) == "BuiltinJP" || (k) == "FilesJP"
 // Defaults of the JP program (main.cpp applySettings, before the toa.ini keys are read): a feature not yet proven
 // on the JP release ignores its toa.ini key and stays off; the environment (a test run) still sets it.
-// Widescreen: off and 16:9 passed their gates on JP; 21:9 / 32:9 (or any other value) in toa.ini count as off.
 // World map music fix (TOA_WM_MUSIC_FIX): addresses mapped, the story stretch / script variables read on USA only.
 #define TOA_REGION_DEFAULTS \
-    if (const std::string wide_ = get("Display", "Widescreen"); !environment("PS2X_WIDESCREEN") && !wide_.empty() && wide_ != "off" && wide_ != "16:9") \
-    { \
-        std::fprintf(stderr, "[region] Japan: toa.ini Widescreen=%s: only off and 16:9 work on this disc for now: off\n", wide_.c_str()); \
-        setEnvironment("PS2X_WIDESCREEN", "off"); \
-    } \
     if (!environment("TOA_WM_MUSIC_FIX")) /* world map music fix: story stretch read on USA only */ \
         setEnvironment("TOA_WM_MUSIC_FIX", "0");
 
@@ -61,6 +55,64 @@ namespace toa_region_jp
         uint32_t usa, jp;
     };
     inline constexpr AddressPair kAddresses[] = {
+        {0x005D780Cu, 0x005D99D4u}, // autosave / Continue
+        {0x00615300u, 0x0064C1C0u}, // autosave / Continue
+        {0x00615660u, 0x0064C530u}, // autosave / Continue
+        {0x005D68ACu, 0x005D7780u}, // autosave / Continue
+        {0x005D8010u, 0x005D9918u}, // autosave / Continue
+        {0x005F4FBCu, 0x005F78BCu}, // autosave / Continue
+        {0x005E60DCu, 0x005E89ECu}, // autosave / Continue
+        {0x00350ED0u, 0x002D3460u}, // autosave / Continue
+        {0x00350B80u, 0x002D3100u}, // autosave / Continue
+        {0x00383F60u, 0x00306184u}, // autosave / Continue
+        {0x00383F74u, 0x00306198u}, // autosave / Continue
+        {0x00383FB0u, 0x003061D4u}, // autosave / Continue
+        {0x00646D90u, 0x00628210u}, // autosave / Continue
+        {0x005D3820u, 0x005D50D0u}, // autosave / Continue
+        {0x00647614u, 0x00628A94u}, // autosave / Continue
+        {0x00646E30u, 0x006282B0u}, // autosave / Continue
+        {0x006475ACu, 0x00628A2Cu}, // autosave / Continue
+        {0x00646F84u, 0x00628404u}, // autosave / Continue
+        {0x00647030u, 0x006284B0u}, // autosave / Continue
+        {0x006470D0u, 0x00628550u}, // autosave / Continue
+        {0x00363EF0u, 0x002E6580u}, // autosave / Continue
+        {0x006179A0u, 0x005F8DF0u}, // autosave / Continue
+        {0x005E8C58u, 0x005EB568u}, // autosave / Continue
+        {0x00199550u, 0x001A7870u}, // autosave / Continue
+        {0x001992A8u, 0x001A75C8u}, // autosave / Continue
+        {0x00199650u, 0x001A7970u}, // autosave / Continue
+        {0x00198470u, 0x001A6790u}, // autosave / Continue
+        {0x00198580u, 0x001A68A0u}, // autosave / Continue
+        {0x00198510u, 0x001A6830u}, // autosave / Continue
+        {0x0064A2C4u, 0x0062BB14u}, // autosave / Continue
+        {0x002B12B0u, 0x0034C0D0u}, // autosave / Continue
+        {0x002B1240u, 0x0034C060u}, // autosave / Continue
+        {0x00328010u, 0x003C6F00u}, // autosave / Continue
+        {0x00005AC0u, 0x000059F8u}, // gp offset of the bound texture raster
+        // Battle subtitles
+        {0x0011A450u, 0x00128770u},
+        {0x002A1560u, 0x002AF710u},
+        {0x002A16E0u, 0x002AF890u},
+        {0x002A2F40u, 0x002B1100u},
+        {0x002A3420u, 0x002B15E0u},
+        {0x002A4610u, 0x002B27D0u},
+        {0x002A4680u, 0x002B2840u},
+        {0x002A4720u, 0x002B28E0u},
+        {0x002A53F0u, 0x002B35B0u},
+        {0x002A62A0u, 0x002B4460u},
+        {0x002A6500u, 0x002B46C0u},
+        {0x002A6560u, 0x002B4720u},
+        {0x002ABCA0u, 0x003468E0u},
+        {0x002D96B0u, 0x00374460u},
+        {0x003687D0u, 0x002EAE60u},
+        {0x005D86E0u, 0x005DA840u},
+        {0x005E8C48u, 0x005EB558u},
+        {0x00615148u, 0x0064C008u},
+        {0x0067B500u, 0x0067DBB0u},
+        {0x0067B5A0u, 0x0067DC50u},
+        {0x0067D310u, 0x0067FB90u},
+        {0x0067D360u, 0x0067FBE0u},
+        {0x006AC8A8u, 0x006AEF58u},
         {0x00100008u, 0x00100008u}, // crt0 entry, same
         {0x00111E10u, 0x00111E10u}, // sceCdRead, SDK at the same address (find_sdk on SLPS_255.86)
         {0x00117AB0u, 0x00125E90u}, // fuzzy84 src/skip_intro.cpp
@@ -201,6 +253,7 @@ namespace toa_region_jp
         {0x00217380u, 0x002256D0u}, // reloc src/fast_load.cpp
         {0x0021C320u, 0x0022A670u}, // reloc src/field60.cpp
         {0x0022D2E0u, 0x0023B5F0u}, // reloc tools/gen_local.py
+        {0x002301B0u, 0x0023E4C0u}, // Grade add src/mult_cheats.cpp
         {0x00233048u, 0x00241358u}, // same tools/gen_local.py
         {0x00260AC0u, 0x0026EB60u}, // manual src/cutscene_skip.cpp (native 0x40F, map/main.csv)
         {0x00269D94u, 0x00277E30u}, // reloc src/autosave_card.cpp
@@ -226,7 +279,10 @@ namespace toa_region_jp
         {0x00281F54u, 0x00290144u}, // same src/ee_native.cpp
         {0x00281F7Cu, 0x0029016Cu}, // same src/ee_native.cpp
         {0x00281F98u, 0x00290188u}, // same src/ee_native.cpp
+        {0x00289C40u, 0x00297E30u}, // arte use src/mult_cheats.cpp
+        {0x0028B570u, 0x00299760u}, // src/extra_artes.cpp
         {0x0028DDB0u, 0x0029BFA0u}, // reloc src/field60.cpp
+        {0x0028E3E0u, 0x0029C5D0u}, // reloc src/npc_unstick.cpp
         {0x0028EC00u, 0x0029CDF0u}, // reloc src/field60.cpp
         {0x0028FED0u, 0x0029E0C0u}, // same src/field60.cpp
         {0x00291F10u, 0x002A0100u}, // reloc tools/gen_local.py
@@ -246,19 +302,34 @@ namespace toa_region_jp
         {0x00292228u, 0x002A0418u}, // same src/ee_native.cpp
         {0x002929C0u, 0x002A0BB0u}, // same tools/gen_local.py
         {0x002930C0u, 0x002A12B0u}, // reloc tools/gen_local.py
+        {0x00293630u, 0x002A1820u}, // title menu and Grade Shop
+        {0x00293820u, 0x002A1A10u}, // title menu and Grade Shop
+        {0x00294390u, 0x002A2580u}, // title menu and Grade Shop
         {0x002A25D8u, 0x002B0788u}, // reloc src/widescreen.h
         {0x002A25E8u, 0x002B0798u}, // reloc src/widescreen.h
         {0x002A25F8u, 0x002B07A8u}, // reloc src/widescreen.h
         {0x002A505Cu, 0x002B321Cu}, // reloc src/widescreen.h
         {0x002ADBC0u, 0x00348800u}, // reloc src/fmv/sofdec.cpp
+        {0x002B0450u, 0x002C4140u}, // title menu and Grade Shop
+        {0x002B1380u, 0x0034C1A0u}, // title menu and Grade Shop
+        {0x002B13D0u, 0x0034C1F0u}, // title menu and Grade Shop
+        {0x002B1CA0u, 0x0034CAC0u}, // title menu and Grade Shop
+        {0x002B2A10u, 0x0034D7C0u}, // title menu and Grade Shop
+        {0x002B3424u, 0x0034E1E4u}, // title menu and Grade Shop
         {0x002B49A8u, 0x0034F768u}, // reloc src/widescreen.h
         {0x002B5F40u, 0x00350D00u}, // reloc src/widescreen.h
+        {0x002BB140u, 0x00355F00u}, // symbol contact src/mult_cheats.cpp
         {0x002BD660u, 0x00358420u}, // reloc src/field60.cpp
         {0x002C26F0u, 0x0035D4B0u}, // reloc src/field60.cpp
         {0x002C2970u, 0x0035D730u}, // reloc src/field60.cpp
         {0x002C8240u, 0x00363000u}, // reloc src/fast_load.cpp
         {0x002D07A0u, 0x0036B560u}, // reloc src/se_bank_ready.cpp
+        {0x002E0470u, 0x0037B220u}, // card rescan
+        {0x002E06D0u, 0x0037B480u}, // card close
+        {0x002E07F0u, 0x0037B5A0u}, // card open
         {0x002E0860u, 0x0037B610u}, // reloc src/fast_load.cpp
+        {0x002E08DCu, 0x0037B68Cu}, // last nop after the card tick
+        {0x002E2850u, 0x0037D5C0u}, // save block builder
         {0x00316C30u, 0x003B3C70u}, // reloc src/field60.cpp
         {0x00316DE0u, 0x003B3E20u}, // reloc src/field60.cpp
         {0x0032AFE0u, 0x00117F90u}, // reloc src/ee_native.cpp
@@ -296,6 +367,8 @@ namespace toa_region_jp
         {0x0032E140u, 0x0011B0F0u}, // reloc src/field60.cpp
         {0x0032FBB0u, 0x0011CB60u}, // reloc src/widescreen.h
         {0x00330490u, 0x0011D440u}, // manual src/cutscene_skip.cpp (pad builder, map/main.csv)
+        {0x00334EB0u, 0x00121E60u}, // title menu and Grade Shop
+        {0x00334F10u, 0x00121EC0u}, // title menu and Grade Shop
         {0x00335100u, 0x00122150u}, // reloc src/se_bank_guard.cpp
         {0x00335560u, 0x001225B0u}, // same src/ee_native.cpp
         {0x00335578u, 0x001225C8u}, // same src/ee_native.cpp
@@ -315,11 +388,26 @@ namespace toa_region_jp
         {0x00336D00u, 0x00123D50u}, // reloc src/cri_audio/rna_native.cpp
         {0x00337940u, 0x00124990u}, // reloc: play main BGM, j 0x1244F0 with a2 = 0x7F (as USA j 0x3374A0)
         {0x003383F0u, 0x00125440u}, // reloc src/cutscene_skip.cpp (plays a sound effect)
+        {0x0033E930u, 0x002C0AA0u}, // title menu and Grade Shop
         {0x0033F630u, 0x002C17A0u}, // reloc src/widescreen.h
         {0x0033F750u, 0x002C18C0u}, // reloc src/cutscene_skip.cpp
+        {0x00340E90u, 0x002C3290u}, // title menu and Grade Shop
         {0x00341180u, 0x002C3580u}, // reloc src/save_thumb.cpp
+        {0x00342F70u, 0x002C54D0u}, // src/extra_artes.cpp
         {0x00352790u, 0x002D4D10u}, // calls src/fast_load.cpp
+        {0x0035C7F8u, 0x002DEE68u}, // src/extra_artes.cpp
+        {0x0035E5A0u, 0x002E0C10u}, // src/extra_artes.cpp
+        {0x0035E770u, 0x002E0DE0u}, // src/extra_artes.cpp
+        {0x00361010u, 0x002E3640u}, // src/extra_artes.cpp
+        {0x00367E80u, 0x002EA510u}, // title menu and Grade Shop
+        {0x003685A0u, 0x002EAC30u}, // title menu and Grade Shop
+        {0x0036D9A0u, 0x002EFFE0u}, // src/extra_artes.cpp
+        {0x0036DA4Cu, 0x002F008Cu}, // src/extra_artes.cpp
+        {0x0036DA80u, 0x002F00C0u}, // src/extra_artes.cpp
+        {0x0037D090u, 0x002FF4A0u}, // title menu and Grade Shop
         {0x003884A0u, 0x0030A390u}, // fuzzy88 src/fast_load.cpp
+        {0x003A3F20u, 0x00325B20u}, // src/extra_artes.cpp
+        {0x003A90F0u, 0x0032AC30u}, // title menu and Grade Shop
         {0x003B0DF0u, 0x00332380u}, // fuzzy75 src/fast_load.cpp
         {0x003F32C8u, 0x003F89C8u}, // pair22 src/fast_load.cpp
         {0x0050C6B0u, 0x005122B0u}, // pair5 src/cri_audio/rna_native.cpp
@@ -337,6 +425,7 @@ namespace toa_region_jp
         {0x0052E530u, 0x00534130u}, // pair55 src/cri_audio/rna_native.cpp
         {0x0052E538u, 0x00534138u}, // pair48 src/cri_audio/rna_native.cpp
         {0x00530990u, 0x00536590u}, // pair3 src/cri_audio/rna_native.cpp
+        {0x00567F70u, 0x00567750u}, // src/side_quests.cpp (title table; 0x3171C0 / 0x3B4200 load it - 4)
         {0x005B0000u, 0x00570000u}, // manual src/ee_native.cpp
         {0x005D0BD0u, 0x005D2B50u}, // pair2 src/field60.cpp
         {0x005D54B4u, 0x005D7594u}, // pair1 src/overlays.cpp
@@ -352,7 +441,9 @@ namespace toa_region_jp
         {0x005D79B0u, 0x005D9B78u}, // pair49 src/widescreen.h
         {0x005D7AE0u, 0x005D9CA8u}, // pair17 src/fast_load.cpp
         {0x005D7AE4u, 0x005D9CACu}, // pair src/cutscene_skip.cpp (field map object, addr_pairs gp)
+        {0x005D7B10u, 0x005D9CD8u}, // pair9 src/side_quests.cpp (map table pointer)
         {0x005D7BC0u, 0x005D9D88u}, // pair5 src/field60.cpp
+        {0x005D7C64u, 0x005DA3B0u}, // title menu and Grade Shop
         {0x005D7D08u, 0x005DA488u}, // pair7 runtime/ps2xRuntime/src/lib/ps2_save_state.cpp
         {0x005D7D4Cu, 0x005DA4CCu}, // pair9 src/overlays.cpp
         {0x005D7E78u, 0x005DA5F8u}, // gp src/cutscene_skip.cpp (free sound requests)
@@ -361,6 +452,7 @@ namespace toa_region_jp
         {0x005D8074u, 0x005D997Cu}, // pair33 src/field60.cpp
         {0x005D8078u, 0x005D9980u}, // pair src/cutscene_skip.cpp (pad table pointer, addr_pairs gp)
         {0x005D9008u, 0x005DB140u}, // pair4927 src/field60.cpp
+        {0x005E5400u, 0x005E7D10u}, // title menu and Grade Shop
         {0x005E8C28u, 0x005EB538u}, // pair682 src/widescreen.h
         {0x005F4FC0u, 0x005F78C0u}, // pair38 wm_music.cpp script variable table pointer
         {0x005FDFC8u, 0x00634E88u}, // pair1 runtime/ps2xRuntime/src/lib/ps2_save_state.cpp
@@ -368,37 +460,151 @@ namespace toa_region_jp
         {0x005FE000u, 0x00634EC0u}, // pair4 runtime/ps2xIOP/src/emulator/services/iop_rpc.cpp
         {0x00608320u, 0x0063F1E0u}, // pair13 src/fast_load.cpp
         {0x0061550Cu, 0x0064C3CCu}, // interp(615320..615544) src/fast_load.cpp
+        {0x00615670u, 0x0064C540u}, // title menu and Grade Shop
         {0x00617860u, 0x005E7C60u}, // hilo src/cutscene_skip.cpp (sound effect slots)
         {0x00638A00u, 0x00619E80u}, // pair15 src/save_thumb.cpp
         {0x00638A04u, 0x00619E84u}, // pair src/cutscene_skip.cpp (camp menu flag, addr_pairs hilo btl/field)
         {0x0064B880u, 0x0064E000u}, // manual src/overlays.cpp
         {0x0064B884u, 0x0064E004u}, // manual src/se_bank_guard.cpp
+        {0x0064D7B0u, 0x0064FE50u}, // src/l2_switch.cpp
         {0x006523D8u, 0x00654BD8u}, // BTL RwV3dTransformPoint return (jal 0x19DC50 at 0x654BD0, as USA jal 0x18F930)
+        {0x0065A76Cu, 0x0065CFCCu}, // BTL arte call src/mult_cheats.cpp
         {0x0065B0B0u, 0x0065D830u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065B630u, 0x0065DDB0u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065BE50u, 0x0065E5D0u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065C008u, 0x0065E788u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065C928u, 0x0065F0A8u}, // ovl-sfd src/fmv/sofdec.cpp
+        {0x0065CAD0u, 0x0065F330u}, // src/l2_switch.cpp
+        {0x0065CAE0u, 0x0065F340u}, // src/l2_switch.cpp
         {0x0065CB80u, 0x0065F300u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065D240u, 0x0065F9C0u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065D5F8u, 0x0065FD78u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065DE50u, 0x006605D0u}, // ovl-sfd src/fmv/sofdec.cpp
         {0x0065F318u, 0x00661A98u}, // ovl-sfd src/fmv/sofdec.cpp
+        {0x006656B0u, 0x00667DF0u}, // src/extra_artes.cpp
+        {0x00665810u, 0x00667F50u}, // src/extra_artes.cpp
+        {0x006716E0u, 0x00673EB0u}, // src/l2_switch.cpp
+        {0x00671750u, 0x00673F30u}, // src/l2_switch.cpp
         {0x00679980u, 0x0067BDC0u}, // ovl-field src/field60.cpp
+        {0x0067C7F0u, 0x0067EF40u}, // src/l2_switch.cpp
+        {0x0067CD40u, 0x0067F560u}, // src/l2_switch.cpp
         {0x00685FF0u, 0x006883F0u}, // ovl-field src/field60.cpp
         {0x006875B0u, 0x00689D30u}, // manual src/fmv/sofdec.cpp
         {0x006885E4u, 0x0068A9A4u}, // manual src/field60.cpp
         {0x0068A8D0u, 0x0068CC90u}, // manual src/field60.cpp (ship / Albiore step, jal 0x6BDB30 at 0x68CC88)
         {0x0068CE60u, 0x0068F220u}, // manual src/field60.cpp (ship / Albiore step, jal 0x6BDB30 at 0x68F218)
         {0x0068DED8u, 0x00690838u}, // ovl-btl src/se_bank_guard.cpp
+        {0x006951A0u, 0x00697AD8u}, // BTL Grade call src/mult_cheats.cpp
         {0x0069DFA0u, 0x006A0290u}, // ovl-field src/field60.cpp
         {0x006A0A40u, 0x006A2D30u}, // ovl-field src/field60.cpp
+        {0x006AD320u, 0x006AF9D0u}, // src/l2_switch.cpp
         {0x006BC100u, 0x006BDB30u}, // ovl-field src/field60.cpp
         {0x006D0580u, 0x006CF600u}, // manual src/overlays.cpp
         {0x8F829018u, 0x8F829058u}, // idle pattern lw v0, -0x6FE8(gp)
         {0x8F82A51Cu, 0x8F82A5E4u}, // idle pattern lw v0, -0x5AE4(gp)
         {0x8F83A518u, 0x8F83A5E0u}, // idle pattern lw v1, -0x5AE8(gp) -> -0x5A20
         {0x9382A510u, 0x9382A5D8u}, // idle pattern lbu v0, -0x5AF0(gp)
+        {0x002A69C0u, 0x002B4B80u}, // dialogue log
+        {0x005D16D0u, 0x005D3640u}, // dialogue log
+        {0x005D1720u, 0x005D3690u}, // dialogue log
+        {0x005D1680u, 0x005D35F0u}, // dialogue log
+        {0x0033D550u, 0x002BF5A0u}, // dialogue log
+        {0x002D87E0u, 0x00373590u}, // dialogue log
+        {0x005D5020u, 0x005D6A50u}, // dialogue log
+        {0x002CDF00u, 0x00368CC0u}, // dialogue log
+        {0x002CE020u, 0x00368DE0u}, // dialogue log
+        {0x002CE0A0u, 0x00368E60u}, // dialogue log
+        {0x0033F170u, 0x002C12E0u}, // dialogue log
+        {0x0033F300u, 0x002C1470u}, // dialogue log
+        {0x00349260u, 0x002CB850u}, // dialogue log
+        {0x00349840u, 0x002CBE30u}, // dialogue log
+        {0x00368580u, 0x002EAC10u}, // dialogue log
+        {0x005E55F0u, 0x005E7F00u}, // dialogue log
+        {0x00652AD0u, 0x00655050u}, // dialogue log
+        {0x002A4C80u, 0x002B2E40u}, // dialogue log
+        {0x002A4D20u, 0x002B2EE0u}, // dialogue log
+        {0x002A65D0u, 0x002B4790u}, // dialogue log
+        {0x00317530u, 0x003B4570u}, // dialogue log
+        {0x005E60D4u, 0x005E89E4u}, // dialogue log
+        {0x0024AB30u, 0x00258BD0u}, // dialogue log
+        {0x0024B180u, 0x00259220u}, // dialogue log
+        {0x00250CC0u, 0x0025ED60u}, // dialogue log
+        {0x002514F0u, 0x0025F590u}, // dialogue log
+        {0x002E4950u, 0x00381A30u}, // dialogue log
+        {0x002E4B80u, 0x00381C60u}, // dialogue log
+        {0x002FF310u, 0x0039C350u}, // dialogue log
+        {0x002FF8C0u, 0x0039C900u}, // dialogue log
+        {0x002AB9F0u, 0x00346630u}, // dialogue log, windows of the map
+        {0x002ABB00u, 0x00346740u}, // dialogue log, windows of the map
+        {0x002AC2D0u, 0x00346F10u}, // dialogue log, windows of the map
+        {0x002AC3C0u, 0x00347000u}, // dialogue log, windows of the map
+        {0x002B4500u, 0x0034F2C0u}, // dialogue log, windows of the map
+        {0x002B7B20u, 0x003528E0u}, // dialogue log, windows of the map
+        {0x0031BAE0u, 0x003B87F0u}, // dialogue log, windows of the map
+        {0x0031B0C0u, 0x003B7DD0u}, // skit replay and Extras page
+        {0x0033D4B0u, 0x002BF500u}, // skit replay and Extras page
+        {0x00340910u, 0x002C2BB0u}, // skit replay and Extras page
+        {0x00340CE0u, 0x002C30E0u}, // skit replay and Extras page
+        {0x00342E90u, 0x002C53F0u}, // skit replay and Extras page
+        {0x00343DB0u, 0x002C63A0u}, // skit replay and Extras page
+        {0x003440B0u, 0x002C66A0u}, // skit replay and Extras page
+        {0x003442E0u, 0x002C68D0u}, // skit replay and Extras page
+        {0x00344450u, 0x002C6A40u}, // skit replay and Extras page
+        {0x00346470u, 0x002C8A60u}, // skit replay and Extras page
+        {0x00346560u, 0x002C8B50u}, // skit replay and Extras page
+        {0x00346FA0u, 0x002C9590u}, // skit replay and Extras page
+        {0x00347020u, 0x002C9610u}, // skit replay and Extras page
+        {0x003470A0u, 0x002C9690u}, // skit replay and Extras page
+        {0x003472B0u, 0x002C98A0u}, // skit replay and Extras page
+        {0x00347E50u, 0x002CA440u}, // skit replay and Extras page
+        {0x003481C0u, 0x002CA7B0u}, // skit replay and Extras page
+        {0x003487F0u, 0x002CADE0u}, // skit replay and Extras page
+        {0x00348820u, 0x002CAE10u}, // skit replay and Extras page
+        {0x00348BF0u, 0x002CB1E0u}, // skit replay and Extras page
+        {0x00348F40u, 0x002CB530u}, // skit replay and Extras page
+        {0x00349100u, 0x002CB6F0u}, // skit replay and Extras page
+        {0x00349180u, 0x002CB770u}, // skit replay and Extras page
+        {0x0034C040u, 0x002CE630u}, // skit replay and Extras page
+        {0x0034CF50u, 0x002CF540u}, // skit replay and Extras page
+        {0x00350CE0u, 0x002D3270u}, // skit replay and Extras page
+        {0x00350ED0u, 0x002D3460u}, // skit replay and Extras page
+        {0x00361280u, 0x002E38B0u}, // skit replay and Extras page
+        {0x00361A30u, 0x002E4060u}, // skit replay and Extras page
+        {0x00361D30u, 0x002E4360u}, // skit replay and Extras page
+        {0x00369790u, 0x002EBE20u}, // skit replay and Extras page
+        {0x003BA1F0u, 0x0033E6D0u}, // skit replay and Extras page
+        {0x003BA4A0u, 0x0033E980u}, // skit replay and Extras page
+        {0x003BA890u, 0x0033ED70u}, // skit replay and Extras page
+        {0x0053A390u, 0x00567770u}, // skit replay and Extras page
+        {0x00567940u, 0x00564F60u}, // skit replay and Extras page
+        {0x005D4F60u, 0x005D6990u}, // skit replay and Extras page
+        {0x005D4FC0u, 0x005D69F0u}, // skit replay and Extras page
+        {0x005D51A0u, 0x005D6BD0u}, // skit replay and Extras page
+        {0x005E5AF0u, 0x005E8400u}, // skit replay and Extras page
+        {0x003374A0u, 0x001244F0u}, // skit replay and Extras page
+        {0x005D68D0u, 0x005D77A8u}, // skit replay and Extras page
+        {0x002D2E90u, 0x0036DC40u}, // skit replay and Extras page
+        {0x003385E0u, 0x00125630u}, // skit replay and Extras page
+        {0x005D68D8u, 0x005D77B0u}, // skit replay and Extras page
+        {0x005D68E0u, 0x005D77B8u}, // skit replay and Extras page
+        {0x00340F50u, 0x002C3350u}, // skit replay and Extras page
+        {0x00341130u, 0x002C3530u}, // skit replay and Extras page
+        {0x00340E50u, 0x002C3250u}, // skit replay and Extras page
+        {0x005D7A28u, 0x005D9BF0u}, // skit replay and Extras page
+        {0x005E5960u, 0x005E8270u}, // skit replay and Extras page
+        {0x00308900u, 0x003A5940u}, // widescreen.h, skits
+        {0x00308D60u, 0x003A5DA0u}, // widescreen.h, skits
+        {0x00313A2Cu, 0x003B0A6Cu}, // widescreen.h, skits
+        {0x006165E4u, 0x0064D4B4u}, // widescreen.h, skits
+        {0x00616600u, 0x0064D4D0u}, // widescreen.h, skits
+        {0x006166C8u, 0x0064D598u}, // widescreen.h, skits
+        {0x006166E8u, 0x0064D5B8u}, // widescreen.h, skits
+        {0x001BD2A8u, 0x001CB5C8u}, // map main (28 words) src/sq_map_marks.cpp
+        {0x0055E430u, 0x0055C480u}, // pair14 src/sq_map_marks.cpp town table
+        {0x0055E434u, 0x0055C484u}, // pair13 src/sq_map_marks.cpp dungeon table
+        {0x0066ACF0u, 0x0066D130u}, // map field (5769 words) src/sq_map_marks.cpp
+        {0x00673A20u, 0x00675E60u}, // map field src/sq_map_marks.cpp
+        {0x00674488u, 0x006768D0u}, // manual src/sq_map_marks.cpp return address of the call in sub_00673A20
     };
     consteval uint32_t address(uint32_t usa)
     {
@@ -421,6 +627,10 @@ namespace toa_region_jp
         {"disc", "disc-jp"},
         {"memcards", "memcards-jp"},
         {"Builtin", "BuiltinJP"},
+        {"ExpMultiplier", "ExpMultiplierJP"},
+        {"GaldMultiplier", "GaldMultiplierJP"},
+        {"ArteUsageMultiplier", "ArteUsageMultiplierJP"},
+        {"NoEncounters", "NoEncountersJP"},
         {"Files", "FilesJP"},
         {", not the USA disc (", ", not the Japanese disc ("},
         {"USA disc", "Japanese disc"}, // jp-notfound-1214: toa_jp usage + "disc image not found" text
@@ -481,6 +691,9 @@ namespace toa_region_jp
 }
 
 // The recompiled functions the host code names, by their USA names.
+#define sub_002D96B0_0x2d96b0 sub_00374460_0x374460
+#define sub_002A6500_0x2a6500 sub_002B46C0_0x2b46c0
+#define sub_002A4680_0x2a4680 sub_002B2840_0x2b2840
 #define sub_00117AB0_0x117ab0 sub_00125E90_0x125e90
 #define sub_00118530_0x118530 sub_00126870_0x126870
 #define sub_0011A270_0x11a270 sub_00128590_0x128590
@@ -511,6 +724,9 @@ namespace toa_region_jp
 #define sub_00217380_0x217380 sub_002256D0_0x2256d0
 #define sub_0021C320_0x21c320 sub_0022A670_0x22a670
 // no JP function for sub_00244550: left out (region_lint stops the build if code uses it)
+#define sub_002301B0_0x2301b0 sub_0023E4C0_0x23e4c0
+#define sub_00289C40_0x289c40 sub_00297E30_0x297e30
+#define sub_002BB140_0x2bb140 sub_00355F00_0x355f00
 #define sub_00260AC0_0x260ac0 sub_0026EB60_0x26eb60
 #define sub_00281D28 sub_0028FF18
 #define sub_00281D28_0x281d28 sub_0028FF18_0x28ff18
@@ -545,3 +761,28 @@ namespace toa_region_jp
 #define sub_00352790_0x352790 sub_002D4D10_0x2d4d10
 #define sub_003884A0_0x3884a0 sub_0030A390_0x30a390
 #define sub_003B0DF0_0x3b0df0 sub_00332380_0x332380
+#define sub_002B1CA0_0x2b1ca0 sub_0034CAC0_0x34cac0
+#define sub_002B12B0_0x2b12b0 sub_0034C0D0_0x34c0d0
+#define sub_002B1240_0x2b1240 sub_0034C060_0x34c060
+#define sub_002B2A10_0x2b2a10 sub_0034D7C0_0x34d7c0
+#define sub_002B13D0_0x2b13d0 sub_0034C1F0_0x34c1f0
+#define sub_002B1380_0x2b1380 sub_0034C1A0_0x34c1a0
+#define sub_003A90F0_0x3a90f0 sub_0032AC30_0x32ac30
+#define sub_0037D090_0x37d090 sub_002FF4A0_0x2ff4a0
+#define sub_00340E90_0x340e90 sub_002C3290_0x2c3290
+#define sub_0031B0C0_0x31b0c0 sub_003B7DD0_0x3b7dd0
+#define sub_00340910_0x340910 sub_002C2BB0_0x2c2bb0
+#define sub_00340CE0_0x340ce0 sub_002C30E0_0x2c30e0
+#define sub_0034C040_0x34c040 sub_002CE630_0x2ce630
+#define sub_0034CF50_0x34cf50 sub_002CF540_0x2cf540
+#define sub_00369790_0x369790 sub_002EBE20_0x2ebe20
+#define sub_003BA1F0_0x3ba1f0 sub_0033E6D0_0x33e6d0
+#define sub_003BA4A0_0x3ba4a0 sub_0033E980_0x33e980
+#define sub_003BA890_0x3ba890 sub_0033ED70_0x33ed70
+#define sub_003374A0_0x3374a0 sub_001244F0_0x1244f0
+#define sub_003385E0_0x3385e0 sub_00125630_0x125630
+#define sub_00340F50_0x340f50 sub_002C3350_0x2c3350
+#define sub_00341130_0x341130 sub_002C3530_0x2c3530
+#define sub_00340E50_0x340e50 sub_002C3250_0x2c3250
+#define sub_00308900_0x308900 sub_003A5940_0x3a5940
+#define sub_00308D60_0x308d60 sub_003A5DA0_0x3a5da0

@@ -9,13 +9,12 @@ import { parseBinding, keyLabel, padLabel, padFamily, firstPad } from './input.j
 const SCALE_HINTS = { 1: 'PS2 resolution', 2: '≈ 720p', 3: '≈ 1080p', 4: '≈ 1440p', 5: '≈ 1800p', 6: '≈ 4K', 7: '≈ 2520p', 8: '≈ 5K' };
 const ASPECTS = [['4:3', '4:3'], ['16:9', '16:9'], ['stretch', 'Fill window']];
 // Hor+ wide view (toa.exe PS2X_WIDESCREEN): the game shows more to the sides and sets the picture's shape itself, so Aspect ratio waits while it is on.
-const WIDESCREENS = [['off', 'Off'], ['16:9', '16:9'], ['21:9', '21:9'], ['32:9', '32:9']];
+// [toa.ini value, text, the picture's ratio] (ps2_widescreen.h has the same modes: 21:9 is 2560x1080's 64:27, 43:18 is 3440x1440).
+const WIDESCREENS = [['off', 'Off'], ['16:9', '16:9', 16 / 9], ['21:9', '21:9', 64 / 27], ['43:18', '3440×1440', 43 / 18], ['32:9', '32:9', 32 / 9]];
 const WIDESCREEN_HINT = "Shows more of the world to the sides. Menus keep their size. Pick your screen's shape. Experimental.";
-// The Japanese release has 16:9 only for now: toa_jp reads a wider value (kept from the USA disc) as off, and so does this page.
 const jpDisc = () => state.disc?.release?.id === 'jp';
-const widescreens = () => (jpDisc() ? WIDESCREENS.slice(0, 2) : WIDESCREENS);
-const WIDESCREEN_HINT_JP = 'Shows more of the world to the sides. Menus keep their size. 16:9 only on the Japanese disc for now. Experimental.';
-const widescreenOn = () => widescreens().some(([value]) => value !== 'off' && value === state.settings['Display.Widescreen']);
+const wideMode = () => WIDESCREENS.find(([value, , ratio]) => ratio && value === state.settings['Display.Widescreen']);
+const widescreenOn = () => Boolean(wideMode());
 const VSYNC = [['0', 'Off'], ['1', 'On'], ['2', 'Fast']];
 const VSYNC_HINTS = {
   0: 'Off. Quickest response, but the picture can tear.',
@@ -148,7 +147,7 @@ export function settingsSummary() {
   const s = state.settings;
   const renderer = s['Display.Renderer'] ?? 'native-vk';
   const aspect = ASPECTS.find(([value]) => value === s['Display.Aspect'])?.[1] ?? '4:3';
-  const shape = widescreenOn() ? ['Display.Widescreen', `Widescreen ${s['Display.Widescreen']}`] : ['Display.Aspect', aspect]; // widescreen sets the shape, so its chip stands in for Aspect
+  const shape = widescreenOn() ? ['Display.Widescreen', `Widescreen ${wideMode()[1]}`] : ['Display.Aspect', aspect]; // widescreen sets the shape, so its chip stands in for Aspect
   const rawMode = s['Display.Mode'];
   const mode = MODES.find(([value]) => value === (rawMode === 'exclusive' ? 'borderless' : rawMode))?.[1] ?? 'Windowed';
   if (renderer === 'builtin') return [['Display.RendererNote', 'Built-in renderer'], shape, ['Display.Mode', mode]];
@@ -246,19 +245,17 @@ function shoulderText(name, own) {
   return places.length ? `${name} is ${places.join(' and ')}.` : '';
 }
 function extraArtesRow() {
-  const off = jpDisc();
-  return row('Game.ExtraArtes', 'Second artes page', off ? 'Not available on the Japanese disc yet.'
-    : ['In the artes menu, press L3 to open a second page of artes and shortcuts. In battle, hold L1 to use it.',
+  return row('Game.ExtraArtes', 'Second artes page',
+    ['In the artes menu, press L3 to open a second page of artes and shortcuts. In battle, hold L1 to use it.',
       shoulderText('L3', 'LeftStick'), shoulderText('L1', 'LeftShoulder')].filter(Boolean).join(' '),
-  toggle('Game.ExtraArtes', off), { disabled: off });
+    toggle('Game.ExtraArtes'));
 }
 function l2SwitchRow() {
-  const off = jpDisc();
-  return row('Game.L2Switch', 'Quick character switch', off ? 'Not available on the Japanese disc yet.'
-    : ['In battle, hold L2 and press left or right on the D-pad to play as the previous or next character. '
+  return row('Game.L2Switch', 'Quick character switch',
+    ['In battle, hold L2 and press left or right on the D-pad to play as the previous or next character. '
       + 'You need the Moon Selector, as in the battle menu. If free run is on L2 in the game\'s button settings, '
       + 'left and right on the D-pad no longer steer it; the left stick still does.', shoulderText('L2', '+LeftTrigger')].filter(Boolean).join(' '),
-  toggle('Game.L2Switch', off), { disabled: off });
+    toggle('Game.L2Switch'));
 }
 
 // Volume per class (audio-vol-1214): 0-100 in steps of 5, 100 = the sound as without the setting. Mute wins over all four.
@@ -388,7 +385,6 @@ function rendererNote() {
 // steps get finer with the internal resolution and soften with FXAA; the circle turns into an ellipse when the
 // aspect setting stretches the picture. It follows the slider while it is dragged.
 // Widescreen in the preview: picture width at the 4:3 picture's height (140 px), fitted into the screen's 252 px inside.
-const WIDE_RATIOS = { '16:9': 16 / 9, '21:9': 21 / 9, '32:9': 32 / 9 };
 const wideNote = (wide) => (wide === '16:9' ? 'fills a 16:9 screen' : 'letterboxed on a 16:9 screen');
 const ASPECT_NOTES = { '4:3': 'bars at the sides', '16:9': 'stretched to 16:9', stretch: 'stretched to the window' };
 let preview = null;
@@ -411,18 +407,19 @@ function paintPreview(scale = effectiveScale()) {
   const shown = builtin ? 1 : scale;
   preview.wedge.style.clipPath = stairs(shown * 4);
   preview.root.classList.toggle('is-stretched', aspect !== '4:3');
-  const wide = widescreenOn() ? state.settings['Display.Widescreen'] : null;
+  const wide = wideMode()?.[1] ?? null;
+  const wideText = wide?.includes(':') ? `Widescreen ${wide}` : wide; // 3440×1440 says it by itself, and the line stays one line
   preview.root.classList.toggle('is-wide', Boolean(wide));
   if (wide) {
-    const width = 140 * WIDE_RATIOS[wide];
+    const width = 140 * wideMode()[2];
     preview.root.style.setProperty('--ws-w', `${width}px`);
     preview.root.style.setProperty('--ws-side', `${(width - 188) / 2}px`);
     preview.root.style.setProperty('--ws-k', String(Math.min(1, 252 / width)));
   }
   preview.root.classList.toggle('is-smooth', (pcsx2 || isNative()) && state.settings[fxaaKey()] === '1');
   preview.value.textContent = `${shown}×`;
-  preview.hint.textContent = builtin ? `Built-in renderer: PS2 resolution${wide ? ` · Widescreen ${wide}` : ''}`
-    : wide ? `${SCALE_HINTS[shown]} · Widescreen ${wide}, ${wideNote(wide)}` : `${SCALE_HINTS[shown]} · ${aspect === 'stretch' ? 'Fill' : aspect}, ${ASPECT_NOTES[aspect]}`;
+  preview.hint.textContent = builtin ? `Built-in renderer: PS2 resolution${wide ? ` · ${wideText}` : ''}`
+    : wide ? `${SCALE_HINTS[shown]} · ${wideText}, ${wideNote(wide)}` : `${SCALE_HINTS[shown]} · ${aspect === 'stretch' ? 'Fill' : aspect}, ${ASPECT_NOTES[aspect]}`;
   preview.root.setAttribute('aria-label', `Picture preview: ${shown} times resolution, ${wide ? `widescreen ${wide}, ${wideNote(wide)}` : ASPECT_NOTES[aspect]}`);
 }
 
@@ -533,8 +530,9 @@ on('prebakeLine', ({ run, line }) => {
   if (applyLine(bake, line, run)) paintBake();
 });
 
-// AI texture cache size (texcache-size-1203): toa.ini Display.NativeTexCacheMB, 1024..65536 MB in whole GB (toa.exe passes it
+// AI texture cache size (texcache-size-1203): toa.ini Display.NativeTexCacheMB, auto (not chosen yet) or 1024..65536 MB in whole GB (toa.exe passes it
 // on as PS2X_NATIVE_TEX_CACHE_MB). 1 / 2 / 4 / 8 GB or Custom (a number of GB, saved on Enter or when the field loses focus).
+// Not chosen yet: the button of the size that applies at this Scale is lit (cacheInfo's texDefaults, src/tex_cache_size.h), none until it is read.
 // The line under it: what the cache takes now and the free space on its drive (cacheInfo, read when the page is drawn).
 const CACHE_SIZES = [['1024', '1 GB'], ['2048', '2 GB'], ['4096', '4 GB'], ['8192', '8 GB']];
 let cacheCustom = false;
@@ -542,7 +540,8 @@ let texInfo = null;
 const gb = (bytes) => { const v = bytes / 2 ** 30; return `${v >= 10 || Number.isInteger(v) ? Math.round(v) : v.toFixed(1)} GB`; };
 function cacheSizeRow() {
   const raw = state.settings['Display.NativeTexCacheMB'];
-  const mb = /^[1-9][0-9]{0,4}$/.test(raw ?? '') && +raw >= 1024 && +raw <= 65536 ? +raw : 2048;
+  const chosen = /^[1-9][0-9]{0,4}$/.test(raw ?? '') && +raw >= 1024 && +raw <= 65536;
+  const mb = chosen ? +raw : texInfo?.texDefaults?.[Math.max(1, Math.min(8, effectiveScale())) - 1] ?? 2048;
   const preset = CACHE_SIZES.some(([value]) => +value === mb);
   const custom = cacheCustom || !preset;
   const pick = (value) => (event) => {
@@ -554,7 +553,7 @@ function cacheSizeRow() {
   };
   const choices = h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': 'label-Display.NativeTexCacheMB' },
     ...[...CACHE_SIZES, ['custom', 'Custom']].map(([value, label]) => h('button', {
-      class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(value === 'custom' ? custom : !custom && +value === mb), onclick: pick(value),
+      class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(value === 'custom' ? custom : !custom && (chosen || !!texInfo) && +value === mb), onclick: pick(value),
     }, icon('check', 'icon--sm'), label)));
   const field = h('input', {
     class: 'field', id: 'cache-custom', type: 'number', min: '1', max: '64', step: '1', inputmode: 'numeric', value: String(Math.round(mb / 1024)),
@@ -576,6 +575,7 @@ function cacheSizeRow() {
   const warn = h('div', { class: 'cache-size__warn small', id: 'cache-warn', role: 'status' }, warnText(mb));
   if (!texInfo) call('cacheInfo', {}, 0).then((info) => {
     texInfo = info;
+    if (!chosen && !cacheCustom && document.getElementById('cache-usage')) { rerender('settings'); return; }
     const u = document.getElementById('cache-usage'), w = document.getElementById('cache-warn');
     if (u) u.textContent = usageText(mb);
     if (w) w.textContent = warnText(mb);
@@ -584,7 +584,7 @@ function cacheSizeRow() {
     h('div', {},
       h('div', { class: 'row__title', id: 'label-Display.NativeTexCacheMB' }, 'AI texture cache'),
       h('div', { class: 'row__supporting' },
-        'How much disk space the prepared textures may take. Lower it and the oldest textures are removed the next time the game runs. Textures prepared before playing stay.'),
+        'How much disk space the prepared textures may take. Lower it and the oldest textures are removed the next time the game runs. Textures prepared before playing are the last to go.'),
       overrideNote('Display.NativeTexCacheMB')),
     h('div', { class: 'cache-size__pick' }, choices,
       h('label', { class: `cache-size__custom ${custom ? '' : 'is-off'}` }, field, h('span', {}, 'GB'))),
@@ -909,8 +909,8 @@ export function renderSettings(section) {
       h('button', { class: 'side-tabs__item', type: 'button', 'data-section': id, onclick: () => jumpTo(id) }, label))),
     card('screen', 'Screen', 'How the game fits your display.',
       row('Display.Mode', 'Display mode', MODE_HINTS[mode], group('Display.Mode', MODES, false, mode), { variants: Object.values(MODE_HINTS) }),
-      row('Display.Widescreen', 'Widescreen', jpDisc() ? WIDESCREEN_HINT_JP : WIDESCREEN_HINT,
-        group('Display.Widescreen', widescreens(), false, widescreenOn() ? state.settings['Display.Widescreen'] : 'off')),
+      row('Display.Widescreen', 'Widescreen', WIDESCREEN_HINT,
+        group('Display.Widescreen', WIDESCREENS, false, widescreenOn() ? state.settings['Display.Widescreen'] : 'off')),
       widescreenOn()
         ? row('Display.Aspect', 'Aspect ratio', 'Set by Widescreen.', group('Display.Aspect', ASPECTS, true, null), { disabled: true })
         : row('Display.Aspect', 'Aspect ratio', 'The game draws 4:3. 16:9 and Fill window stretch it.',

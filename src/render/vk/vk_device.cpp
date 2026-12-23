@@ -44,6 +44,10 @@
 #include "gs_draw_ps_exact_gsround_spirv.h"
 #include "gs_draw_ps_gsround_spirv.h"
 #endif
+#ifndef TOA_RENDER_NO_OWN_SPIRV // a macOS prebuilt shader dir without the two variants: PS2X_NATIVE_OWN_PIXEL is compiled out
+#include "gs_draw_ps_exact_own_gsround_spirv.h"
+#include "gs_draw_ps_exact_own_spirv.h"
+#endif
 #ifndef TOA_RENDER_NO_ANISO_SPIRV // a macOS prebuilt shader dir without the four variants: PS2X_NATIVE_ANISOTROPY is compiled out
 #include "gs_draw_ps_aniso_spirv.h"
 #include "gs_draw_ps_exact_aniso_spirv.h"
@@ -57,6 +61,13 @@
 #include "gs_overlay_ps_spirv.h"
 #include "gs_overlay_vs_spirv.h"
 #include "gs_present_cs_spirv.h"
+#ifndef TOA_RENDER_NO_DEPTH_MASK_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_DEPTH_MASK is compiled out
+#include "gs_memory_mask_spirv.h"
+#endif
+#ifndef TOA_RENDER_NO_MERGE_DIRECT_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_MERGE_DIRECT is compiled out
+#include "gs_present_direct_cs_spirv.h"
+#endif
+#include "../gs_present_direct.h"
 #ifndef TOA_RENDER_NO_WARP_SPIRV // a macOS prebuilt shader dir without the warp headers: the warp is compiled out
 #include "gs_warp_luma_spirv.h"
 #include "gs_warp_flow1_spirv.h"
@@ -182,6 +193,7 @@ namespace toa::render
     X(vkCmdCopyImageToBuffer) \
     X(vkCmdBlitImage) \
     X(vkCmdCopyImage) \
+    X(vkCmdClearColorImage) \
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
     X(vkCmdBindVertexBuffers) \
@@ -218,8 +230,7 @@ namespace toa::render
     X(vkAcquireNextImageKHR) \
     X(vkQueuePresentKHR) \
     X(vkCreateSemaphore) \
-    X(vkDestroySemaphore) \
-    X(vkCmdClearColorImage)
+    X(vkDestroySemaphore)
 
 #define TOA_VK_DECLARE(name) PFN_##name name = nullptr;
         struct Functions
@@ -427,6 +438,8 @@ namespace toa::render
         constexpr uint32_t kStampMax = 1024; // R0e (PS2X_NATIVE_FRAME_TIMING=5): op-start timestamps per flight
         constexpr VkDeviceSize kRingSize = 32u << 20u;
         constexpr VkDeviceSize kSpanSize = 16u << 20u; // n5-4 part 2: a vertex span buffer (more if a span asks for it)
+        constexpr VkDeviceSize kSpanFull = 32u << 20u; // a picture that fills a buffer: the next ones twice as large, up to this (past it one more submission a picture)
+        constexpr VkDeviceSize kSpanMost = 64u << 20u; // a single scope that does not fit (growVertices): up to this
         constexpr VkDeviceSize kStagingLimit = 64u << 20u; // staging memory waiting for a submission
         // n4-4 upload arenas: each flight stages its uploads in persistently mapped chunks, made once and used again once
         // the flight's fence is signalled. A full chunk takes the next one (made while every arena together stays under
@@ -522,27 +535,69 @@ namespace toa::render
             std::unique_ptr<Texture> createTexture(uint32_t width, uint32_t height, const void *rgba, bool gpuWritten) override;
             std::unique_ptr<Texture> createTextureLevels(uint32_t width, uint32_t height, uint32_t count, const void *const *levels) override;
             bool textureLevelsSupported() const override { return true; }
+            uint32_t copySamplerTaps() const override { return m_copyTaps; }
             std::unique_ptr<Texture> createTarget(uint32_t width, uint32_t height, Format format, const void *initial) override;
             bool exactSupported() const override { return m_exactSupported; }
             std::unique_ptr<Buffer> createBuffer(const void *data, uint32_t bytes) override;
+            bool warmVuBuffer(uint32_t bytes) override;
+            bool warmVuPipeline() override;
             bool beginFrame(Texture &color, Texture &depth) override;
             void draw(const Draw &draw) override;
             bool endFrame() override;
             GpuVertex *beginVertices(uint32_t minCount, uint32_t &capacity) override;
             void endVertices(uint32_t count) override;
+            bool growVertices() override;
             bool readback(Texture &target, const Rect &area, std::vector<uint8_t> &out) override;
             bool writeTarget(Texture &target, const Rect &area, uint32_t scale, const void *pixels) override;
             bool copyTargetToTexture(Texture &texture, const Rect &area, Texture &target, int32_t x, int32_t y, uint32_t scale,
                                      const TargetTexels &how) override;
             bool texelsMeanSupported() const override { return m_texelsMeanPipeline != VK_NULL_HANDLE; }
+            bool clearTarget(Texture &target, uint32_t value) override;
+            bool clearTargetSupported() const override { return true; }
+            bool ownPixelSupported() const override { return m_psExactOwn != VK_NULL_HANDLE; }
             bool copyTarget(Texture &to, Texture &from, const Rect *areas, uint32_t count) override;
             bool targetCopySupported() const override { return m_exactSupported; }
             bool gsMemorySupported() const override { return m_gsMemoryPipelines[0] != VK_NULL_HANDLE; }
+            bool depthMaskSupported() const override { return m_gsMaskPipeline != VK_NULL_HANDLE; }
             bool gsMemoryWrite(const GsMemoryRange *ranges, size_t count) override;
             bool gsMemoryRead(const GsMemoryRange *ranges, size_t count) override;
             bool gsMemoryOp(const GsMemoryOp &op) override;
             const std::string &error() const override { return m_error; }
             DeviceCounters counters() const override { return m_counters; }
+            // PS2X_NATIVE_MEMORY_LOG=1 (measurement, default off; tat302-1222): once a second every heap's use by this process and its budget
+            // (VK_EXT_memory_budget), and where level B's buffers were put. A move by the system shows as a use that drops in one heap.
+            void memoryLine()
+            {
+                static const bool on = [] { const char *v = std::getenv("PS2X_NATIVE_MEMORY_LOG"); return v && *v == '1'; }();
+                if (!on)
+                    return;
+                const auto now = std::chrono::steady_clock::now();
+                if (m_memoryAt.time_since_epoch().count() && now - m_memoryAt < std::chrono::seconds(1))
+                    return;
+                const bool first = m_memoryAt.time_since_epoch().count() == 0;
+                m_memoryAt = now;
+                if (!m_getMemoryProperties2)
+                {
+                    if (first)
+                        std::fprintf(stderr, "[gs] native memory: the driver does not offer VK_EXT_memory_budget\n");
+                    return;
+                }
+                VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+                VkPhysicalDeviceMemoryProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+                props.pNext = &budget;
+                m_getMemoryProperties2(m_physical, &props);
+                char line[480];
+                int n = std::snprintf(line, sizeof line, "[gs] native memory: ");
+                const uint32_t heaps = std::min<uint32_t>(props.memoryProperties.memoryHeapCount, 6u);
+                for (uint32_t i = 0; i < heaps; ++i)
+                    n += std::snprintf(line + n, sizeof line - static_cast<size_t>(n), "heap %u (%s, %llu MB) %llu of %llu MB, level B's %u MB; ", i,
+                                       props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT ? "card" : "RAM",
+                                       static_cast<unsigned long long>(props.memoryProperties.memoryHeaps[i].size >> 20),
+                                       static_cast<unsigned long long>(budget.heapUsage[i] >> 20), static_cast<unsigned long long>(budget.heapBudget[i] >> 20), m_lbHeapMB[i]);
+                std::fprintf(stderr, "%sread in %.2f ms\n", line, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - now).count());
+            }
+            std::chrono::steady_clock::time_point m_memoryAt{};
+            uint32_t m_lbHeapMB[VK_MAX_MEMORY_HEAPS] = {}; // level B's buffers by heap
             uint64_t localMemoryUsedMB() const override
             {
                 // VK_EXT_memory_budget (a physical-device query: supported is enough): heapUsage of the device-local heaps is
@@ -635,7 +690,7 @@ namespace toa::render
             bool pickDevice(const DeviceOptions &options);
             bool createObjects();
             VkPipeline pipeline(const PipelineKey &key);
-            bool allocBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback, GpuBuffer &out);
+            bool allocBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback, GpuBuffer &out, bool inRam = false);
             bool gsMemoryBuffer(); // m_gsMemory, made (zeros) on first use
             bool gsMemoryMerge(const GsMemoryConstants &k); // GsMemoryOp::Merge (no image: binding 1 stays unwritten)
             void freeBuffer(GpuBuffer &b);
@@ -765,6 +820,8 @@ namespace toa::render
             uint32_t m_flight = 0;
             std::vector<std::function<void()>> m_garbage;
             bool m_immediate = false; // the device is going: nothing in flight, releases end at once
+            VkSampler m_copySamplers[4] = {}; // afsamp-1222: gs_draw.hlsl copySampler, immutable in m_setLayout
+            uint32_t m_copyTaps = 0; // their anisotropy (0: the card has none)
             VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE, m_frameSetLayout = VK_NULL_HANDLE, m_vuSetLayout = VK_NULL_HANDLE;
             std::vector<VkDescriptorPool> m_descriptorPools, m_vuPools;
             VkDescriptorPool m_framePool = VK_NULL_HANDLE;
@@ -777,9 +834,10 @@ namespace toa::render
             // created or destroyed per field after warm-up. Destroyed with the device.
             struct LbPooled { GpuBuffer gpu; VkDescriptorSet set; };
             std::vector<LbPooled> m_lbPool;
+            bool m_lbNew = false; // warmVuBuffer: a new buffer, not one of the pool
             VkDescriptorSet m_frameSet = VK_NULL_HANDLE;
             VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE;
+            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE;
             // copyTargetToTexture (exact mode): cs_texels, its sets from a pool reset at every submission.
             VkShaderModule m_texelsModule = VK_NULL_HANDLE;
             VkDescriptorSetLayout m_texelsSetLayout = VK_NULL_HANDLE;
@@ -795,6 +853,10 @@ namespace toa::render
             VkDescriptorSetLayout m_mergeSetLayout = VK_NULL_HANDLE;
             VkPipelineLayout m_mergeLayout = VK_NULL_HANDLE;
             VkPipeline m_mergePipeline = VK_NULL_HANDLE;
+            VkPipeline m_mergeDirectPipeline = VK_NULL_HANDLE; // PS2X_NATIVE_MERGE_DIRECT (gs_present_direct.h)
+            VkShaderModule m_mergeDirectModule = VK_NULL_HANDLE;
+            bool m_mergeDirectSaid = false;
+            VkPipeline mergePipelineFor(MergeConstants &k);
             // PresentMerge::fxaa (PS2X_NATIVE_FXAA=1, gs_fxaa.hlsl): the merge writes `scratch`, the pass the picture itself (the slot's
             // image, the warp's ring). Made on the first use; layout and pool are the merge's.
             struct FxaaState
@@ -883,6 +945,12 @@ namespace toa::render
             GpuBuffer m_gsMemory;
             VkShaderModule m_gsMemoryModules[4] = {};
             VkPipeline m_gsMemoryPipelines[4] = {};
+            VkPipeline m_gsMaskPipeline = VK_NULL_HANDLE; // PS2X_NATIVE_DEPTH_MASK: a Decode with kGsMemoryDepthMask
+            VkShaderModule m_gsMaskModule = VK_NULL_HANDLE;
+            VkPipeline gsMemoryPipeline(uint32_t kind, uint32_t flags) const
+            {
+                return kind == GsMemoryOp::Decode && (flags & kGsMemoryDepthMask) != 0u && m_gsMaskPipeline ? m_gsMaskPipeline : m_gsMemoryPipelines[kind];
+            }
             VkDescriptorSetLayout m_gsMemorySetLayout = VK_NULL_HANDLE;
             VkPipelineLayout m_gsMemoryLayout = VK_NULL_HANDLE;
             VkDescriptorPool m_gsMemoryPool = VK_NULL_HANDLE;
@@ -943,6 +1011,13 @@ namespace toa::render
             // while a span was open had no use for.
             GpuBuffer m_span, m_spanSpare;
             VkDeviceSize m_spanUsed = 0, m_spanBegin = 0, m_spanRoom = 0;
+            VkDeviceSize m_spanWant = kSpanSize; // the size of the next span buffer made; a smaller one goes when it comes back
+            bool m_spanFixed = false;            // no memory for a larger one: the size stays
+            void wantSpan(VkDeviceSize size, VkDeviceSize most)
+            {
+                if (!m_spanFixed)
+                    m_spanWant = std::max(m_spanWant, std::min(size, most));
+            }
             bool m_spanOpen = false, m_spanWritten = false;
             // What the rendering scope has bound already (draw binds only what changes).
             VkPipeline m_boundPipeline = VK_NULL_HANDLE;
@@ -1050,6 +1125,8 @@ namespace toa::render
             static uint32_t stampBase(uint32_t flight) { return 2u * (kFlights + kMaxSlots) + flight * kStampMax; }
             void markGpu(uint8_t kind);
             uint64_t m_timingMask = 0;
+            bool m_timingBar = false; // the timestamps are on for the FPS bar's GPU field (while it shows) and the texture network's budget (while it runs)
+            bool timingNow() const { return m_timingPool && (!m_timingBar || ps2_host_display::fpsBarVisible() || texUpscaleWantsGpuTime()); }
             void initTiming();
             void readTiming(uint32_t pair);
             // L1 (PS2X_NATIVE_SUBMIT_CHUNK_MS=<ms>, default 0 = one submission per field, as before): a draw recorded <ms> or more after the
@@ -1234,6 +1311,8 @@ namespace toa::render
                     vk.vkDestroyShaderModule(m_device, m_vs, nullptr);
                 if (m_ps)
                     vk.vkDestroyShaderModule(m_device, m_ps, nullptr);
+                if (m_psExactOwn)
+                    vk.vkDestroyShaderModule(m_device, m_psExactOwn, nullptr);
                 if (m_psExact)
                     vk.vkDestroyShaderModule(m_device, m_psExact, nullptr);
                 if (m_vsVu1)
@@ -1286,6 +1365,10 @@ namespace toa::render
                     vk.vkDestroyShaderModule(m_device, m_sharp.moduleHalf, nullptr);
                 if (m_sharp.pool)
                     vk.vkDestroyDescriptorPool(m_device, m_sharp.pool, nullptr);
+                if (m_mergeDirectPipeline)
+                    vk.vkDestroyPipeline(m_device, m_mergeDirectPipeline, nullptr);
+                if (m_mergeDirectModule)
+                    vk.vkDestroyShaderModule(m_device, m_mergeDirectModule, nullptr);
                 if (m_mergePipeline)
                     vk.vkDestroyPipeline(m_device, m_mergePipeline, nullptr);
                 if (m_mergeLayout)
@@ -1303,6 +1386,10 @@ namespace toa::render
                     if (m_gsMemoryModules[i])
                         vk.vkDestroyShaderModule(m_device, m_gsMemoryModules[i], nullptr);
                 }
+                if (m_gsMaskPipeline)
+                    vk.vkDestroyPipeline(m_device, m_gsMaskPipeline, nullptr);
+                if (m_gsMaskModule)
+                    vk.vkDestroyShaderModule(m_device, m_gsMaskModule, nullptr);
                 if (m_gsMemoryLayout)
                     vk.vkDestroyPipelineLayout(m_device, m_gsMemoryLayout, nullptr);
                 if (m_gsMemorySetLayout)
@@ -1317,6 +1404,9 @@ namespace toa::render
                     vk.vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
                 if (m_setLayout)
                     vk.vkDestroyDescriptorSetLayout(m_device, m_setLayout, nullptr);
+                for (VkSampler s : m_copySamplers)
+                    if (s)
+                        vk.vkDestroySampler(m_device, s, nullptr);
                 if (m_fence)
                     vk.vkDestroyFence(m_device, m_fence, nullptr);
                 if (m_timingPool)
@@ -1547,6 +1637,8 @@ namespace toa::render
             VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
             f2.pNext = &f13;
             f2.features.dualSrcBlend = VK_TRUE;
+            f2.features.samplerAnisotropy = query.features.samplerAnisotropy; // afsamp-1222
+            m_copyTaps = query.features.samplerAnisotropy ? 1u : 0u;          // the limit below, with the samplers
             f2.features.fragmentStoresAndAtomics = m_exactSupported ? VK_TRUE : VK_FALSE;
             VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             dci.pNext = &f2;
@@ -1649,6 +1741,12 @@ namespace toa::render
                 TOA_PC_BLOB(kGsDrawPsExactSpirv), TOA_PC_BLOB(kGsDrawPsSpirv), TOA_PC_BLOB(kGsDrawVsSpirv), TOA_PC_BLOB(kGsDrawVsVu1Spirv),
 #ifndef TOA_RENDER_NO_GSROUND_SPIRV
                 TOA_PC_BLOB(kGsDrawPsExactGsRoundSpirv), TOA_PC_BLOB(kGsDrawPsGsRoundSpirv),
+#endif
+#ifndef TOA_RENDER_NO_MERGE_DIRECT_SPIRV
+                TOA_PC_BLOB(kGsPresentDirectCsSpirv),
+#endif
+#ifndef TOA_RENDER_NO_OWN_SPIRV
+                TOA_PC_BLOB(kGsDrawPsExactOwnSpirv), TOA_PC_BLOB(kGsDrawPsExactOwnGsRoundSpirv),
 #endif
 #ifndef TOA_RENDER_NO_ANISO_SPIRV
                 TOA_PC_BLOB(kGsDrawPsAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactGsRoundAnisoSpirv),
@@ -1921,14 +2019,42 @@ namespace toa::render
             initTiming();
             m_cls = nativeClassClock();
 
-            VkDescriptorSetLayoutBinding binding{};
-            binding.binding = 0;
-            binding.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            binding.descriptorCount = 1;
-            binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            // afsamp-1222: the upscaled copies' samplers, one per wrap mode of S and T (bit 0: S clamps, bit 1: T clamps).
+            {
+                VkPhysicalDeviceProperties p{};
+                vk.vkGetPhysicalDeviceProperties(m_physical, &p);
+                const char *set = std::getenv("PS2X_NATIVE_ANISOTROPY");
+                const long taps = std::clamp(set && *set ? std::strtol(set, nullptr, 10) : 16l, 1l, 16l);
+                const float most = m_copyTaps ? std::min(p.limits.maxSamplerAnisotropy, static_cast<float>(taps)) : 1.0f;
+                m_copyTaps = m_copyTaps ? static_cast<uint32_t>(most) : 0u;
+                for (uint32_t i = 0; i < 4u; ++i)
+                {
+                    VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                    sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+                    sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+                    sci.addressModeU = (i & 1u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    sci.addressModeV = (i & 2u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                    sci.anisotropyEnable = m_copyTaps > 1u ? VK_TRUE : VK_FALSE;
+                    sci.maxAnisotropy = most;
+                    sci.maxLod = VK_LOD_CLAMP_NONE;
+                    if ((r = vk.vkCreateSampler(m_device, &sci, nullptr, &m_copySamplers[i])) != VK_SUCCESS)
+                        return fail("vkCreateSampler (copies)", r);
+                }
+            }
+            VkDescriptorSetLayoutBinding binding[2]{};
+            binding[0].binding = 0;
+            binding[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            binding[0].descriptorCount = 1;
+            binding[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            binding[1].binding = 1;
+            binding[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            binding[1].descriptorCount = 4;
+            binding[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+            binding[1].pImmutableSamplers = m_copySamplers;
             VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-            dli.bindingCount = 1;
-            dli.pBindings = &binding;
+            dli.bindingCount = 2;
+            dli.pBindings = binding;
             if ((r = vk.vkCreateDescriptorSetLayout(m_device, &dli, nullptr, &m_setLayout)) != VK_SUCCESS)
                 return fail("vkCreateDescriptorSetLayout", r);
             // Set 1: the exact frame's two targets as storage images.
@@ -2011,6 +2137,11 @@ namespace toa::render
                 return fail("vkCreateShaderModule", r);
             if (m_exactSupported && (r = module(psExact, psExactSize, m_psExact)) != VK_SUCCESS)
                 return fail("vkCreateShaderModule (exact)", r);
+#ifndef TOA_RENDER_NO_OWN_SPIRV
+            if (m_exactSupported && (r = m_gsRounding ? module(kGsDrawPsExactOwnGsRoundSpirv, sizeof(kGsDrawPsExactOwnGsRoundSpirv), m_psExactOwn)
+                                                      : module(kGsDrawPsExactOwnSpirv, sizeof(kGsDrawPsExactOwnSpirv), m_psExactOwn)) != VK_SUCCESS)
+                return fail("vkCreateShaderModule (own pixel)", r);
+#endif
             if (m_exactSupported)
             {
                 // copyTargetToTexture: the target (R32U) and the texture (RGBA8) as storage images, the area in push constants.
@@ -2097,6 +2228,16 @@ namespace toa::render
                 mci.layout = m_mergeLayout;
                 if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &mci, nullptr, &m_mergePipeline)) != VK_SUCCESS)
                     return fail("vkCreateComputePipelines (merge)", r);
+#ifndef TOA_RENDER_NO_MERGE_DIRECT_SPIRV
+                if (const char *direct = std::getenv("PS2X_NATIVE_MERGE_DIRECT"); !direct || *direct != '0') // 0 = the general merge always, as before
+                {
+                    if ((r = module(kGsPresentDirectCsSpirv, sizeof(kGsPresentDirectCsSpirv), m_mergeDirectModule)) != VK_SUCCESS)
+                        return fail("vkCreateShaderModule (direct merge)", r);
+                    mci.stage.module = m_mergeDirectModule;
+                    if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &mci, nullptr, &m_mergeDirectPipeline)) != VK_SUCCESS)
+                        return fail("vkCreateComputePipelines (direct merge)", r);
+                }
+#endif
 
                 // gsMemoryOp: GS memory (storage buffer, binding 0) and the image (storage image, binding 1). Without
                 // them GSRenderer keeps GS memory on the CPU: not an error.
@@ -2138,6 +2279,21 @@ namespace toa::render
                     if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &gci, nullptr, &m_gsMemoryPipelines[i])) != VK_SUCCESS)
                         return fail("vkCreateComputePipelines (GS memory)", r);
                 }
+#ifndef TOA_RENDER_NO_DEPTH_MASK_SPIRV
+                if (const char *mask = std::getenv("PS2X_NATIVE_DEPTH_MASK"); !mask || *mask != '0')
+                {
+                    if ((r = module(kGsMemoryMaskSpirv, sizeof(kGsMemoryMaskSpirv), m_gsMaskModule)) != VK_SUCCESS)
+                        return fail("vkCreateShaderModule (depth mask)", r);
+                    VkComputePipelineCreateInfo gci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                    gci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                    gci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                    gci.stage.module = m_gsMaskModule;
+                    gci.stage.pName = "cs_decode";
+                    gci.layout = m_gsMemoryLayout;
+                    if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &gci, nullptr, &m_gsMaskPipeline)) != VK_SUCCESS)
+                        return fail("vkCreateComputePipelines (depth mask)", r);
+                }
+#endif
                 if (!makeGsMemoryPool(m_gsMemoryPool))
                     return false;
                 for (uint32_t i = 1; i < kFlights; ++i)
@@ -2155,15 +2311,17 @@ namespace toa::render
             return true;
         }
 
-        bool VulkanDevice::allocBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback, GpuBuffer &out)
+        bool VulkanDevice::allocBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool readback, GpuBuffer &out, bool inRam)
         {
             VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bci.size = size;
             bci.usage = usage;
             VmaAllocationCreateInfo aci{};
-            aci.usage = VMA_MEMORY_USAGE_AUTO;
+            aci.usage = inRam ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST : VMA_MEMORY_USAGE_AUTO;
             aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT | (readback ? VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT
                                                                      : VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT);
+            if (inRam)
+                aci.flags |= VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // 4 MB each: the allocator's blocks grow to 128 MB, and one field would pay for one
             VmaAllocationInfo info{};
             const VkResult r = vmaCreateBuffer(m_allocator, &bci, &aci, &out.buffer, &out.allocation, &info);
             if (r != VK_SUCCESS)
@@ -2425,7 +2583,8 @@ namespace toa::render
                 VkCommandBuffer buffers[4];
                 uint32_t count = 0;
                 const uint32_t pair = m_flight; // the flight this submission goes to (retired before it was recorded on)
-                if (m_timingPool)
+                const bool timing = timingNow();
+                if (timing)
                     buffers[count++] = m_timingBegin[pair];
                 if (m_uploadOpen)
                 {
@@ -2437,7 +2596,7 @@ namespace toa::render
                     vk.vkEndCommandBuffer(m_cmd);
                     buffers[count++] = m_cmd;
                 }
-                if (m_timingPool)
+                if (timing)
                     buffers[count++] = m_timingEnd[pair];
                 m_cmdOpen = m_uploadOpen = false;
                 if (m_ringUsed)
@@ -2451,7 +2610,7 @@ namespace toa::render
                 si.commandBufferCount = count;
                 si.pCommandBuffers = buffers;
                 // L1: what this submission is to the measure; a flush reads the GPU clock now (its queue wait and the chunks' queued work count).
-                if (m_timingPool)
+                if (timing)
                 {
                     m_pairKind[pair] = chunk ? 1 : 0;
                     if (flush && m_calibrated)
@@ -2480,7 +2639,7 @@ namespace toa::render
                     ++m_sites.sites[static_cast<size_t>(site)].submits;
                     if (chunk)
                         ++nativeGpuTiming().chunkSubmits; // L1
-                    if (m_timingPool && (chunk || flush))
+                    if (timing && (chunk || flush))
                     {
                         // L1, the tail: where the field's last chunk went to the GPU, before its flush (the measure on only).
                         const auto at = std::chrono::steady_clock::now();
@@ -2501,7 +2660,7 @@ namespace toa::render
                         m_chunkStart = m_chunkProbe = {};
                         m_chunkBusyNoted = false;
                     }
-                    if (m_timingPool)
+                    if (timing)
                     {
                         m_timingPending[pair] = true;
                         ++nativeGpuTiming().submits;
@@ -2849,16 +3008,18 @@ namespace toa::render
             }
             if (ok && !m_pendingDecodes.empty())
             {
-                bool bound = false;
+                VkPipeline bound = VK_NULL_HANDLE;
                 m_op = DeviceCounters::OpBatchDecodes;
                 for (const PendingDecode &d : m_pendingDecodes)
                 {
                     // The first after the copies (one barrier); one into an image written before in the batch after that.
                     if (!(ok = access({{d.image, VK_IMAGE_ASPECT_COLOR_BIT, kWrite}}, kRead)))
                         break;
-                    if (!bound)
-                        vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_gsMemoryPipelines[GsMemoryOp::Decode]);
-                    bound = true;
+                    if (const VkPipeline pipeline = gsMemoryPipeline(GsMemoryOp::Decode, d.k.flags); pipeline != bound)
+                    {
+                        vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+                        bound = pipeline;
+                    }
                     vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_gsMemoryLayout, 0, 1, &d.set, 0, nullptr);
                     vk.vkCmdPushConstants(m_cmd, m_gsMemoryLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(d.k), &d.k);
                     vk.vkCmdDispatch(m_cmd, (d.k.size[0] + 7u) / 8u, (d.k.size[1] + 7u) / 8u, 1);
@@ -3065,11 +3226,11 @@ namespace toa::render
                 }
                 // Full (or none yet): another pool. Sets live as long as the device; a released texture's set
                 // is used again (m_freeSets).
-                VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096};
+                const VkDescriptorPoolSize size[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4u * 4096u}};
                 VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
                 pci.maxSets = 4096;
-                pci.poolSizeCount = 1;
-                pci.pPoolSizes = &size;
+                pci.poolSizeCount = 2;
+                pci.pPoolSizes = size;
                 VkDescriptorPool pool = VK_NULL_HANDLE;
                 const VkResult r = vk.vkCreateDescriptorPool(m_device, &pci, nullptr, &pool);
                 if (r != VK_SUCCESS)
@@ -3083,15 +3244,44 @@ namespace toa::render
             return VK_NULL_HANDLE;
         }
 
+        bool VulkanDevice::warmVuBuffer(uint32_t bytes)
+        {
+            if (!m_error.empty())
+                return false;
+            m_lbNew = true;
+            const std::unique_ptr<Buffer> b = createBuffer(nullptr, bytes);
+            m_lbNew = false;
+            if (!b)
+            {
+                m_error.clear(); // the picture does not need it
+                return false;
+            }
+            std::memset(static_cast<VkVuBuffer &>(*b).gpu.mapped, 0, bytes);
+            return true; // into the pool with its release
+        }
+
+        bool VulkanDevice::warmVuPipeline()
+        {
+            if (!m_error.empty() || !m_exactSupported)
+                return false;
+            PipelineKey key;
+            key.exact = true;
+            key.vu1 = true;
+            if (pipeline(key) != VK_NULL_HANDLE)
+                return true;
+            m_error.clear(); // the picture does not need it
+            return false;
+        }
+
         std::unique_ptr<Buffer> VulkanDevice::createBuffer(const void *data, uint32_t bytes)
         {
             ClassScope clsScope_(m_cls, NativeDeviceClasses::CreateBuffer); // R0c
             auto b = std::make_unique<VkVuBuffer>();
             b->size = bytes;
-            if (!data) // level B: from the pool when one of this size is free (its set already points at it)
+            if (!data && !m_lbNew) // level B: from the pool when one of this size is free (its set already points at it)
             {
                 for (size_t i = m_lbPool.size(); i-- > 0;)
-                    if (m_lbPool[i].gpu.size == bytes)
+                    if (m_lbPool[i].gpu.size == bytes && m_lbPool[i].set)
                     {
                         b->gpu = m_lbPool[i].gpu;
                         b->set = m_lbPool[i].set;
@@ -3102,12 +3292,19 @@ namespace toa::render
                         return b;
                     }
             }
-            if (!allocBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, b->gpu))
+            if (!allocBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false, b->gpu, !data && toa_lbgpu::buffersInRam()))
                 return nullptr;
             VmaAllocator allocator = m_allocator;
             if (!data)
             {
                 ++toa_lbgpu::g_gs.bufCreated;
+                {
+                    VmaAllocationInfo where{};
+                    vmaGetAllocationInfo(m_allocator, b->gpu.allocation, &where);
+                    const VkPhysicalDeviceMemoryProperties *memory = nullptr;
+                    vmaGetMemoryProperties(m_allocator, &memory);
+                    m_lbHeapMB[memory->memoryTypes[where.memoryType].heapIndex] += bytes >> 20;
+                }
                 b->gpu.size = bytes; // the pool's key
                 b->release = [this](VkVuBuffer &self) { defer([this, e = LbPooled{self.gpu, self.set}] { m_lbPool.push_back(e); }); };
             }
@@ -3354,7 +3551,7 @@ namespace toa::render
             stages[0].module = key.vu1 ? m_vsVu1 : m_vs;
             stages[0].pName = key.vu1 ? "vs_vu1" : "vs";
             stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            stages[1].module = key.exact ? m_psExact : m_ps;
+            stages[1].module = key.exact ? (key.own ? m_psExactOwn : m_psExact) : m_ps;
             stages[1].pName = key.exact ? "ps_exact" : "ps";
             const VkVertexInputBindingDescription vb{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
             const VkVertexInputAttributeDescription attributes[4] = {
@@ -3444,6 +3641,14 @@ namespace toa::render
                 return VK_NULL_HANDLE;
             }
             m_pipelines.emplace(packed, p);
+            if (key.vu1)
+            {
+                const uint32_t us = static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - made0).count());
+                toa_lbgpu::g_pipes.fetch_add(1u, std::memory_order_relaxed);
+                toa_lbgpu::g_pipesUs.fetch_add(us, std::memory_order_relaxed);
+                if (us > toa_lbgpu::g_pipeMaxUs.load(std::memory_order_relaxed)) // one writer
+                    toa_lbgpu::g_pipeMaxUs.store(us, std::memory_order_relaxed);
+            }
             if (m_pipeStats)
             {
                 const auto made1 = std::chrono::steady_clock::now();
@@ -3630,6 +3835,15 @@ namespace toa::render
             if (m_spanOpen)
                 return nullptr; // one at a time
             const VkDeviceSize need = static_cast<VkDeviceSize>(std::max(minCount, 1u)) * sizeof(GpuVertex);
+            if (m_span.buffer && m_spanUsed + need > m_span.size && m_spanUsed)
+                wantSpan(m_span.size * 2u, kSpanFull); // the picture needs more than one buffer: a submission and maybe a wait each time
+            if (m_span.buffer && m_span.size < m_spanWant)
+            {
+                GpuBuffer old = m_span; // a larger one in its place; the draws recorded from it keep it until they are done
+                defer([this, old]() mutable { freeBuffer(old); });
+                m_span = {};
+                m_spanBound = false;
+            }
             if (m_span.buffer && m_spanUsed + need > m_span.size)
             {
                 // Full: the buffer goes with a submission (what is recorded draws from it); the next flight's comes back.
@@ -3644,6 +3858,8 @@ namespace toa::render
                     m_span = {};
                 }
             }
+            if (m_spanSpare.buffer && m_spanSpare.size < m_spanWant)
+                freeBuffer(m_spanSpare); // its submission is done
             if (!m_span.buffer && m_spanSpare.buffer && m_spanSpare.size >= need)
             {
                 m_span = m_spanSpare;
@@ -3652,8 +3868,20 @@ namespace toa::render
             }
             if (!m_span.buffer)
             {
-                if (!allocBuffer(std::max(kSpanSize, need), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span))
-                    return nullptr;
+                const VkDeviceSize least = std::max(kSpanSize, need), size = std::max(m_spanWant, least);
+                const std::string error = m_error;
+                if (!allocBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span))
+                {
+                    if (size == least)
+                        return nullptr;
+                    // No memory for the larger one: the usual size does, from now on.
+                    m_error = error;
+                    m_span = {};
+                    m_spanWant = kSpanSize;
+                    m_spanFixed = true;
+                    if (!allocBuffer(least, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span))
+                        return nullptr;
+                }
                 ++m_counters.spanBuffers;
                 m_spanUsed = 0;
             }
@@ -3672,6 +3900,12 @@ namespace toa::render
                 return;
             m_spanOpen = false;
             m_spanUsed = m_spanBegin + std::min<VkDeviceSize>(static_cast<VkDeviceSize>(count) * sizeof(GpuVertex), m_spanRoom);
+        }
+
+        bool VulkanDevice::growVertices()
+        {
+            wantSpan(m_span.size * 2u, kSpanMost);
+            return true; // also where there was no memory for it: to be asked for twice as much would only fail again
         }
 
         bool VulkanDevice::endFrame()
@@ -3925,6 +4159,31 @@ namespace toa::render
             }
             barrier(m_cmd, t, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             barrier(m_cmd, src, VK_IMAGE_ASPECT_COLOR_BIT, targetLayout);
+            return true;
+        }
+
+        bool VulkanDevice::clearTarget(Texture &target, uint32_t value)
+        {
+            ClassScope clsScope_(m_cls, NativeDeviceClasses::Copy); // R0c
+            auto &t = static_cast<VkTexture &>(target);
+            if (m_recording || t.format != Format::R32U)
+                return false;
+            m_op = DeviceCounters::OpWriteTarget;
+            const bool track = trackBarriers();
+            if (!access({{&t, VK_IMAGE_ASPECT_COLOR_BIT, kWrite}}, 0)) // after the target's draws
+                return false;
+            const VkImageLayout layout = t.layout;
+            if (!track)
+                barrier(m_cmd, t, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
+            VkClearColorValue v{};
+            for (uint32_t &c : v.uint32)
+                c = value;
+            const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk.vkCmdClearColorImage(m_cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &whole);
+            if (track)
+                settle({{&t, VK_IMAGE_ASPECT_COLOR_BIT, kWrite}});
+            else
+                barrier(m_cmd, t, VK_IMAGE_ASPECT_COLOR_BIT, layout);
             return true;
         }
 
@@ -4252,7 +4511,7 @@ namespace toa::render
             const VkImageLayout previous = image.layout;
             if (!track)
                 barrier(m_cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
-            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_gsMemoryPipelines[op.kind]);
+            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, gsMemoryPipeline(op.kind, k.flags));
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_gsMemoryLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_gsMemoryLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (k.size[0] + 7u) / 8u, (k.size[1] + 7u) / 8u, 1);
@@ -5223,6 +5482,19 @@ namespace toa::render
             if (m_show.takeSuboptimal() || m_showSubopt.exchange(false))
                 suboptimal();
             ShowImage img;
+            struct PaceNote // guard2-1222: on every way out of here, what the presenter's own pacing had of the waits below
+            {
+                decltype(m_show) &show;
+                double from;
+                ~PaceNote()
+                {
+                    const double ms = std::max(0.0, show.pacedMs() - from);
+                    double seen = warpShowPaceWaitMs().load(std::memory_order_relaxed);
+                    while (!warpShowPaceWaitMs().compare_exchange_weak(seen, seen + ms, std::memory_order_relaxed)) // no fetch_add on doubles in every libc++
+                    {
+                    }
+                }
+            } paceNote{m_show, m_show.pacedMs()};
             // boss-delay-1217 (GS thread): 100 ms for a waiting show, none right after a timeout while the presenter has not ended a present
             // call since (the fallback of a frame whose show timed out does not wait for the same stuck display a second time).
             // cap 0: 100 ms every time, as before the cap.
@@ -5354,9 +5626,34 @@ namespace toa::render
                             frame.overlay);
         }
 
+        // The direct merge where both circuits' places are the output pixel plus a constant (k takes its form then), else the general one.
+        VkPipeline VulkanDevice::mergePipelineFor(MergeConstants &k)
+        {
+            DirectCircuit c1, c2;
+            if (!m_mergeDirectPipeline || !directCircuit(k.rect1, k.div1, k.origin, k.size[0], k.size[1], k.size[2], c1) || !directCircuit(k.rect2, k.div2, k.origin, k.size[0], k.size[1], k.size[2], c2))
+                return m_mergePipeline;
+            if (!m_mergeDirectSaid)
+                std::fprintf(stderr, "[gs] native merge: direct (PS2X_NATIVE_MERGE_DIRECT), circuit 1 %d,%d-%d,%d, circuit 2 %d,%d-%d,%d of %ux%u\n", c1.x0, c1.y0, c1.x1, c1.y1, c2.x0, c2.y0, c2.x1,
+                             c2.y1, k.size[0], k.size[1]);
+            m_mergeDirectSaid = true;
+            const auto put = [](const DirectCircuit &c, int32_t *rect, uint32_t *div)
+            {
+                rect[0] = c.x0;
+                rect[1] = c.y0;
+                rect[2] = c.x1;
+                rect[3] = c.y1;
+                div[0] = static_cast<uint32_t>(c.dx);
+                div[1] = static_cast<uint32_t>(c.dy);
+            };
+            put(c1, k.rect1, k.div1);
+            put(c2, k.rect2, k.div2);
+            return m_mergeDirectPipeline;
+        }
+
         PresentResult VulkanDevice::presentMerged(const PresentMerge &merge)
         {
             ClassScope clsScope_(m_cls, NativeDeviceClasses::Present); // R0c
+            memoryLine();
             m_op = DeviceCounters::OpOther;
             if (merge.warp == 1)
                 return warpKeep(merge);
@@ -5507,7 +5804,7 @@ namespace toa::render
                 scratch->layout = VK_IMAGE_LAYOUT_UNDEFINED; // its last contents are not needed
                 barrier(m_cmd, *scratch, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
             }
-            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipeline);
+            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mergePipelineFor(k));
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
@@ -6083,7 +6380,7 @@ namespace toa::render
                 scratch->layout = VK_IMAGE_LAYOUT_UNDEFINED; // its last contents are not needed
                 barrier(m_cmd, *scratch, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL);
             }
-            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergePipeline);
+            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, mergePipelineFor(k));
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
@@ -6251,7 +6548,7 @@ namespace toa::render
 
             // pace-lite-1220 probe: the stamps of this slot's last show (its fence is done: the slot is recorded again)
             const uint32_t liteSlot = static_cast<uint32_t>(&slot - m_slots);
-            if (!m_lite.tried && m_timingPool)
+            if (!m_lite.tried && m_timingPool && !m_timingBar)
             {
                 m_lite.tried = true;
                 VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -6524,8 +6821,9 @@ namespace toa::render
             si.pWaitDstStageMask = &waitStage;
             const uint32_t pair = kFlights + static_cast<uint32_t>(&slot - m_slots);
             const VkCommandBuffer timed[3] = {m_timingBegin[pair], slot.cmd, m_timingEnd[pair]};
-            si.commandBufferCount = m_timingPool ? 3u : 1u;
-            si.pCommandBuffers = m_timingPool ? timed : &slot.cmd;
+            const bool timing = timingNow();
+            si.commandBufferCount = timing ? 3u : 1u;
+            si.pCommandBuffers = timing ? timed : &slot.cmd;
             si.signalSemaphoreCount = 1;
             si.pSignalSemaphores = &m_renderDone[index];
             // queue_ms split for frames.csv (qsubmit_ms, qpresent_ms): this submit and vkQueuePresentKHR alone.
@@ -6546,7 +6844,7 @@ namespace toa::render
                 showEntryLost(slot);
                 return PresentResult::Failed;
             }
-            if (m_timingPool)
+            if (timing)
                 m_timingPending[pair] = true;
             if (liteStamp)
                 m_lite.pending[liteSlot] = (x1 > x0 && y1 > y0); // submitted; stamp 2 sits in the blit branch
@@ -6658,6 +6956,7 @@ namespace toa::render
         // graphics queue has no timestamps: then the line says so and only the CPU numbers are there).
         // The frame-rate wrapper's probe precheck needs the GPU ms per field (PS2X_FRAME_RATE_OBSERVE_MEDIAN=1 with PS2X_FRAME_RATE > 60):
         // the timestamps then come on alone, without the CPU observer and the log lines (PS2X_NATIVE_FRAME_TIMING=1 and up keep both).
+        // Without any of these (60 fps, field60 off) they are there for the FPS bar's GPU field, stamped only while the bar shows.
         void VulkanDevice::initTiming()
         {
             const bool logs = nativeFrameTimingOn();
@@ -6665,8 +6964,7 @@ namespace toa::render
             {
                 const char *om = std::getenv("PS2X_FRAME_RATE_OBSERVE_MEDIAN");
                 const char *ws = std::getenv("PS2X_WARP_STAMPS");
-                if (!(ws && *ws == '1') && !(om && *om == '1' && (nativeFrameRate() > 60u || fieldBetweenArmed60())))
-                    return;
+                m_timingBar = !(ws && *ws == '1') && !(om && *om == '1' && (nativeFrameRate() > 60u || fieldBetweenArmed60()));
             }
             VkPhysicalDeviceProperties p;
             vk.vkGetPhysicalDeviceProperties(m_physical, &p);
@@ -6730,6 +7028,8 @@ namespace toa::render
             if (logs)
                 std::fprintf(stderr, "[gs] native frame timing: GPU timestamps on (Vulkan, %.3f ns per tick, %u bits%s)\n", m_timingPeriod, bits,
                              m_stamps ? "; op-kind stamps on (R0e, PS2X_NATIVE_FRAME_TIMING=5)" : "");
+            if (m_timingBar)
+                return; // the bar needs no flush-to-end measure
             // L1: the GPU clock at a flush (VK_EXT_calibrated_timestamps, the device time domain).
             if (m_calibratedWanted)
             {

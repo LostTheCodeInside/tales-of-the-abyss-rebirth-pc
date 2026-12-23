@@ -78,6 +78,9 @@ src/render/vu1/tools/softfloat_test.cpp * test tool, float constants
 src/render/vu1/tools/vu1_gpu_check.cpp * test tool, float / clip masks
 src/sdk_functions.inc * the USA list; the JP build includes sdk_functions_jp.inc instead (TOA_SDK_INC)
 src/sdk_functions_jp.inc * JP addresses (tools/find_sdk.py on SLPS_255.86; same as USA)
+src/sq_map_marks.cpp 00FFFFFF 24-bit mask (colour / Z / clip flags)
+src/sq_map_marks.cpp 01FFFFFF 32 MB RAM mask
+src/sq_map_marks.cpp 01FE0000 lowest address of the main thread stack (crt0: 0x20000 bytes at the top of the RAM)
 src/status.cpp 00800000 stack-dump plausibility bound (8 MB), not an address
 src/status.cpp 01FFFFF0 RAM mask, 16-byte aligned
 src/vu1_native.cpp * VU1 clip-flag masks and float constants (VU code is the same in both releases)
@@ -108,27 +111,27 @@ src/overlay/port_overlay.cpp 008C8C8C side-quest status colour of the Side quest
 src/undub_talk.cpp * USA undub talk copy (SLUS_213.86 word, USA function); not compiled into toa_jp (HEADER_FILE_ONLY, undub_talk_jp.cpp)
 src/undub_talk.cpp sub_00244550 USA talk command, no JP alias needed: file not compiled into toa_jp
 src/autosave.cpp 01FFFFFF RAM mask
-src/autosave_card.cpp 00100000 lower bound of a RAM pointer, not an address; USA file, not compiled into toa_jp
+src/autosave_card.cpp 00100000 lower bound of a RAM pointer, not an address
 src/render/native_present.cpp 00534156 overlay texture id of the save icon ("SAV"), not an address
 runtime/ps2xRuntime/include/ps2_save_icon.h 00FFFFFF RGB colour, not an address
-src/title_menu.cpp * pad button masks; USA file, not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/ng_plus.cpp sub_00340E90 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B1CA0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B2A10 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B12B0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B1240 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B13D0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_002B1380 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_003A90F0 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/title_menu.cpp sub_0037D090 USA file, no JP alias needed: not compiled into toa_jp (HEADER_FILE_ONLY, autosave_title_jp.cpp)
-src/mult_cheats.cpp * USA battle multipliers (issue 4); not compiled into toa_jp (HEADER_FILE_ONLY, mult_cheats_jp.cpp)
-src/mult_cheats.cpp sub_002301B0 USA Grade add, no JP alias needed: file not compiled into toa_jp
-src/mult_cheats.cpp sub_00289C40 USA arte use count, no JP alias needed: file not compiled into toa_jp
-src/mult_cheats.cpp sub_002BB140 USA enemy contact test, no JP alias needed: file not compiled into toa_jp
-src/extra_artes.cpp * USA extra artes wrappers (issue 12); not compiled into toa_jp (HEADER_FILE_ONLY, extra_artes_jp.cpp)
-src/l2_switch.cpp * USA L2 + D-pad switch; not compiled into toa_jp (HEADER_FILE_ONLY, l2_switch_jp.cpp)
-src/battle_subs.cpp * USA battle subtitles; not compiled into toa_jp (HEADER_FILE_ONLY, battle_subs_jp.cpp)
-src/battle_subs.cpp sub_002D96B0 USA battle voice start, no JP alias needed: file not compiled into toa_jp
-src/battle_subs.cpp sub_002A6500 USA window lookup, no JP alias needed: file not compiled into toa_jp
-src/battle_subs.cpp sub_002A4680 USA window text state, no JP alias needed: file not compiled into toa_jp
-src/side_quests.cpp * USA side-quest marker reader (sq-markers-070); not compiled into toa_jp (HEADER_FILE_ONLY, side_quests_jp.cpp)
+src/title_menu.cpp 00801000 pad up mask
+src/title_menu.cpp 00404000 pad down mask
+src/battle_subs.cpp 01120080 Fixed window flags
+src/battle_subs.cpp 005BAFA0 USA-only digit widths
+src/battle_subs.cpp 005BAF8C USA-only uppercase widths
+src/battle_subs.cpp 005BAF7C USA-only lowercase widths
+src/battle_subs.cpp 005BB170 USA-only punctuation widths
+src/text_log.cpp 00100000 start of the program in RAM, both releases
+src/text_log.cpp 00650000 inside the overlay area, both releases
+src/text_log.cpp 00700000 end of the overlay area, both releases
+src/log_page.cpp 005504A0 JP-only letter widths
+src/log_page.cpp 005BAFA0 USA-only digit widths
+src/log_page.cpp 005BAF8C USA-only uppercase widths
+src/log_page.cpp 005BAF7C USA-only lowercase widths
+src/log_page.cpp 005BB170 USA-only punctuation widths
+src/side_quests.cpp 01FFFFFF RAM mask
+src/side_quests.cpp 00100000 lower bound of a RAM pointer, not an address
+src/extras_page.h 00801000 pad up mask
+src/extras_page.h 00404000 pad down mask
+src/render/gs_depth_mask.h 00FFFFFF frame mask: colour kept, alpha written
+src/render/gs_renderer.cpp 00FFFFFF frame mask: colour kept, alpha written

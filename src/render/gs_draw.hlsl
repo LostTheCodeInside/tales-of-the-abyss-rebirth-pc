@@ -13,7 +13,8 @@
 // not change.
 // -D GS_ANISO (Vulkan, PS2X_NATIVE_ANISOTROPY=2, 4, 8 or 16; with or without GS_ROUNDING): the bilinear filter of a 3D
 // draw's 1x texture takes more taps along the long axis of the pixel's footprint. Without it the bytes do not change.
-// With DrawFlag::AnisoCopy (PS2X_NATIVE_AF_COPY) the same taps read an upscaled copy's mip levels instead.
+// With DrawFlag::AnisoCopy (PS2X_NATIVE_AF_COPY) the same taps read an upscaled copy's mip levels instead, with
+// DrawFlag::AnisoSampler (the default) the card's own sampler does.
 
 struct DrawConstants
 {
@@ -33,8 +34,8 @@ struct DrawConstants
     uint fbmsk;
     uint exactFlags;
     uint vuTop;      // level B: the batch's first qword in VU memory
-    uint vuInfo;     // level B: kind (0 field, 1 skinned, 2 two-pass, 3 scrolled S, T) | qwords a vertex << 4 | 1 << 8 snap to
-                     // 1/16 pixel | 1 << 9 second pass (S, T from the ST qword's z, w)
+    uint vuInfo;     // level B: kind (0 field, 1 skinned, 2 two-pass, 3 scrolled S, T) | qwords a vertex << 4 |
+                     // 1 << 9 second pass (S, T from the ST qword's z, w) | 1 << 10 instanced (vs_vu1)
     uint texScale;  // scale-native: texels per GS texel (0 or 1: a 1x texture)
     float2 gsOffset; // level B: XYOFFSET / 16 (8-byte aligned in both the DX and the Vulkan layout)
 };
@@ -50,6 +51,9 @@ struct DrawConstants
 
 [[vk::push_constant]] ConstantBuffer<DrawConstants> pc : register(b0);
 [[vk::binding(0, 0)]] Texture2D<float4> tex : register(t0);
+#ifdef GS_ANISO
+[[vk::binding(1, 0)]] SamplerState copySampler[4] : register(s0); // afsamp-1222: S, T: 0 repeat, 1 clamp S, 2 clamp T, 3 both (immutable: trilinear, anisotropic)
+#endif
 [[vk::binding(0, 1)]] TARGET_COHERENT RasterizerOrderedTexture2D<uint> frameColor : register(u1);
 [[vk::binding(1, 1)]] TARGET_COHERENT RasterizerOrderedTexture2D<uint> frameDepth : register(u2);
 [[vk::binding(0, 2)]] StructuredBuffer<float4> vu : register(t1);
@@ -69,6 +73,7 @@ static const uint kHdText = 1u << 21;   // DrawFlag::HdText (PS2X_NATIVE_HD_TEXT
 static const uint kMagCubic = 1u << 22; // DrawFlag::MagCubic (PS2X_NATIVE_TEX_FILTER=cubic; the GS_ANISO shaders only)
 static const uint kAnisoCopy = 1u << 23;    // DrawFlag::AnisoCopy (PS2X_NATIVE_AF_COPY; the GS_ANISO shaders only)
 static const uint kAnisoNearest = 1u << 30; // DrawFlag::AnisoNearest: the nearest level's taps only
+static const uint kAnisoSampler = 1u << 31; // DrawFlag::AnisoSampler: an upscaled copy through the card's sampler
 static const uint kXAbe = 1u << 0;
 static const uint kXPabe = 1u << 1;
 static const uint kXColClamp = 1u << 2;
@@ -105,8 +110,12 @@ PSIn vs(VSIn v)
 // Level B (finding 011 section 1.3): a VU1 run's batch drawn from its VU memory, the vertex computed the way the field
 // renderer (2ced) or the skinned renderer (7c83) computes it - four-bone skinning, the camera matrix at 0x3F0-0x3F3
 // shifted by half of w and scaled by 0x3F7, Q = 1/w, Z, fog, ST * Q, prelit colour with ambient light - drawn as a
-// triangle strip of ITOP vertices. Snapping to 1/16 pixel matches the GS at 1x; without it positions keep their float
-// precision (upscaling).
+// triangle strip of ITOP vertices. X, Y, Z, Q and fog are the VU's own bits (vu1_position.hlsli), at every scale: a mesh's
+// neighbours are drawn from the CPU's vertices, which are on the 1/16 pixel grid, and with float positions here the seams
+// between the two showed as rows of single dark pixels (seam-1222).
+#define VP_LOAD(address) asuint(vu[address])
+#include "vu1/vu1_position.hlsli"
+
 PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
 {
     const uint kind = pc.vuInfo & 15u;
@@ -122,35 +131,14 @@ PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
         vid = min(vid, max(e.y, 1u) - 1u);
     }
     const uint base = win + top + vid * ((pc.vuInfo >> 4) & 15u);
-    float3 p = vu[base].xyz;
-    if (kind == 1u)
-    {
-        const float4 w = vu[base + 4u];
-        const uint4 bone = asuint(w);
-        float3 sum = float3(0.0, 0.0, 0.0);
-        for (uint j = 0u; j < 4u; ++j)
-        {
-            if (bone[j] == 0u)
-                continue;
-            const uint m = win + 0x2B8u + (bone[j] & 0xFFu);
-            sum += w[j] * (vu[m].xyz * p.x + vu[m + 1u].xyz * p.y + vu[m + 2u].xyz * p.z + vu[m + 3u].xyz);
-        }
-        p = sum;
-    }
-    const float4 c0 = vu[win + 0x3F0], c1 = vu[win + 0x3F1], c2 = vu[win + 0x3F2], c3 = vu[win + 0x3F3];
-    const float x = p.x * c0.x + p.y * c1.x + p.z * c2.x + c3.x;
-    const float y = p.x * c0.y + p.y * c1.y + p.z * c2.y + c3.y;
-    const float w = p.x * c0.w + p.y * c1.w + p.z * c2.w + c3.w;
-    const float q = 1.0 / w;
-    const float4 k6 = vu[win + 0x3F6], k7 = vu[win + 0x3F7], k8 = vu[win + 0x3F8], k9 = vu[win + 0x3F9];
+    const VpVertex v = vp_vertex(win, base, kind == 1u);
+    const float q = asfloat(v.q);
     // Level B takes only batches whose vertices are all in front of the program's near plane (the planner; the
     // program's clipper recomputes fog, Z and colour at its new vertices, which the GPU cannot copy), so positions
     // are divided here and the GPU only cuts at the scissor: clipping homogeneous positions would make the GPU
     // (lavapipe at least) interpolate the noperspective inputs differently at its new vertices. Depth for clipping
     // only, the program's far plane: -w <= 0x3FE.z * w + 0x3FD.z <= w (the strip pre-pass's CLIP) as 0 <= z <= 1.
-    float2 screen = k7.xy * (float2(x, y) - w * 0.5) * q + k9.xy - pc.gsOffset;
-    if ((pc.vuInfo & 0x100u) != 0u)
-        screen = floor((screen + pc.gsOffset) * 16.0) / 16.0 - pc.gsOffset; // FTOI4, as the GS gets the vertex
+    const float2 screen = float2(int2(v.x, v.y)) / 16.0 - pc.gsOffset;
     const float clipZ = 0.5 * ((vu[win + 0x3FE].z + 1.0) + vu[win + 0x3FD].z * q);
     const float4 position = float4(screen * pc.ndcScale + pc.ndcOffset, clipZ, 1.0);
     const float4 stPair = vu[base + 1u];
@@ -176,7 +164,7 @@ PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     o.pos = position;
     o.color = color;
     o.stq = float3(st.x * q, st.y * q, q);
-    o.zfog = float2(floor(k7.z * q + k8.z), floor(clamp(k6.z * (w - k6.w), 0.0, 255.0)));
+    o.zfog = float2(float(v.z), float(v.fog));
     return o;
 }
 
@@ -198,6 +186,15 @@ float4 texel(int u, int v)
     return round(tex.Load(int3(u, v, 0)) * 255.0);
 }
 
+// REPEAT over n texels, n not a power of two (3 texels per GS texel): c mod n, never below 0. In unsigned numbers on
+// purpose: a signed % is OpSRem, whose result Vulkan leaves undefined for a negative operand. Taken as unsigned, every
+// coordinate below 0 is a third of the texture off (2^32 mod 768 = 256): a wall shows another motif of its sheet.
+int wrapRepeat(int c, int n)
+{
+    const int r = int(uint(c < 0 ? ~c : c) % uint(n)); // ~c = -c - 1
+    return c < 0 ? n - 1 - r : r;
+}
+
 // scale-native: a coordinate of a texture made at s texels per GS texel (PS2X_NATIVE_RT_SCALE): the wrap modes in
 // that texture's texels (REPEAT over size * s, CLAMP and REGION_CLAMP to the bounds' outer texels). REGION_REPEAT
 // textures stay 1x (GSRenderer::texture).
@@ -205,7 +202,7 @@ int wrapScaled(int c, int size, uint mode, uint region, int s)
 {
     const int n = size * s;
     if (mode == 0u)
-        return ((c % n) + n) % n;
+        return wrapRepeat(c, n);
     if (mode == 1u)
         return clamp(c, 0, n - 1);
     return clamp(c, int(region & 0xFFFFu) * s, int(region >> 16) * s + s - 1);
@@ -321,7 +318,7 @@ int wrapLevel(int c, int size, uint mode, uint region, float sl)
 {
     const int n = max(int(float(size) * sl), 1);
     if (mode == 0u)
-        return ((c % n) + n) % n;
+        return wrapRepeat(c, n);
     if (mode == 1u)
         return clamp(c, 0, n - 1);
     return clamp(c, int(float(region & 0xFFFFu) * sl), int(ceil(float((region >> 16) + 1u) * sl)) - 1);
@@ -378,6 +375,64 @@ float4 anisoLevel(float2 uv, int2 size, uint wms, uint wmt, float s, int l, floa
     if (total > 0.0)
         centre.rgb = floor(sum / total + 0.5);
     return centre;
+}
+
+// afsamp-1222 (PS2X_NATIVE_AF_COPY=sampler): the card's own trilinear, anisotropic read of the copy. uvn, gx, gy: 0..1 over the copy, its change a pixel.
+// The four samplers differ in their wrap modes only; the mode is the draw's, so one branch runs per draw.
+float4 sampleCopy(float2 uvn, float2 gx, float2 gy, uint wms, uint wmt)
+{
+    float4 c;
+    if (wms == 0u && wmt == 0u)
+        c = tex.SampleGrad(copySampler[0], uvn, gx, gy);
+    else if (wmt == 0u)
+        c = tex.SampleGrad(copySampler[1], uvn, gx, gy);
+    else if (wms == 0u)
+        c = tex.SampleGrad(copySampler[2], uvn, gx, gy);
+    else
+        c = tex.SampleGrad(copySampler[3], uvn, gx, gy);
+    return floor(c * 255.0 + 0.5);
+}
+
+// The same samplers at one level: trilinear, no footprint.
+float4 sampleCopyAt(float2 uvn, float level, uint wms, uint wmt)
+{
+    float4 c;
+    if (wms == 0u && wmt == 0u)
+        c = tex.SampleLevel(copySampler[0], uvn, level);
+    else if (wmt == 0u)
+        c = tex.SampleLevel(copySampler[1], uvn, level);
+    else if (wms == 0u)
+        c = tex.SampleLevel(copySampler[2], uvn, level);
+    else
+        c = tex.SampleLevel(copySampler[3], uvn, level);
+    return floor(c * 255.0 + 0.5);
+}
+
+// reads-1222: a pixel no larger than a texel of the copy (magnified) reads level 0 through the card too, one read for the four by hand. The card
+// blends in steps of 1/256 texel without truncating; sampleScaled() with the GS's own rounding (the default) blends in steps of 1/16 and truncates,
+// so a colour comes out up to about 1 of 255 brighter here, more on hard texel edges.
+float4 sampleCopyHw(float3 stq, float2 uv, int2 size, uint wms, uint wmt, int si)
+{
+    const float3 dx = ddx(stq), dy = ddy(stq);
+    const float q = abs(stq.z) > 1.0e-8 ? stq.z : 1.0;
+    if (!(abs(dx.z) + abs(dy.z) > 1.0e-5 * abs(q)))
+        return sampleScaled(uv, size, wms, wmt, si);
+    const float2 st = stq.xy / q;
+    const float2 gx = (dx.xy - st * dx.z) / q, gy = (dy.xy - st * dy.z) / q; // S, T a pixel: 1 = the whole texture
+    const float2 texels = float2(size) * float(si);
+    const float2 jx = gx * texels, jy = gy * texels;
+    const float a = jx.x * jx.x + jy.x * jy.x, b = jx.x * jx.y + jy.x * jy.y, c = jx.y * jx.y + jy.y * jy.y;
+    const float h = 0.5 * (a + c), d = 0.5 * (a - c), e = sqrt(d * d + b * b); // the footprint's half axes squared: h + e, h - e
+    if (h + e <= kAnisoMinRatio * kAnisoMinRatio)
+        return sampleCopyAt(uv / float2(size), 0.0, wms, wmt);
+    if (!(h + e < 1.0e12)) // also no number
+        return sampleScaled(uv, size, wms, wmt, si);
+    float4 r = sampleCopy(uv / float2(size), gx, gy, wms, wmt);
+    // The alpha decides what is seen and is not the same everywhere: the centre's, of the two levels around the footprint's short axis, never averaged
+    // along the footprint (as sampleAnisoScaled() takes it). Alpha test and blending keep their edges.
+    if ((pc.flags & kAnisoAlpha) != 0u)
+        r.a = sampleCopyAt(uv / float2(size), 0.5 * log2(max(h - e, 1.0)), wms, wmt).a;
+    return r;
 }
 
 // The level is log2 of the footprint's short axis in level-0 texels (clamped to the levels there are): the taps stay
@@ -501,7 +556,11 @@ float4 sampleTexture(float3 stq)
         // Limit 1 (pack replacements, the default): no taps, one bilinear read at the footprint's level.
         const uint copyLimit = (pc.flags >> 24) & 31u;
         if ((pc.flags & (kAnisoCopy | kLinear)) == (kAnisoCopy | kLinear) && copyLimit != 0u)
+        {
+            if ((pc.flags & kAnisoSampler) != 0u)
+                return sampleCopyHw(stq, uv, size, wms, wmt, int(pc.texScale));
             return sampleAnisoScaled(stq, uv, size, wms, wmt, int(pc.texScale), copyLimit);
+        }
 #endif
         return sampleScaled(uv, size, wms, wmt, int(pc.texScale));
     }
@@ -571,7 +630,11 @@ struct PSOut
 };
 
 // The pixel's colour before the alpha test: Gouraud colour, texture function and fog (0-255 integers in floats).
+#ifdef OWN_PIXEL
+float4 shade(PSIn i, float4 own) // own: the frame buffer's pixel, which is the texel (GSRenderer::ownPixel)
+#else
 float4 shade(PSIn i)
+#endif
 {
     // Gouraud: truncated like the GS's. The port's software GS sums barycentric weights in float, so a colour or fog
     // value that is an integer at every vertex often lands just below it and truncates one lower; kSwRounding does the
@@ -580,7 +643,11 @@ float4 shade(PSIn i)
     float4 c = floor(max(i.color - sw, 0.0));
     if (pc.flags & kTme)
     {
+#ifdef OWN_PIXEL
+        const float4 t = own;
+#else
         const float4 t = sampleTexture(i.stq);
+#endif
         const uint tfx = (pc.flags >> 2) & 3u;
         const bool tcc = (pc.flags & kTcc) != 0u;
         if (tfx == 0u)      // MODULATE
@@ -617,6 +684,7 @@ float4 shade(PSIn i)
     return c;
 }
 
+#ifndef OWN_PIXEL
 PSOut ps(PSIn i)
 {
     const float4 c = shade(i);
@@ -647,6 +715,7 @@ PSOut ps(PSIn i)
     o.depth = min(floor(i.zfog.x + 0.5), pc.zMax) * pc.depthScale;
     return o;
 }
+#endif
 
 bool alphaTest(uint a, uint test)
 {
@@ -676,6 +745,79 @@ int3 blendInput(uint sel, int3 cs, int3 cd)
 // access to a rasterizer-ordered view and ends it after the last, and a return before them got "end, begin" (an
 // unbalanced interlock: undefined, wrong pixels or a hang on a GPU). So one path: each target read once, then written
 // once (its own value again where the GS writes nothing), the interlock begun and ended once in every invocation.
+#ifdef OWN_PIXEL
+// ps_exact for a draw whose texture is the frame buffer itself, read at the very pixel it writes: the texel is that pixel, so nothing is copied and draws of this
+// kind go on one after the other in one scope (the interlock orders them). Bits 8-9 of exactFlags: how often more the same primitives come (all in this one draw).
+void ps_exact(PSIn i)
+{
+    const uint test = pc.test;
+    const uint xf = pc.exactFlags;
+    const uint2 p = uint2(i.pos.xy);
+    const uint z = uint(min(floor(i.zfog.x + 0.5), pc.zMax));
+    uint dst = frameColor[p];
+    uint stored = frameDepth[p];
+    const uint more = (xf >> 8) & 3u;
+    [loop] for (uint n = 0u; n <= more; ++n)
+    {
+        const uint4 c = uint4(shade(i, float4(dst & 0xFFu, (dst >> 8) & 0xFFu, (dst >> 16) & 0xFFu, dst >> 24)));
+        // AFAIL: what a pixel that fails the alpha test still writes.
+        bool writeRgb = true, writeAlpha = true, writeZ = true;
+        if (!alphaTest(c.a, test))
+        {
+            const uint afail = (test >> 12) & 3u;
+            if (afail == 0u)
+                writeRgb = writeAlpha = writeZ = false;    // KEEP
+            else if (afail == 1u)
+                writeZ = false;                            // FB_ONLY
+            else if (afail == 2u)
+                writeRgb = writeAlpha = false;             // ZB_ONLY
+            else
+            {
+                writeZ = false;                            // RGB_ONLY: alpha too unless the frame buffer is 32-bit
+                writeAlpha = (xf & kXCt24) != 0u;
+            }
+        }
+        bool pass = true;
+        // DATE: the destination's alpha bit must equal DATM (32-bit frame buffers).
+        if (((test >> 14) & 1u) != 0u && (xf & kXCt24) == 0u && ((dst >> 31) & 1u) != ((test >> 15) & 1u))
+            pass = false;
+        // Z: ZTE 0 passes; ZTST never, always, greater-equal, greater against the stored integer.
+        if (((test >> 16) & 1u) != 0u)
+        {
+            const uint ztst = (test >> 17) & 3u;
+            if (ztst == 0u || (ztst >= 2u && (ztst == 2u ? z < stored : z <= stored)))
+                pass = false;
+        }
+        uint pixel = dst;
+        if (pass && (writeRgb || writeAlpha))
+        {
+            int3 rgb = int3(c.rgb);
+            uint a = c.a;
+            if ((xf & kXAbe) != 0u && !((xf & kXPabe) != 0u && a < 0x80u))
+            {
+                const int3 cd = int3(dst & 0xFFu, (dst >> 8) & 0xFFu, (dst >> 16) & 0xFFu);
+                const uint ad = (xf & kXCt24) != 0u ? 0x80u : dst >> 24;
+                const uint sel = pc.alpha;
+                const uint csel = (sel >> 4) & 3u;
+                const int factor = int(csel == 0u ? a : (csel == 1u ? ad : (sel >> 8) & 0xFFu));
+                rgb = ((blendInput(sel & 3u, rgb, cd) - blendInput((sel >> 2) & 3u, rgb, cd)) * factor >> 7) +
+                      blendInput((sel >> 6) & 3u, rgb, cd);
+                rgb = (xf & kXColClamp) != 0u ? clamp(rgb, 0, 255) : (rgb & 0xFF);
+            }
+            if (writeAlpha && (pc.flags & kFba) != 0u)
+                a |= 0x80u;
+            pixel = uint(rgb.r) | (uint(rgb.g) << 8) | (uint(rgb.b) << 16) | (a << 24);
+            pixel = (pixel & ~pc.fbmsk) | (dst & pc.fbmsk);
+            if ((writeRgb && !writeAlpha) || (xf & kXCt24) != 0u)
+                pixel = (pixel & 0x00FFFFFFu) | (dst & 0xFF000000u);
+        }
+        dst = pixel;
+        stored = pass && writeZ && (xf & kXZmsk) == 0u ? z : stored;
+    }
+    frameColor[p] = dst;
+    frameDepth[p] = stored;
+}
+#else
 void ps_exact(PSIn i)
 {
     const uint4 c = uint4(shade(i));
@@ -739,3 +881,4 @@ void ps_exact(PSIn i)
     frameColor[p] = pixel;
     frameDepth[p] = pass && writeZ && (xf & kXZmsk) == 0u ? z : stored;
 }
+#endif

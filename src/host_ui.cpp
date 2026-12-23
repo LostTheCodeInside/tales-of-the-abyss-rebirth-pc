@@ -15,6 +15,7 @@
 // - SDL events reach ImGui only while the last frame had an ImGui frame (nothing else empties ImGui's input queue).
 // Main thread only.
 
+#include "ps2_host_cursor.h"
 #include "ps2_host_ui.h"
 #include "render/native_present.h"
 #include "render/render_device.h"
@@ -355,6 +356,11 @@ namespace
                 io.AddMousePosEvent(x, y);
             }
         }
+        // The back end shows the pointer and sets its shape at every frame: not while the pointer rule hides it.
+        if (hostCursorHidden())
+            ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+        else
+            ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
         g.inFrame = true;

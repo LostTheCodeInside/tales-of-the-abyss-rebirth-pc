@@ -4,7 +4,8 @@
 //           textures are never hashed.
 //   Loader: DDS as PCSX2's loader takes it (BC1 / BC2 / BC3 / BC7 by FourCC or DX10, A8R8G8B8, X8R8G8B8, A8B8G8R8,
 //           X8B8G8R8, R8G8B8; level 0 only), decoded to RGBA8 here (own BCn decoders from the format spec); PNG through
-//           gs_tex_png.h. Alpha as stored (0x80 = opaque in GS terms), no-alpha formats as PCSX2 fills them.
+//           gs_tex_png.h. Alpha as stored (0x80 = opaque in GS terms), no-alpha formats as PCSX2 fills them;
+//           a file whose alpha is made for 0..255 is scaled to the GS's range (stretchedAlpha).
 //   Worker: one low-priority thread loads, decodes and resamples to an integer multiple k of the texture's size (the
 //           renderer's scaled sampler takes integer scales); bounded queue, decoded images kept in a RAM-capped LRU.
 
@@ -104,6 +105,7 @@ namespace toa::render::texpack
     {
         uint32_t w = 0, h = 0;
         std::vector<uint8_t> rgba; // w * h * 4, RGBA8
+        bool alpha = true;         // the file has alpha of its own (else opaque as PCSX2 fills it, mostly 0xFF; only counted)
         std::string error;
     };
 
@@ -371,6 +373,7 @@ namespace toa::render::texpack
                 return img.error = "uncompressed layout not supported", false;
         }
         img.w = w, img.h = h;
+        img.alpha = fmt != 1 && fmt != 11 && fmt != 13 && fmt != 14; // BC1: opaque or nothing
         img.rgba.assign(static_cast<size_t>(w) * h * 4u, 0u);
         if (fmt <= 7)
         {
@@ -388,6 +391,8 @@ namespace toa::render::texpack
                             if (bx * 4 + x < w && by * 4 + y < h)
                                 std::memcpy(&img.rgba[((static_cast<size_t>(by) * 4 + y) * w + bx * 4 + x) * 4], px + (y * 4 + x) * 4, 4);
                 }
+            for (size_t i = 3; i < img.rgba.size() && !img.alpha; i += 4)
+                img.alpha = img.rgba[i] == 0u; // BC1 with holes: transparency of its own
             return true;
         }
         const uint32_t bpp = fmt == 14 ? 3u : 4u;
@@ -669,11 +674,32 @@ namespace toa::render::texpack
         uint32_t m_dds = 0, m_png = 0, m_badNames = 0, m_zips = 0, m_other = 0;
     };
 
+    // Packs made for PCSX2 store alpha as the GS has it (0x80 = opaque); some store 0..255, and every blend then counts twice (washed out). Told from
+    // the texture the file replaces: it never goes above 0x80, and the file's largest and mean alpha are both about twice its own (a PCSX2 pack: about
+    // the same, also with bolder letters or a few values above 0x80 from its compression). own: max 0 or mean 0 = not known, as stored.
+    // A file without alpha that is filled with 0xFF is the same case (opaque there counts twice in a blend), also over a texture with holes: the file has
+    // none of them either way, but its solid part must not be see-through (Baticul's cable car: 98 % solid, one cut-out in a corner).
+    inline bool stretchedAlpha(const Image &img, uint32_t ownMax, float ownMean)
+    {
+        if (ownMax == 0u || ownMax > 0x80u || !(ownMean > 0.0f) || img.rgba.empty())
+            return false;
+        uint64_t sum = 0;
+        uint32_t most = 0;
+        for (size_t i = 3; i < img.rgba.size(); i += 4)
+        {
+            sum += img.rgba[i];
+            most = std::max<uint32_t>(most, img.rgba[i]);
+        }
+        return most > 0x80u && most * 2u >= ownMax * 3u && static_cast<float>(sum) / static_cast<float>(img.rgba.size() / 4u) >= 1.5f * ownMean;
+    }
+
     struct Job
     {
         uint64_t tag = 0;
         std::string path;
         uint32_t w0 = 0, h0 = 0; // the texture's size at 1x
+        uint32_t alphaMax = 0;   // its own alpha (alphaRange), 0: not known
+        float alphaMean = 0.0f;
     };
     struct Result
     {
@@ -731,6 +757,8 @@ namespace toa::render::texpack
         }
         uint64_t decodes() const { return m_decodes.load(); }
         uint64_t cacheHits() const { return m_cacheHits.load(); }
+        uint64_t alphaScaled() const { return m_alphaScaled.load(); } // files scaled from 0..255
+        uint64_t noAlpha() const { return m_noAlpha.load(); }         // files without an alpha channel (a fill of 0xFF is scaled like any other)
         uint64_t workMicros() const { return m_workMicros.load(); }
 
     private:
@@ -790,6 +818,13 @@ namespace toa::render::texpack
                             res.error = img.error;
                         else
                         {
+                            m_noAlpha += img.alpha ? 0u : 1u;
+                            if (stretchedAlpha(img, job.alphaMax, job.alphaMean))
+                            {
+                                for (size_t i = 3; i < img.rgba.size(); i += 4)
+                                    img.rgba[i] = static_cast<uint8_t>((img.rgba[i] * 128u + 127u) / 255u);
+                                ++m_alphaScaled;
+                            }
                             res.scale = chooseScale(img.w, img.h, job.w0, job.h0, m_maxSide, m_maxScale);
                             res.w = job.w0 * res.scale, res.h = job.h0 * res.scale;
                             auto px = std::make_shared<std::vector<uint8_t>>();
@@ -856,7 +891,7 @@ namespace toa::render::texpack
         std::unordered_map<std::string, std::list<Cached>::iterator> m_lruIndex;
         size_t m_lruBytes = 0;
         std::atomic<int> m_ready{0};
-        std::atomic<uint64_t> m_decodes{0}, m_cacheHits{0}, m_workMicros{0};
+        std::atomic<uint64_t> m_decodes{0}, m_cacheHits{0}, m_workMicros{0}, m_alphaScaled{0}, m_noAlpha{0};
         bool m_stop = false;
         std::thread m_thread; // last: starts after the members above
     };

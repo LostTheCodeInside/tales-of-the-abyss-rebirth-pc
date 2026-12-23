@@ -9,6 +9,8 @@
 #include "runtime/ps2_audio.h"
 #include "runtime/ps2_save_state.h"
 #include "runtime/ps2_audio_level.h"
+#include "runtime/vu_load.h"
+#include "runtime/gs/gs_levelb.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "render/native_frame_timing.h"
 #include "render/thread_cpu.h"
@@ -184,6 +186,12 @@ namespace
     // spin overstated the 60-tick frame (warehouse 461 on Linux: 10.5 ms per tick with it, 8.1 without, 6.9 real at 60).
     double joinSpinMs() { return static_cast<double>(ps2x::iop::IopSubsystem::eeJoinSpinNs()) / 1e6; }
     double eeWorkMs() { return threadCpuMs() - joinSpinMs(); }
+    // slowreal-1223: the GS thread's CPU ms a tick since `from` (a ps2x::gsload::cpu reading); -1: not known.
+    double gsMsSince(int64_t from, int ticks)
+    {
+        const double ms = ticks > 0 ? toa::render::threadCpuMs(from, ps2x::gsload::cpu.load(std::memory_order_relaxed)) : -1.0;
+        return ms < 0.0 ? -1.0 : ms / ticks;
+    }
     // l26: the EE's whole wait on the IOP join (spin and sleeps), ms since start. Read at 60 only: at 30 the EE's idle
     // field is spent in the same join, so the 30-tick measure cannot tell real wait from idle.
     double joinWaitMs() { return static_cast<double>(ps2x::iop::IopSubsystem::eeJoinWaitNs()) / 1e6; }
@@ -299,14 +307,25 @@ namespace
     int g_holdLate = 0;      // 30-tick frames over kCalm30Ms in the window
     double g_holdWallMs = 0.0;
     double g_gpuFlight = -1.0, g_gpuPresent = 0.0; // the GPU's busy shares in the last window at 30, -1 = not measured
+    uint64_t g_holdSecond0 = 0u; // guardpark-1222: parkSecondShows() at the hold window's start
+    uint64_t g_holdVu0 = 0u;     // lbrule-1222: the VU thread's time in jobs at the hold window's start
+    int64_t g_holdGs0 = -1;      // slowreal-1223: the GS thread's CPU there
+    Clock::time_point g_vuWaitFrom{}; // this entry waits at 30 for level B's own rule since then ({}: it does not)
     bool g_scene = false;    // an event, a dialogue or a map intro holds the field (set before guardTick)
-    struct GpuMs { bool known = false; double flight = 0.0, present = 0.0; };
+    struct GpuMs { bool known = false; double flight = 0.0, present = 0.0; uint64_t flights = 0u; };
     GpuMs gpuMs()
     {
         const auto &g = toa::render::nativeGpuTiming();
         if (g.state.load(std::memory_order_relaxed) != 1)
             return {};
-        return {true, static_cast<double>(g.flightNs.load(std::memory_order_relaxed)) / 1e6, static_cast<double>(g.presentNs.load(std::memory_order_relaxed)) / 1e6};
+        return {true, static_cast<double>(g.flightNs.load(std::memory_order_relaxed)) / 1e6, static_cast<double>(g.presentNs.load(std::memory_order_relaxed)) / 1e6,
+                g.flightCount.load(std::memory_order_relaxed)};
+    }
+    // tat302-1222: nearly every one of `frames` frames between the two reads had its GPU time measured (the times come in a few frames late).
+    // Else the difference is only a part of the GPU's work: the timestamps were off, or on for a part of the time (a hidden FPS bar).
+    bool gpuWhole(const GpuMs &from, const GpuMs &to, int frames)
+    {
+        return from.known && to.known && static_cast<double>(to.flights - from.flights) >= 0.8 * frames;
     }
     GpuMs g_holdGpu0{}, g_tryGpu0{}, g_winGpu0{}; // g_winGpu0: f60-flower, the guard window's start
     double g_roomMax = rules::kRoomMax; // PS2X_FIELD_60_TRY_ROOM=<share> (test): the room limit of a try
@@ -344,6 +363,7 @@ namespace
         g_tryPredicted = rules::share60(g_gpuFlight, g_gpuPresent);
         ++g_tries;
     }
+    std::unordered_map<uint32_t, rules::LevelBAuto> g_lbMaps; // lbrule-1222: what each map has shown of level B, this session (levelBTick)
     void tryEnded(uint32_t map, Clock::time_point now, bool held)
     {
         if (g_tryAt == Clock::time_point{})
@@ -355,15 +375,20 @@ namespace
                      held ? (g_forced ? "(forced) held" : "held") : g_forced ? "(forced) failed" : "failed", wall / 1000.0, g_tryFrames, g_tryLate, static_cast<unsigned long long>(ps2_audio::health().underruns - g_tryUnder0), g_tryPredicted,
                      known ? (gpu.flight - g_tryGpu0.flight + gpu.present - g_tryGpu0.present) / wall : -1.0, known ? (gpu.flight - g_tryGpu0.flight) / wall : -1.0,
                      known ? (gpu.present - g_tryGpu0.present) / wall : -1.0, g_roomMax);
+        if (const auto lb = g_lbMaps.find(map); lb != g_lbMaps.end())
+            rules::levelBTried(lb->second, held, known ? rules::levelBTryGpu(gpu.flight - g_tryGpu0.flight, gpu.present - g_tryGpu0.present, gpu.flights - g_tryGpu0.flights) : -1.0);
         g_tryAt = {};
     }
     // A fall that parks the map: the time of the next try; three in a session keep it for the next one.
-    void park(uint32_t map, Clock::time_point now, bool soon)
+    // realSlow: it fell because the game was too slow at 60, gs60 = the GS thread's ms a tick then; slowTry: its last window was that slow (rules::parkSlow).
+    void park(uint32_t map, Clock::time_point now, bool soon, bool realSlow = false, bool slowTry = false, double gs60 = -1.0)
     {
         if (!parkOf(map))
             g_parks[map] = rules::Park{};
         rules::Park &p = g_parks[map];
-        const bool keep = rules::parkFall(p, seconds(now), gpuMs().known, soon);
+        rules::parkFall(p, seconds(now), gpuMs().known, soon);
+        rules::parkSlow(p, seconds(now), realSlow, slowTry, gs60, toa_lbgpu::g_mode == 4 && toa_lbgpu::g_take.load(std::memory_order_relaxed));
+        const bool keep = p.kept;
         rules::parkAtLeast(p, seconds(now), g_holdS); // a plain hold's backoff carries into the park
         if (keep)
             learn::lock(g_learn, map);
@@ -371,7 +396,7 @@ namespace
         g_strict = 0;
         const double wait = p.readyAt - seconds(now);
         g_holdUntil = now + std::chrono::milliseconds(static_cast<int64_t>(wait * 1000.0));
-        std::fprintf(stderr, "[field60] guard: map %u parked at 30, fall %d of this session, next try in %.0f s%s\n", map, p.fails, wait,
+        std::fprintf(stderr, "[field60] guard: map %u parked at 30, fall %d of this session, next try in %.0f s%s%s\n", map, p.fails, wait, p.slow ? " (it was under 80 % speed at 60)" : "",
                      keep ? "; kept: the next session's first entry there is a try" : "");
     }
     // A try ends for a reason that is not the map's own (a map change, a battle): neither held nor failed. A forced one is due
@@ -439,11 +464,17 @@ namespace
         int late = 0;
         GpuMs gpu0{};
         uint64_t kickCpu0 = 0u;
+        int64_t gsCpu0 = -1; // slowreal-1223: the GS thread
+        int64_t vuCpu0 = 0; // tat302-1222: the VU thread, the waits for it, the sound
+        uint64_t vuBusy0 = 0u, vuCycles0 = 0u, settle0 = 0u;
+        ps2_audio::HealthSnapshot sound0{};
+        double slowMs = 0.0;
     } g_dw;
     double tickCpuMs();
     double threadCpuMs();
     double joinSpinMs();
     double joinWaitMs();
+    double g_soundSlowMs = 0.0; // field time so far with the sound under 0.97 of its speed
     void diagStart(bool at60, uint32_t map)
     {
         g_dw.n = 0;
@@ -458,6 +489,13 @@ namespace
         g_dw.kickWallMs = 0.0;
         g_dw.late = 0;
         g_dw.gpu0 = gpuMs();
+        g_dw.vuCpu0 = ps2x::vuload::cpu.load(std::memory_order_relaxed);
+        g_dw.gsCpu0 = ps2x::gsload::cpu.load(std::memory_order_relaxed);
+        g_dw.vuBusy0 = ps2x::vuload::busyNs.load(std::memory_order_relaxed);
+        g_dw.vuCycles0 = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+        g_dw.settle0 = ps2x::vuload::settleNs.load(std::memory_order_relaxed);
+        g_dw.sound0 = ps2_audio::health();
+        g_dw.slowMs = 0.0;
     }
     // One game frame ended: it ran at the rate guardTick returned for it (g_prevAllow). A window restarts on a rate change,
     // a map change, a non-field frame or a frame over 100 ms (a load).
@@ -465,6 +503,8 @@ namespace
     {
         if (!g_diag)
             return;
+        if (field && ms > 0.0 && ms < 250.0 && ps2_audio::health().speed < 0.97)
+            g_soundSlowMs += ms;
         if (!field || ms <= 0.0 || ms > 100.0 || map != g_dw.map || g_prevAllow != g_dw.at60)
         {
             diagStart(g_prevAllow, map);
@@ -474,6 +514,8 @@ namespace
         if (ms > (g_dw.at60 ? g_limitMs : rules::kCalm30Ms))
             ++g_dw.late;
         g_dw.kickWallMs += waitMs;
+        if (ps2_audio::health().speed < 0.97)
+            g_dw.slowMs += ms;
         if (++g_dw.n < 60)
             return;
         const double n = static_cast<double>(g_dw.n);
@@ -483,8 +525,164 @@ namespace
                      map, g_dw.at60 ? 60 : 30, g_dw.n, (threadCpuMs() - g_dw.cpu0) / n, (tickCpuMs() - g_dw.tick0) / n, (joinSpinMs() - g_dw.spin0) / n,
                      kickCpu / n, g_dw.kickWallMs / n, (joinWaitMs() - g_dw.join0) / n, g_dw.wallMs / n, g_dw.late,
                      gpu.known ? (gpu.flight - g_dw.gpu0.flight) / n : -1.0, gpu.known ? (gpu.present - g_dw.gpu0.present) / n : -1.0, g_scene ? ", scene" : "");
+        // tat302-1222: the VU thread per tick: CPU and wall time in its jobs, VU1 cycles run (more ms for the same cycles = a slower core), the game
+        // thread's waits for the VU / GIF / GS chain at a field's end; the sound: underruns, stretch starts, ms with the output under 0.97.
+        const ps2_audio::HealthSnapshot sound = ps2_audio::health();
+        const uint64_t vuCycles = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+        std::fprintf(stderr, "[field60] vu: map %u at %d, per tick: CPU %.2f ms, in jobs %.2f ms, %.0f k cycles, game thread waits for it %.2f ms; level B %s; sound: %llu underrun(s), %llu stretch start(s), slow %.0f ms, speed now %.3f; so far %llu, %llu, %.0f ms\n",
+                     map, g_dw.at60 ? 60 : 30, toa::render::threadCpuMs(g_dw.vuCpu0, ps2x::vuload::cpu.load(std::memory_order_relaxed)) / n,
+                     static_cast<double>(ps2x::vuload::busyNs.load(std::memory_order_relaxed) - g_dw.vuBusy0) / 1e6 / n,
+                     vuCycles >= g_dw.vuCycles0 ? static_cast<double>(vuCycles - g_dw.vuCycles0) / 1e3 / n : -1.0,
+                     static_cast<double>(ps2x::vuload::settleNs.load(std::memory_order_relaxed) - g_dw.settle0) / 1e6 / n,
+                     toa_lbgpu::g_mode == 4 ? (toa_lbgpu::g_take.load(std::memory_order_relaxed) ? "on" : "off") : "not started",
+                     static_cast<unsigned long long>(sound.underruns - g_dw.sound0.underruns), static_cast<unsigned long long>(sound.stretchStarts - g_dw.sound0.stretchStarts),
+                     g_dw.slowMs, sound.speed, static_cast<unsigned long long>(sound.underruns), static_cast<unsigned long long>(sound.stretchStarts), g_soundSlowMs);
+        std::fprintf(stderr, "[field60] gs: map %u at %d, GS thread %.2f ms a tick\n", map, g_dw.at60 ? 60 : 30, gsMsSince(g_dw.gsCpu0, g_dw.n));
         diagStart(g_dw.at60, map);
     }
+
+    // tat302-1222, lbrule-1222 PS2X_LEVELB_AT60=auto: one game frame ended (it ran at 60 or 30 ticks). Level B takes runs only in the field, where the VU
+    // thread is the limit and the GPU has room (rules::levelBWindow). Changed here, at a frame's end; the VU thread takes it from its next run on.
+    struct LevelBField
+    {
+        uint32_t map = 0xFFFFFFFFu;
+        uint64_t loads = 0u;
+        bool at60 = false;
+        int n = 0;
+        GpuMs gpu0{};
+        uint64_t shows0 = 0u;
+        double from = 0.0;
+        uint64_t second0 = 0u, vuBusy0 = 0u, vuCycles0 = 0u;
+        int watch = 0; // frames left of the second after a change
+        double worstMs = 0.0;
+        int changes = 0;
+    } g_lbf;
+    bool levelBOurs() // its rule decides here (rules::levelBWindow)
+    {
+        static const bool ours = toa_lbgpu::autoAsked() && toa_lbgpu::markBatchesAsked(); // as startLevelB: above 60 it is always open
+        return ours && toa_lbgpu::g_mode == 4;
+    }
+    // slowreal-1223: level B came on or went off on this map: the guard's row of slow windows starts anew, and a map parked for being too slow gets its try soon.
+    void levelBChanged(uint32_t map, bool on)
+    {
+        rules::visitLevelB(g_visit);
+        const auto it = g_parks.find(map);
+        const Clock::time_point now = ps2x::hold::gameNow();
+        if (!on || it == g_parks.end() || !rules::parkLevelB(it->second, seconds(now)))
+            return;
+        if (g_fallback && map == g_map)
+            g_holdUntil = std::min(g_holdUntil, now + std::chrono::milliseconds(static_cast<int64_t>(rules::kSlowLbS * 1000.0)));
+        std::fprintf(stderr, "[field60] guard: map %u was too slow at 60 without level B, now it is on: next try in %.0f s\n", map, rules::kSlowLbS);
+    }
+    void levelBTick(bool field, uint32_t map, bool ran60)
+    {
+        if (!levelBOurs())
+            return;
+        LevelBField &f = g_lbf;
+        if (!toa_lbgpu::g_buffersMade.load(std::memory_order_acquire)) // no memory at the start (its line says so), or another renderer
+            return;                                                    // g_take is false from the start on
+        if (f.watch > 0)
+        {
+            f.worstMs = std::max(f.worstMs, g_periodMs);
+            if (--f.watch == 0)
+                std::fprintf(stderr, "[lbgpu] by itself: longest frame in the second after change %d: %.1f ms; its pipelines so far: %u, %.1f ms in all, longest %.1f ms\n", f.changes, f.worstMs,
+                             toa_lbgpu::g_pipes.load(std::memory_order_relaxed), toa_lbgpu::g_pipesUs.load(std::memory_order_relaxed) / 1000.0,
+                             toa_lbgpu::g_pipeMaxUs.load(std::memory_order_relaxed) / 1000.0);
+        }
+        if (!field)
+        {
+            f.n = 0;
+            toa_lbgpu::g_take.store(false, std::memory_order_relaxed);
+            return;
+        }
+        if (g_lbMaps.size() > 256u && g_lbMaps.find(map) == g_lbMaps.end())
+            g_lbMaps.clear();
+        rules::LevelBAuto &rule = g_lbMaps[map];
+        const uint64_t loads = ps2x::savestate::loadCount();
+        if (map != f.map || loads != f.loads)
+        {
+            f.map = map;
+            f.loads = loads;
+            f.n = 0;
+            rules::levelBVisit(rule);
+            if (rule.on)
+            {
+                ++f.changes;
+                f.watch = 60;
+                f.worstMs = 0.0;
+                std::fprintf(stderr, "[lbgpu] by itself: level B on (map %u held it at the last visit), change %d\n", map, f.changes);
+            }
+        }
+        const auto start = [&]
+        {
+            f.n = 1;
+            f.at60 = ran60;
+            f.from = seconds(ps2x::hold::gameNow());
+            f.gpu0 = gpuMs();
+            f.shows0 = toa::render::nativeGpuTiming().presentCount.load(std::memory_order_relaxed);
+            f.second0 = toa::render::parkSecondShows().load(std::memory_order_relaxed);
+            f.vuBusy0 = ps2x::vuload::busyNs.load(std::memory_order_relaxed);
+            f.vuCycles0 = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+        };
+        if (f.n == 0 || ran60 != f.at60 || g_periodMs > 100.0) // a window holds frames of one rate and no load
+            start();
+        else if (++f.n > (!rule.on && rule.entry >= 0 ? 30 : 60)) // short windows at the map's entry
+        {
+            const GpuMs gpu = gpuMs();
+            const double frames = f.n - 1;
+            const uint64_t cycles = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+            rules::LevelBSeen w;
+            w.now = seconds(ps2x::hold::gameNow());
+            w.at60 = ran60;
+            w.tick = (w.now - f.from) * 1000.0 / frames;
+            w.vuMs = static_cast<double>(ps2x::vuload::busyNs.load(std::memory_order_relaxed) - f.vuBusy0) / 1e6 / frames;
+            w.vuMc = cycles >= f.vuCycles0 ? static_cast<double>(cycles - f.vuCycles0) / 1e6 / frames : 0.0; // a loaded state sets them back
+            if (gpuWhole(f.gpu0, gpu, f.n - 1))
+            {
+                // At 30 the pictures' further in-betweens are left out: at 60 there is one present a picture.
+                const double present = (gpu.present - f.gpu0.present) / frames;
+                const double second = rules::secondShare(present, static_cast<double>(toa::render::parkSecondShows().load(std::memory_order_relaxed) - f.second0), frames);
+                w.pic = std::max(0.0, (gpu.flight - f.gpu0.flight) / frames - rules::kSecondFlight * second);
+                w.present = rules::onePresent(present, second, static_cast<double>(toa::render::nativeGpuTiming().presentCount.load(std::memory_order_relaxed) - f.shows0), frames);
+            }
+            const double need = rules::levelBNeed(rule, w), whole = rules::levelBGpu(rule, w), cost = rules::levelBCost(rule, w), slack = rules::levelBSlack(rule, w);
+            if (rules::levelBWindow(rule, w))
+            {
+                levelBChanged(map, rule.on);
+                ++f.changes;
+                f.watch = 60;
+                f.worstMs = 0.0;
+                std::fprintf(stderr, "[lbgpu] by itself: level B %s (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f, off under %.0f; GPU %.2f ms a picture with it, its part %.2f, on up to %.1f, "
+                                     "off from %.1f), change %d\n",
+                             rule.on ? "on" : "off", map, ran60 ? 60 : 30, need, rules::kLbNeedOn, rules::kLbNeedOff, whole, cost, rules::kLbGpuOn + slack, rules::kLbGpuOff + slack, f.changes);
+            }
+            // Never silent: off although the VU thread needs it, each reason once a visit.
+            else if (const rules::LbOff why = rules::levelBOff(rule, w); why != rules::LbOff::None && why != rules::LbOff::Waiting && !(rule.said & 1u << static_cast<unsigned>(why)))
+            {
+                rule.said |= 1u << static_cast<unsigned>(why);
+                if (why == rules::LbOff::NoGpuTime)
+                    std::fprintf(stderr, "[lbgpu] by itself: no GPU time measured for a window (map %u): level B stays off until there is one\n", map);
+                else
+                    std::fprintf(stderr, "[lbgpu] by itself: level B stays off (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f; GPU %.2f ms a picture with it, on up to %.1f%s)\n", map, ran60 ? 60 : 30,
+                                 need, rules::kLbNeedOn, whole, rules::kLbGpuOn + slack, why == rules::LbOff::Offs ? ", gone off too often on this visit" : "");
+            }
+            start();
+        }
+        // PS2X_LEVELB_AUTO_ALT=<seconds> (test): on and off in turn every that many seconds, whatever the GPU time says.
+        static const double alt = [] { const char *v = std::getenv("PS2X_LEVELB_AUTO_ALT"); return v ? std::atof(v) : 0.0; }();
+        const bool take = alt > 0.0 ? std::fmod(seconds(ps2x::hold::gameNow()), 2.0 * alt) < alt : rule.on;
+        if (alt > 0.0 && take != toa_lbgpu::g_take.load(std::memory_order_relaxed))
+        {
+            ++f.changes;
+            f.watch = 60;
+            f.worstMs = 0.0;
+            std::fprintf(stderr, "[lbgpu] by itself: level B %s (test, PS2X_LEVELB_AUTO_ALT), change %d\n", take ? "on" : "off", f.changes);
+        }
+        toa_lbgpu::g_take.store(take, std::memory_order_relaxed);
+    }
+    bool g_guardRoom = true;            // tat302-1222: PS2X_FIELD_60_GUARD_ROOM (rules::audioRoom), =0: as before
+    uint64_t g_winSettle0 = 0u, g_winVuBusy0 = 0u;
+    int64_t g_winGs0 = -1; // slowreal-1223
     double g_waitSumMs = 0.0;
     uint64_t g_falls = 0u;
     std::mutex g_seenLock;
@@ -674,6 +872,8 @@ namespace
             g_entryMap = 0xFFFFFFFFu;
             g_leftAt60 = false;
         }
+        if (!field)
+            rules::visitLeft(g_visit);
         if (!field && g_strict > 0)
             g_tryUnder = ps2_audio::health().underruns; // outside field play: its underruns are not the try's
         if (ms > 250.0 || (g_guard && field && map != g_map))
@@ -719,6 +919,8 @@ namespace
         g_guardWasField = field;
         const bool sameVisit = map == g_entryMap && g_leftAt60 && !g_fallback && !g_forced;
         rules::Park *const parked = field ? parkOf(map) : nullptr;
+        if (enter && parked)
+            rules::parkEntered(*parked);
         if (enter && parked && rules::parkWaits(*parked) && !sameVisit)
         {
             // relock-1217: the map fell back in this session: at 30 until its next try (parkedWindow below), no entry window
@@ -751,6 +953,7 @@ namespace
             g_workAt = -1.0;
             g_entryWindow = g_entryFast ? rules::kFirstWindow : rules::kFullWindow;
             g_enterAt = now;
+            g_vuWaitFrom = {};
             g_soundSince = {};
             g_soundText[0] = '\0';
             g_fastAt = {};
@@ -856,6 +1059,9 @@ namespace
                 g_holdLate = ms > rules::kCalm30Ms ? 1 : 0; // the window's first frame counts too (its late frame and underrun)
                 g_holdWallMs = 0.0;
                 g_holdGpu0 = gpuMs();
+                g_holdSecond0 = toa::render::parkSecondShows().load(std::memory_order_relaxed);
+                g_holdVu0 = ps2x::vuload::busyNs.load(std::memory_order_relaxed);
+                g_holdGs0 = ps2x::gsload::cpu.load(std::memory_order_relaxed);
                 if (waits)
                 {
                     g_aud0 = ps2_audio::health(), g_audArmed = true; // audioVerdict at the window's end: its sound
@@ -878,14 +1084,29 @@ namespace
             const bool proven = held != g_holds.end() && held->second.proven; // a forced try held here: no prediction holds the map
             const bool hadHold = held != g_holds.end();
             bool force = false;
+            // slowreal-1223: the other threads' ms a tick at 30. Their work belongs to a game tick, so it is the same at 60 (the GS thread's reading has the in-betweens in it).
+            const double vuMs30 = g_holdN >= window ? static_cast<double>(ps2x::vuload::busyNs.load(std::memory_order_relaxed) - g_holdVu0) / 1e6 / std::max(1, g_holdN - 1) : 0.0;
+            const double gsMs30 = g_holdN >= window ? gsMsSince(g_holdGs0, g_holdN - 1) : -1.0;
+            const bool levelB30 = toa_lbgpu::g_mode == 4 && toa_lbgpu::g_take.load(std::memory_order_relaxed);
+            if (parked && parked->slow && parked->gs30 < 0.0 && g_holdN >= window)
+                parked->gs30 = gsMs30;
             if (waits && g_holdN >= window)
             {
                 const GpuMs gpu = gpuMs();
                 g_gpuFlight = gpu.known && g_holdGpu0.known ? (gpu.flight - g_holdGpu0.flight) / g_holdWallMs : -1.0;
                 g_gpuPresent = gpu.known && g_holdGpu0.known ? (gpu.present - g_holdGpu0.present) / g_holdWallMs : 0.0;
+                if (const double second = rules::secondShare(g_gpuPresent, static_cast<double>(toa::render::parkSecondShows().load(std::memory_order_relaxed) - g_holdSecond0),
+                                                             g_holdN);
+                    second > 0.0 && g_gpuFlight >= 0.0)
+                {
+                    g_gpuFlight = std::max(0.0, g_gpuFlight - rules::kSecondFlight * second);
+                    g_gpuPresent -= second;
+                }
                 const bool calm = rules::calm30(g_holdLate, !audioVerdict().empty());
                 g_audArmed = false;
-                const bool room = proven || rules::room(g_gpuFlight, g_gpuPresent, g_roomMax);
+                const double vuMs = vuMs30;
+                const bool levelB = levelB30;
+                const bool room = proven || ((rules::room(g_gpuFlight, g_gpuPresent, g_roomMax) || rules::roomLevelB(levelB, g_lbMaps[map])) && rules::roomVu(vuMs, levelB) && rules::roomGs(*parked, gsMs30));
                 if (now >= g_holdUntil && calm && !room)
                 {
                     rules::Hold &h = g_holds[map]; // only the GPU's predicted share holds it
@@ -896,8 +1117,8 @@ namespace
                 if (now >= g_holdUntil && g_calmWindows == 0 && !g_retryNoted)
                 {
                     g_retryNoted = true;
-                    std::fprintf(stderr, "[field60] guard: try waits (map %u, %d of 60 frames over %.0f ms at 30, GPU share %.2f + present %.2f%s)\n", map, g_holdLate,
-                                 rules::kCalm30Ms, g_gpuFlight, g_gpuPresent, room ? "" : ": no room for 60");
+                    std::fprintf(stderr, "[field60] guard: try waits (map %u, %d of 60 frames over %.0f ms at 30, GPU share %.2f + present %.2f%s; VU thread %.2f ms a tick, level B %s; GS thread %.2f, at 60 %.2f)\n", map, g_holdLate,
+                                 rules::kCalm30Ms, g_gpuFlight, g_gpuPresent, room ? "" : ": no room for 60", vuMs, levelB ? "on" : "off", gsMs30, rules::gsAt60(*parked, gsMs30));
                 }
                 if (!force && (now < g_holdUntil || g_calmWindows < rules::kQuickCalm)) // f60-flower: one calm window (was kTryCalm)
                 {
@@ -929,23 +1150,52 @@ namespace
             const double limit = ranAt60 ? kRetryWorkMax : kProbeMax;
             char cpuText[64];
             std::snprintf(cpuText, sizeof cpuText, "CPU %.2f x %.2f %s", holdCpu, cpuR, cpuKnown ? "measured" : "default");
-            if (holdWork > limit && !proven && window < rules::kFullWindow)
+            // slowreal-1223: the VU thread's jobs must fit into a tick at 60 as well, where level B does not take them. Where level B can come on by itself (it needs its buffers and
+            // the GPU's times), the map first waits at 30 for its rule, in short windows, so that it goes on as soon as there is an answer.
+            const bool vuHeld = !waits && !rules::roomVu(vuMs30, levelB30); // a parked map's try has asked already (room)
+            bool deciding = false;
+            if (vuHeld && levelBOurs() && toa_lbgpu::g_buffersMade.load(std::memory_order_acquire) && gpuMs().known)
+                if (const auto lb = g_lbMaps.find(map); lb == g_lbMaps.end() || rules::levelBDeciding(lb->second))
+                    deciding = g_vuWaitFrom == Clock::time_point{} || now - g_vuWaitFrom < std::chrono::duration<double>(rules::kVuDecideS);
+            if (deciding && holdWork <= limit && !proven && !force)
+            {
+                if (g_vuWaitFrom == Clock::time_point{})
+                {
+                    g_vuWaitFrom = now;
+                    std::fprintf(stderr, "[field60] guard: waits at 30 for level B (map %u): the VU thread needs %.2f ms a tick, 60 has room for %.0f without it; GS thread %.2f\n", map, vuMs30, rules::kVuRoomMs, gsMs30);
+                }
+                g_holdWorkMs = 0.0;
+                g_holdN = 0;
+                return false;
+            }
+            const bool over = holdWork > limit || vuHeld;
+            if (over && !proven && window < rules::kFullWindow)
             {
                 g_entryWindow = rules::kFullWindow; // entry60: over the limit in the short window: measure on to the full one
                 return false;
             }
-            if (holdWork > limit && !proven && !force)
+            if (over && !proven && !force)
             {
                 rules::Hold &h = g_holds[map];
                 rules::holdStarts(h, seconds(now));
                 force = rules::forceReady(h, seconds(now), g_calm30.n > 0 && !rules::forceCalm(g_calm30.late, g_guardAudio && ps2_audio::health().underruns > g_calm30.under0) ? 0 : g_calm30.windows); // the open window calm so far too
+                force = force || rules::forceLate(h, seconds(now), vuHeld && holdWork <= limit);
                 if (g_diag && !force) // relock60-1218b: what a prediction-held map's forced try waits for
                     std::fprintf(stderr, "[field60] hold: map %u, forced try due at %.0f s (now %.0f), calm 30-tick windows %d of %d\n", map, h.readyAt, seconds(now),
                                  g_calm30.windows, rules::kTryCalm);
             }
-            if (holdWork > limit && !proven && !force)
+            const auto otherThreads = [&](const char *what)
             {
-                if (!g_retryNoted && g_entry)
+                std::fprintf(stderr, "[field60] guard: %s (map %u): the other threads at 30: GS %.2f ms a tick, VU %.2f (level B %s%s)%s\n", what, map, gsMs30, vuMs30, levelB30 ? "on" : "off",
+                             deciding ? ", may come on" : "", vuHeld ? ": the VU thread's work does not fit into a tick at 60" : "");
+            };
+            if (over && !proven && !force)
+            {
+                if (!g_retryNoted)
+                    otherThreads("held at 30");
+                if (holdWork <= limit)
+                    ; // the line above says why
+                else if (!g_retryNoted && g_entry)
                 {
                     ++g_entryHeld;
                     std::fprintf(stderr, "[field60] guard: entry held at 30 (map %u, EE work at 30 %.2f ms per tick, over %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out), entry hold #%llu\n", map,
@@ -962,6 +1212,7 @@ namespace
             }
             if (g_entry && soundWaits(now))
                 return false; // the 30-tick window runs on meanwhile
+            otherThreads("step up");
             g_holdWorkMs = 0.0;
             g_holdN = 0;
             g_retryNoted = false;
@@ -1026,6 +1277,7 @@ namespace
             g_count = 0;
             g_late = 0;
             g_audArmed = false;
+            g_visit.slowRun = 0;
             return !field; // the very first field frame waits for its entry window too (no 60-tick frame in a load)
         }
         if (g_stepSettle > 0)
@@ -1074,6 +1326,9 @@ namespace
             g_winCpu0 = eeWorkMs();
             g_winJoin0 = joinWaitMs();
             g_winGpu0 = gpuMs();
+            g_winSettle0 = ps2x::vuload::settleNs.load(std::memory_order_relaxed);
+            g_winVuBusy0 = ps2x::vuload::busyNs.load(std::memory_order_relaxed);
+            g_winGs0 = ps2x::gsload::cpu.load(std::memory_order_relaxed);
             g_consec = 0;
             g_hitches = 0;
         }
@@ -1121,8 +1376,12 @@ namespace
         win.underrun = audio.find("underrun") != std::string::npos;
         win.underruns = win.underrun ? g_audUnder : 0;
         win.speed = ps2_audio::health().speed;
+        win.roomRule = g_guardRoom;
         if (const GpuMs gpu = gpuMs(); gpu.known && g_winGpu0.known)
+        {
             win.gpu = (gpu.flight - g_winGpu0.flight + gpu.present - g_winGpu0.present) / (frames > 1 ? frames - 1 : 1); // the start is read after the window's first frame
+            win.gpuWhole = gpuWhole(g_winGpu0, gpu, frames - 1);
+        }
         rules::Verdict verdict = rules::judge(g_lateHist, win, g_visit);
         const bool underrun = g_strict > 0 && g_guardAudio && ps2_audio::health().underruns > g_tryUnder;
         if (underrun && audio.empty())
@@ -1141,7 +1400,7 @@ namespace
             else if (g_strict == 0 && verdict.kind != rules::Kind::FallBack && (parked || g_forced))
             {
                 if (parked)
-                    parked->held = true;
+                    rules::parkHeld(*parked);
                 tryEnded(map, now, true);
                 if (g_forced)
                     forcedHeld(map);
@@ -1178,11 +1437,11 @@ namespace
         {
             if (verdict.why == rules::Why::Warm)
                 std::fprintf(stderr, "[field60] guard: warm-up window ignored (%d of %d frames over %.1f ms, mean %.2f ms; EE need %.2f = CPU %.2f + IOP join %.2f%s%s)\n",
-                             late, frames, g_limitMs, mean, need, cpu60, join60, audio.empty() ? "" : "; audio: ", audio.c_str());
+                             late, frames, g_limitMs, mean, need, cpu60, join60, audio.empty() ? "" : verdict.room ? "; the sound broke with room to spare, audio: " : "; audio: ", audio.c_str());
             else
                 std::fprintf(stderr, "[field60] guard: late window ignored (%d of %d frames over %.1f ms, mean %.2f ms; EE need %.2f = CPU %.2f + IOP join %.2f; %d of the last %d windows late%s%s)\n",
                              late, frames, g_limitMs, mean, need, cpu60, join60, lateRecent, rules::kSustainSpan,
-                             audio.empty() ? "" : "; on time, audio: ", audio.c_str());
+                             audio.empty() ? "" : verdict.room ? "; the sound broke with room to spare, audio: " : "; on time, audio: ", audio.c_str());
             return true; // neither good nor a fall-back: teaches nothing
         }
         if (verdict.kind == rules::Kind::Good && win.warm)
@@ -1219,10 +1478,12 @@ namespace
         {
             const double before = ratioFor(map);
             bool known0 = false;
-            learn::learnJoin(g_learn, map, join60); // no CPU ratio from a late window (a blocked EE reads low CPU per tick)
+            const bool warmSlow = verdict.why == rules::Why::WarmSlow || verdict.why == rules::Why::RealSlow; // slowwarm-1222: a lesson for this map alone (an IOP join measured here would count for unmeasured maps too)
+            if (!warmSlow)
+                learn::learnJoin(g_learn, map, join60); // no CPU ratio from a late window (a blocked EE reads low CPU per tick)
             const double base = g_stepCpu * g_stepCpuR + join60;
             const double observed = base > 0.5 ? need / base : learn::kRatioMax;
-            learn::learnFall(g_learn, g_class, map, observed, false);
+            learn::learnFall(g_learn, g_class, map, observed, false, warmSlow);
             std::fprintf(stderr, "[field60] learn: map %u, prediction %.2f ms, real EE need %.2f ms (x%.2f) -> ratio %.2f -> %.2f (%s; class %.2f); real EE CPU %.2f + IOP join %.2f, IOP join for this map %.2f, CPU ratio %.2f; stepped up at %.2f\n",
                          map, base, need, observed, before, ratioFor(map), learn::className(g_class), ratioNow(), cpu60, join60,
                          learn::joinFor(g_learn, map, known0), learn::cpuFor(g_learn, map, known0), g_stepPred);
@@ -1233,19 +1494,30 @@ namespace
         g_holdWorkMs = 0.0;
         g_holdN = 0;
         g_lateHist = 0u;
+        g_visit.soundRun = g_visit.slowRun = 0;
         g_holdUntil = now + std::chrono::milliseconds(static_cast<int64_t>(g_holdS * 1000.0));
-        const bool parks = !forced && (lock || parked);
+        const bool realSlow = verdict.why == rules::Why::RealSlow;
+        const bool parks = !forced && (lock || parked || realSlow);
+        const double gs60 = gsMsSince(g_winGs0, frames);
         ++g_falls;
         if (!audio.empty())
             ++g_audioFalls;
         const std::string why = verdict.why == rules::Why::Stall ? std::string("stall: 3 frames in a row over ") + std::to_string(static_cast<int>(2.0 * g_limitMs)) + " ms; teaches nothing"
                                 : verdict.why == rules::Why::Audio ? "audio: " + audio
                                 : verdict.why == rules::Why::WarmUnderrun ? "warm-up: " + audio + "; teaches nothing"
+                                : verdict.why == rules::Why::WarmSlow ? "warm-up: the game thread over " + std::to_string(rules::kSlowMs).substr(0, 4) + " ms in " + std::to_string(rules::kWarmSlowWindows) + " windows in a row" + (audio.empty() ? "" : "; audio: " + audio)
+                                : realSlow ? "under " + std::to_string(static_cast<int>(100.0 * rules::kFrame60Ms / rules::kRealSlowMs + 0.5)) + " % speed in " + std::to_string(rules::kRealSlowWindows) + " windows in a row, whatever the thread" + (audio.empty() ? "" : "; audio: " + audio)
                                 : verdict.why == rules::Why::Late ? std::string("late window in a try")
                                 : verdict.why == rules::Why::Hitches ? std::to_string(hitches) + " frames over " + std::to_string(static_cast<int>(rules::kHitchMs)) + " ms"
                                                                      : std::to_string(lateRecent) + " of the last " + std::to_string(rules::kSustainSpan) + " windows late";
-        std::fprintf(stderr, "[field60] guard: fall back to 30 (%d of %d frames over %.1f ms, mean %.2f ms: EE need %.2f = CPU %.2f + IOP join %.2f, kick wait %.2f; late: %s; %s%s), %s, fall-back #%llu\n",
-                     late, frames, g_limitMs, mean, need, cpu60, join60, waitMean, eeStage ? "EE" : "GS / present", why.c_str(), verdict.gsBound ? "; GS-bound" : "",
+        // tat302-1222: what was short of time. The VU thread: busy for most of the tick, and the game thread waited (1 ms a tick and more, at the
+        // fields' ends; that wait covers the GIF and GS threads too) or it was busy nearly the whole tick; and the GPU was not. "set off by the sound": the late frames alone would not have been a fall-back.
+        const double settle60 = static_cast<double>(ps2x::vuload::settleNs.load(std::memory_order_relaxed) - g_winSettle0) / 1e6 / frames;
+        const double vu60 = static_cast<double>(ps2x::vuload::busyNs.load(std::memory_order_relaxed) - g_winVuBusy0) / 1e6 / frames;
+        const bool vuStage = !eeStage && win.gpu < rules::kGsGpuMinMs && vu60 >= 12.0 && (settle60 >= 1.0 || vu60 >= 14.0);
+        const bool bySound = verdict.why == rules::Why::Audio || verdict.why == rules::Why::WarmUnderrun;
+        std::fprintf(stderr, "[field60] guard: fall back to 30 (%d of %d frames over %.1f ms, mean %.2f ms: EE need %.2f = CPU %.2f + IOP join %.2f, kick wait %.2f; late: %s (VU thread %.1f ms a tick, waited for %.1f; GS thread %.1f)%s; %s%s), %s, fall-back #%llu\n",
+                     late, frames, g_limitMs, mean, need, cpu60, join60, waitMean, eeStage ? "EE" : vuStage ? "VU thread" : "GS / present", vu60, settle60, gs60, bySound ? ", set off by the sound" : "", why.c_str(), verdict.gsBound ? "; GS-bound" : "",
                      forced ? "a forced try" : parks ? "this map is parked" : (std::string("hold ") + std::to_string(static_cast<int>(g_holdS)) + " s").c_str(),
                      static_cast<unsigned long long>(g_falls));
         entryFell(map, now);
@@ -1254,7 +1526,7 @@ namespace
         else if (parks)
         {
             tryEnded(map, now, false);
-            park(map, now, soon);
+            park(map, now, soon, realSlow, !stall && mean > rules::kRealSlowMs, gs60);
         }
         learnSave();
         return false;
@@ -1425,6 +1697,9 @@ namespace
     // half the time, at every change of animation. So before the advance the counter of every channel that will count goes
     // half a tick back. Nothing is stored: right after a switch in the middle of a blend and after a state load. The
     // Japanese release counts in whole numbers: there the counter rests on every second tick.
+    // A blend of one tick is the scripts' hard cut and stays one tick: a script that starts a clip this way waits a single
+    // tick before it reads the model. At two ticks Baticul's lifts were read half way between two clips when the party
+    // arrived on them, and the party rode beside the lift (GitHub #29).
     constexpr uint32_t kAdvance = TOA_A(0x20A6A0u);
     PS2Runtime::RecompiledFunction g_advanceOrig = nullptr;
     bool g_restTick = false; // EE thread only: flips once per game tick
@@ -1447,9 +1722,13 @@ namespace
                 if ((state & 0x80u) == 0u || (flags & 2u) != 0u)
                     continue;
 #if defined(TOA_REGION_JP) && TOA_REGION_JP
+                if (load32(rdram, channel + 0x38u) <= 1u)
+                    continue;
                 if (g_restTick)
                     store32(rdram, channel + 0x3Cu, load32(rdram, channel + 0x3Cu) - 1u);
 #else
+                if (loadF(rdram, channel + 0x38u) <= 1.0f)
+                    continue;
                 storeF(rdram, channel + 0x3Cu, loadF(rdram, channel + 0x3Cu) - 0.5f);
 #endif
             }
@@ -1593,7 +1872,9 @@ namespace
                 held = hold;
                 std::fprintf(stderr, "[field60] map %u: %s\n", map, hold ? "a scene that needs 30 ticks runs, held at 30" : "the held scene ended");
             }
+            const bool ran60 = g_prevAllow;
             allow = guardTick(field, map, hold);
+            levelBTick(field && !hold && !ps2x::ff::skipping(), map, ran60);
             traceWindow(rdram);
             if (g_npcCount && g_level == 0 && sys != 0u && (gameMode(rdram) == 6u || gameMode(rdram) == 9u))
             {
@@ -1697,7 +1978,13 @@ namespace
         if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
         {
             if (g_level != 0)
+            {
+                static bool was60 = false; // fell-1222: the game frame before
+                std::atomic<bool> &fell = toa::render::fieldFellTo30();
+                fell.store(toa::render::fellTo30(fell.load(std::memory_order_relaxed), was60, field, active, g_fallback && !g_entry), std::memory_order_relaxed);
+                was60 = field && active;
                 toa::render::fieldAt30Ticks().store(field && !active, std::memory_order_relaxed);
+            }
             g_restTick = !g_restTick; // the frame's own call only: the field may set the timing a second time in a tick
         }
         if (g_level != 0 && sys != 0u)
@@ -2166,6 +2453,12 @@ void install(PS2Runtime &runtime)
         g_diag = true;
         std::fprintf(stderr, "[field60] guard window lines on (PS2X_FIELD_60_GUARD_DIAG=1)\n");
     }
+    if (const char *g = std::getenv("PS2X_FIELD_60_GUARD_ROOM"); g && std::string_view(g) == "0")
+        g_guardRoom = false;
+    if (const char *r = std::getenv("PS2X_FRAME_RATE"); r && *r && std::strtol(r, nullptr, 10) != 60) // above 60 (or unlocked): not measured there, as before
+        g_guardRoom = false;
+    std::fputs(g_guardRoom ? "[field60] guard: a short break of the sound with room to spare waits one more window (PS2X_FIELD_60_GUARD_ROOM=1, at 60 only)\n"
+                           : "[field60] guard: a break of the sound falls back at once (PS2X_FIELD_60_GUARD_ROOM=0)\n", stderr);
     if (g_guard)
         std::fprintf(stderr, "[field60] guard: quick retry, %.0f s after a fall-back, doubled up to %.0f s on a fall within %.0f s of a step up, %.0f s at 60 resets it\n",
                      rules::kQuickS, rules::kQuickMaxS, rules::kSoonS, rules::kSoonS);

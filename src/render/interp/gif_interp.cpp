@@ -52,6 +52,7 @@ enum : uint8_t
 enum WriteKind : uint8_t
 {
     W_PXYZF2, W_PXYZ2, W_PST, W_PRGBA, W_PUV, W_PFOG, W_RXYZF2, W_RXYZ2, W_RST, W_RRGBAQ, W_RUV, W_RFOG,
+    W_PSTONLY, W_PSTQ, // a packed ST whose S, T and Q belong to different vertices: S and T alone, Q alone
 };
 
 // Registers whose value at a segment's start matters only if the segment reads it before writing it (the transfer
@@ -403,6 +404,12 @@ bool Interpolator::ParseTag(const uint8_t *tag, size_t avail, size_t &size)
         if (pre)
             WriteReg(R_PRIM, (lo >> 47) & 0x7FFu, -1, seg);
         uint32_t off = off0 + 16u;
+        // A packed ST sets S and T at once, its Q only with the tag's next RGBA (1 at the tag's start), as on the GS and in
+        // gs_frontend.cpp (white-1222). The game's spray sprites are ST RGBA XYZ ST XYZ: the second ST's Q is never taken.
+        uint32_t packedQ = asBits(1.0f), stOff = 0;
+        int32_t packedWQ = -1;       // the write that holds packedQ
+        bool taken = true;           // an RGBA has taken it
+        size_t stVerts = 0;          // vertices there were when the ST came
         for (uint32_t loop = 0; loop < nloop; ++loop)
             for (uint32_t r = 0; r < nreg; ++r, off += 16u)
             {
@@ -413,23 +420,33 @@ bool Interpolator::ParseTag(const uint8_t *tag, size_t avail, size_t &size)
                 case 0x0:
                     WriteReg(R_PRIM, rd64(q) & 0x7FFu, -1, seg);
                     break;
-                case 0x1: // RGBA, Q from the last ST
+                case 0x1: // RGBA, and Q from the last ST
                 {
                     const uint64_t rgba = (rd32(q) & 0xFFu) | ((rd32(q + 4) & 0xFFu) << 8) |
                                           ((rd32(q + 8) & 0xFFu) << 16) | (static_cast<uint64_t>(rd32(q + 12) & 0xFFu) << 24);
                     const int32_t w = addWrite(off, W_PRGBA);
-                    const int32_t wq = m_cur.wQ;
-                    WriteReg(R_RGBAQ, rgba | (m_regs[R_RGBAQ] & 0xFFFFFFFF00000000ull), w, seg);
-                    m_cur.wQ = wq; // the packed RGBA does not set Q
+                    if (!taken && packedWQ >= 0 && seg.verts.size() != stVerts)
+                    {
+                        // vertices between the ST and this RGBA have its S and T with the Q before: two writes
+                        seg.writes[static_cast<size_t>(packedWQ)].kind = W_PSTONLY;
+                        packedWQ = addWrite(stOff, W_PSTQ);
+                    }
+                    taken = true;
+                    WriteReg(R_RGBAQ, rgba | (static_cast<uint64_t>(packedQ) << 32), w, seg);
+                    m_cur.wQ = packedWQ; // Q is in the ST's bytes
                     break;
                 }
-                case 0x2: // ST and Q
+                case 0x2: // ST, and Q for the next RGBA
                 {
                     const int32_t w = addWrite(off, W_PST);
                     WriteReg(R_ST, rd64(q), w, seg);
-                    m_regs[R_RGBAQ] = (m_regs[R_RGBAQ] & 0xFFFFFFFFull) | (static_cast<uint64_t>(rd32(q + 8)) << 32);
-                    m_cur.q = asFloat(rd32(q + 8));
-                    m_cur.wQ = w;
+                    packedQ = rd32(q + 8);
+                    if (asFloat(packedQ) == 0.0f)
+                        packedQ = asBits(1.0f);
+                    packedWQ = w;
+                    stOff = off;
+                    stVerts = seg.verts.size();
+                    taken = false;
                     break;
                 }
                 case 0x3:
@@ -1549,6 +1566,13 @@ void Interpolator::MovedReference(const Segment &prev, const Segment &cur, const
                     wr32(q + 4, asBits(tt));
                     wr32(q + 8, asBits(qq));
                     break;
+                case W_PSTONLY:
+                    wr32(q, asBits(s));
+                    wr32(q + 4, asBits(tt));
+                    break;
+                case W_PSTQ:
+                    wr32(q + 8, asBits(qq));
+                    break;
                 case W_PRGBA:
                     for (int n = 0; n < 4; ++n)
                         wr32(q + 4 * n, (rd32(q + 4 * n) & ~0xFFu) | rgba[n]);
@@ -1623,6 +1647,13 @@ void Interpolator::PatchWrite(const WriteRef &ref, uint8_t *q, const Vertex &c, 
     case W_PST:
         wr32(q, asBits(lerpFloat(p.s, c.s, t)));
         wr32(q + 4, asBits(lerpFloat(p.t, c.t, t)));
+        wr32(q + 8, asBits(lerpFloat(p.q, c.q, t)));
+        break;
+    case W_PSTONLY:
+        wr32(q, asBits(lerpFloat(p.s, c.s, t)));
+        wr32(q + 4, asBits(lerpFloat(p.t, c.t, t)));
+        break;
+    case W_PSTQ:
         wr32(q + 8, asBits(lerpFloat(p.q, c.q, t)));
         break;
     case W_PRGBA:

@@ -184,6 +184,40 @@ namespace toa::render::texpack
         }
     }
 
+    // The alpha of the game's own texture as its draws see it (0x80 = opaque): the largest and the mean. A large texture is read at every third
+    // texel of every third row, or whole when that finds hardly any alpha (thin lines).
+    struct AlphaRange
+    {
+        uint32_t max = 0;
+        float mean = 0.0f;
+    };
+    inline AlphaRange alphaRange(const GSMemory &m, const GSTex0Reg &t, const GSTexaReg &texa)
+    {
+        const uint32_t w = 1u << (t.tw & 15u), h = 1u << (t.th & 15u), entries = psmInfo(t.psm).pal;
+        uint8_t palette[256] = {};
+        for (uint32_t i = 0; i < entries; ++i)
+            palette[i] = static_cast<uint8_t>(m.clutEntry(texa, i, t) >> 24);
+        AlphaRange r;
+        for (uint32_t step = w * h > 128u * 128u ? 3u : 1u;; step = 1u)
+        {
+            uint64_t sum = 0;
+            uint32_t count = 0, some = 0;
+            r.max = 0;
+            for (uint32_t y = 0; y < h; y += step)
+                for (uint32_t x = 0; x < w; x += step)
+                {
+                    const uint32_t v = expandTexel(m, t, texa, x, y), a = entries ? palette[v & 255u] : v >> 24;
+                    sum += a;
+                    ++count;
+                    some += a != 0u ? 1u : 0u;
+                    r.max = std::max(r.max, a);
+                }
+            r.mean = static_cast<float>(sum) / static_cast<float>(count);
+            if (step == 1u || some >= 64u)
+                return r;
+        }
+    }
+
     struct Key
     {
         bool valid = false;

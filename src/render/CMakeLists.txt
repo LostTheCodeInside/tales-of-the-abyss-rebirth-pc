@@ -25,13 +25,29 @@ set(TOA_RENDER_PREBUILT_SHADERS "" CACHE PATH "Directory with the *_spirv.h head
 set(toa_render_prebuilt OFF)
 set(toa_render_warp_spirv ON) # the five gs_warp_*_spirv.h exist (always on a DXC build; macOS: only when the prebuilt dir has all of them)
 set(toa_render_gsround_spirv ON) # the two gs_draw_*_gsround_spirv.h exist (the same rule)
+set(toa_render_merge_direct_spirv ON) # gs_present_direct_cs_spirv.h exists (the same rule)
+set(toa_render_depth_mask_spirv ON) # gs_memory_mask_spirv.h exists (the same rule)
+set(toa_render_own_spirv ON) # the two gs_draw_ps_exact_own*_spirv.h exist (the same rule)
 set(toa_render_aniso_spirv ON) # the four gs_draw_*_aniso_spirv.h exist (the same rule)
 set(toa_render_fxaa_spirv ON) # gs_fxaa_cs_spirv.h exists (the same rule)
 set(toa_render_texels_mean_spirv ON) # gs_texels_mean_cs_spirv.h exists (the same rule)
 set(toa_render_sharp_spirv ON) # gs_sharp_cs_spirv.h exists (the same rule)
 set(toa_render_warp_near_spirv ON) # gs_warp_near_spirv.h exists (the same rule)
 set(toa_render_a4k_spirv ON) # gs_anime4k_cs_spirv.h exists (the same rule)
-if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+# A Windows build machine: the pinned DXC is its Linux build, so a dxc.exe you unpack yourself compiles the shaders
+# (-DTOA_DXC=<path>). It has to write SPIR-V: the release zips of DirectXShaderCompiler do, the Windows SDK's copy does not.
+if(CMAKE_HOST_WIN32)
+    set(TOA_DXC "" CACHE FILEPATH "dxc.exe with SPIR-V support, for the native renderer's shaders (Windows build machine)")
+endif()
+if(CMAKE_HOST_WIN32 AND TOA_DXC)
+    execute_process(COMMAND "${TOA_DXC}" -nologo -T vs_6_0 -E vs_overlay -spirv -fspv-target-env=vulkan1.3
+        -Fo "${CMAKE_CURRENT_BINARY_DIR}/dxc_check.spv" "${CMAKE_CURRENT_SOURCE_DIR}/gs_overlay.hlsl"
+        RESULT_VARIABLE toa_dxc_result OUTPUT_VARIABLE toa_dxc_output ERROR_VARIABLE toa_dxc_output)
+    if(NOT toa_dxc_result STREQUAL "0")
+        message(FATAL_ERROR "toa_render: TOA_DXC (${TOA_DXC}) cannot compile to SPIR-V (${toa_dxc_result}): ${toa_dxc_output}\n"
+            "Take dxc.exe from a release of https://github.com/microsoft/DirectXShaderCompiler.")
+    endif()
+elseif(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
     if(APPLE AND EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/gs_draw_vs_spirv.h" )
         set(toa_render_prebuilt ON)
         # An older prebuilt dir without the warp headers: the renderer stays, the warp is compiled out (PS2X_FRAME_RATE_WARP reports "not supported").
@@ -70,6 +86,22 @@ if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
                 set(toa_render_aniso_spirv OFF)
             endif()
         endforeach()
+        if(NOT EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/gs_present_direct_cs_spirv.h")
+            set(toa_render_merge_direct_spirv OFF)
+            message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_present_direct_cs_spirv.h; PS2X_NATIVE_MERGE_DIRECT is left out (refresh the prebuilt dir)")
+        endif()
+        if(NOT EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/gs_memory_mask_spirv.h")
+            set(toa_render_depth_mask_spirv OFF)
+            message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_memory_mask_spirv.h; PS2X_NATIVE_DEPTH_MASK is left out (refresh the prebuilt dir)")
+        endif()
+        foreach(own_header gs_draw_ps_exact_own_spirv.h gs_draw_ps_exact_own_gsround_spirv.h)
+            if(NOT EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/${own_header}")
+                set(toa_render_own_spirv OFF)
+            endif()
+        endforeach()
+        if(NOT toa_render_own_spirv)
+            message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_draw_ps_exact_own*_spirv.h; PS2X_NATIVE_OWN_PIXEL is left out (refresh the prebuilt dir)")
+        endif()
         if(NOT toa_render_aniso_spirv)
             message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_draw_*_aniso_spirv.h; PS2X_NATIVE_ANISOTROPY is left out (refresh the prebuilt dir)")
         endif()
@@ -81,7 +113,7 @@ if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
         endif()
     else()
         message(STATUS "toa_render: shaders are compiled by DXC's Linux build only (cmake/deps.cmake); renderer left out"
-            " (macOS: set TOA_RENDER_PREBUILT_SHADERS)")
+            " (macOS: set TOA_RENDER_PREBUILT_SHADERS; Windows: set TOA_DXC)")
         return()
     endif()
 endif()
@@ -94,14 +126,16 @@ if(toa_render_prebuilt)
     function(toa_render_shader name profile entry variable)
     endfunction()
 else()
-    FetchContent_MakeAvailable(dxc) # the archive has no CMakeLists.txt: this only unpacks it
-    set(TOA_DXC "${dxc_SOURCE_DIR}/bin/dxc")
+    if(NOT CMAKE_HOST_WIN32)
+        FetchContent_MakeAvailable(dxc) # the archive has no CMakeLists.txt: this only unpacks it
+        set(TOA_DXC "${dxc_SOURCE_DIR}/bin/dxc")
+    endif()
     set(shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
     file(MAKE_DIRECTORY "${shader_dir}")
     function(toa_render_shader name profile entry variable)
         add_custom_command(OUTPUT "${shader_dir}/${name}.h"
             COMMAND "${TOA_DXC}" -nologo -T ${profile} -E ${entry} ${ARGN} -Fh "${shader_dir}/${name}.h" -Vn ${variable} "${shader}"
-            DEPENDS "${shader}" VERBATIM
+            DEPENDS "${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_position.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_common.hlsli" VERBATIM
             COMMENT "DXC ${name}")
         set(shader_headers ${shader_headers} "${shader_dir}/${name}.h" PARENT_SCOPE)
     endfunction()
@@ -115,6 +149,9 @@ toa_render_shader(gs_draw_ps_exact_dxil ps_6_0 ps_exact kGsDrawPsExactDxil -Wno-
 # PS2X_NATIVE_GS_ROUNDING=1 (Vulkan): ps / ps_exact with the GS's own rounding, compiled variants.
 toa_render_shader(gs_draw_ps_gsround_spirv ps_6_0 ps kGsDrawPsGsRoundSpirv -D GS_ROUNDING -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_exact_gsround_spirv ps_6_0 ps_exact kGsDrawPsExactGsRoundSpirv -D GS_ROUNDING -spirv -fspv-target-env=vulkan1.3)
+# PS2X_NATIVE_OWN_PIXEL (Vulkan): ps_exact for draws whose texel is the pixel they write (no texture, so no anisotropic variant).
+toa_render_shader(gs_draw_ps_exact_own_spirv ps_6_0 ps_exact kGsDrawPsExactOwnSpirv -D OWN_PIXEL -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_draw_ps_exact_own_gsround_spirv ps_6_0 ps_exact kGsDrawPsExactOwnGsRoundSpirv -D OWN_PIXEL -D GS_ROUNDING -spirv -fspv-target-env=vulkan1.3)
 # PS2X_NATIVE_ANISOTROPY (Vulkan): ps / ps_exact with the anisotropic filter, with and without the GS's own rounding.
 toa_render_shader(gs_draw_ps_aniso_spirv ps_6_0 ps kGsDrawPsAnisoSpirv -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_exact_aniso_spirv ps_6_0 ps_exact kGsDrawPsExactAnisoSpirv -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
@@ -131,6 +168,7 @@ toa_render_shader(gs_texels_mean_cs_spirv cs_6_0 cs_texels kGsTexelsMeanCsSpirv 
 # gs_memory.hlsl: GS memory on the GPU (texture decode, target store and load; one compute shader per entry).
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_memory.hlsl")
 toa_render_shader(gs_memory_decode_spirv cs_6_0 cs_decode kGsMemoryDecodeSpirv -D GS_DECODE -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_memory_mask_spirv cs_6_0 cs_decode kGsMemoryMaskSpirv -D GS_DECODE -D DEPTH_MASK -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_memory_decode_dxil cs_6_0 cs_decode kGsMemoryDecodeDxil -D GS_DECODE -Wno-ignored-attributes)
 toa_render_shader(gs_memory_store_spirv cs_6_0 cs_store kGsMemoryStoreSpirv -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_memory_store_dxil cs_6_0 cs_store kGsMemoryStoreDxil -Wno-ignored-attributes)
@@ -144,6 +182,7 @@ toa_render_shader(gs_memory_merge_dxil cs_6_0 cs_merge kGsMemoryMergeDxil -Wno-i
 # gs_present.hlsl: the CRTC merge of the native present on the GPU (n3 S4b, a compute shader for both back ends).
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_present.hlsl")
 toa_render_shader(gs_present_cs_spirv cs_6_0 cs_merge kGsPresentCsSpirv -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_present_direct_cs_spirv cs_6_0 cs_merge kGsPresentDirectCsSpirv -D MERGE_DIRECT -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_present_cs_dxil cs_6_0 cs_merge kGsPresentCsDxil -Wno-ignored-attributes)
 # gs_blit.hlsl: the present's picture into the swapchain on Direct3D 12 (n3 S4c; Vulkan blits with vkCmdBlitImage).
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_blit.hlsl")
@@ -225,6 +264,15 @@ if(NOT toa_render_texels_mean_spirv)
 endif()
 if(NOT toa_render_gsround_spirv)
     target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_GSROUND_SPIRV=1) # gs_native_backend.cpp: the default
+endif()
+if(NOT toa_render_depth_mask_spirv)
+    target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_DEPTH_MASK_SPIRV=1) # vk_device.cpp: the depth of field's mask in sprites
+endif()
+if(NOT toa_render_merge_direct_spirv)
+    target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_MERGE_DIRECT_SPIRV=1) # vk_device.cpp: the general merge
+endif()
+if(NOT toa_render_own_spirv)
+    target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_OWN_SPIRV=1) # vk_device.cpp: such draws read a copy, as before
 endif()
 if(NOT toa_render_aniso_spirv)
     target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_ANISO_SPIRV=1) # gs_native_backend.cpp: the knob is off

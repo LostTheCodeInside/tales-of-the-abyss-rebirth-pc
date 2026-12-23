@@ -39,6 +39,9 @@ built=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
 [[ $built == "$version" || $test == 1 ]] || die "$build was configured as version ${built:-?}, not $version"
 builtjp=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$buildjp/CMakeCache.txt")
 [[ $builtjp == "$version" || $test == 1 ]] || die "$buildjp was configured as version ${builtjp:-?}, not $version"
+# the updater compares the version compiled into the launcher: a build that skipped cmake can keep an older one
+LC_ALL=C grep -aqP "\x00${version//./\\.}\x00" "$bin/toa_launcher" || [[ $test == 1 ]] ||
+    die "$bin/toa_launcher does not hold version $version: run cmake on $build and rebuild it"
 llvm=$(sed -n 's/^TOA_LLVM_ROOT:PATH=//p' "$build/CMakeCache.txt")
 strip=${llvm:+$llvm/bin/}llvm-strip
 command -v "$strip" >/dev/null || strip=strip

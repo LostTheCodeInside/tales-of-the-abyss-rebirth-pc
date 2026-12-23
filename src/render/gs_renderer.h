@@ -11,6 +11,7 @@
 // next draw takes their pages from GSMemory again (at 1x: an upscaled target loses its detail there).
 #pragma once
 
+#include "gs_depth_mask.h"
 #include "gs_memory.h"
 #include "gs_tex_pack.h"
 #include "gs_tex_upscale.h"
@@ -159,13 +160,20 @@ namespace toa::render
         // their contents in GSMemory; readColor/readDepth read them.
         bool begin(const GSFrameReg &frame, const GSZbufReg &zbuf, uint32_t width, uint32_t height);
         void submit(const GSPrimitiveBatch &batch);
+        // lines-1222 (PS2X_NATIVE_LINES=0: left out, as before): lines and points are drawn as quads one GS pixel wide, so they grow with the scale.
+        // log (tests): a line on stderr for each new kind (primitive, GS settings), and the counts every 300 fields.
+        void setLines(bool on, bool log)
+        {
+            m_lines = on;
+            m_lineLog = log;
+        }
         // TEXFLUSH: the next batch starts a new draw, so a texture that is a render target is read again.
         void textureFlush();
         // Level B: a VU1 run of the field (kind 0), skinned (kind 1), two-pass field (kind 2, once per pass) or field with
         // scrolling S, T (kind 3)
         // renderer drawn from its 16 KB of VU memory, with the GS state of its (pass's) first primitive (`batch`);
-        // stands for the run's primitives, which are not submitted. Snap: positions to 1/16 pixel as the GS gets them.
-        void submitVu1(const uint8_t *vuMemory, uint32_t top, uint32_t itop, uint32_t kind, const GSPrimitiveBatch &batch, bool snap,
+        // stands for the run's primitives, which are not submitted.
+        void submitVu1(const uint8_t *vuMemory, uint32_t top, uint32_t itop, uint32_t kind, const GSPrimitiveBatch &batch,
                        bool secondPass = false);
         // Level B (Vulkan only, default off): runs of the shared ring (runtime/gs/gs_levelb.h, by sequence number) drawn
         // with vs_vu1 from windows of the frame's GPU ring (file-static in gs_renderer.cpp: no data member, the layout
@@ -226,6 +234,8 @@ namespace toa::render
         // Draw calls so far into the colour targets at this frame buffer (block, width in 64-pixel units); a target made
         // again starts from 0. A stopped movie's frame left on screen keeps its rows until the game draws (ps2_movie_view.h).
         uint64_t drawsInto(uint32_t block, uint32_t bw) const;
+        // blink-1222: the same with the batch that still waits (sent first), and into every target the buffer lies in (a taller one that starts below it).
+        uint64_t drawsIntoNow(uint32_t block, uint32_t bw);
         size_t targetCount() const { return m_targets.size(); }
         // Where each target sits in GS memory (diagnostics: shadow mode's comparison per target).
         struct TargetInfo
@@ -259,6 +269,25 @@ namespace toa::render
         // while the texels that primitive reads were not drawn since the texture was made (PS2X_NATIVE_FEEDBACK_RUNS=0:
         // every primitive is its own draw with a new copy, as before). On by default.
         void setFeedbackRuns(bool on) { m_feedbackRuns = on; }
+        // PS2X_NATIVE_OWN_PIXEL (engeve-save-1222, on by default): a draw whose texture is its own colour target, read at the very pixel it writes (the picture made
+        // brighter with itself), takes that pixel in the shader: no copy of the target before it, and the same primitives twice in a row are one draw.
+        void setOwnPixel(bool on) { m_wantOwnPixel = on; }
+        // PS2X_NATIVE_FAST_CLEAR (engeve-save-1222, on by default): the strips a picture starts with (plain sprites side by side over the whole target, one colour and one Z) are the card's
+        // own clear of the two targets instead of draws.
+        void setFastClear(bool on) { m_wantFastClear = on; }
+        // PS2X_NATIVE_DEPTH_MASK (depth-mask-1223, on by default): the pass that writes the depth of field's mask into the picture's alpha, 7168 sprites that are
+        // the same in every picture, is held back while it comes as known (gs_depth_mask.h) and drawn as one sprite. Anything else in between: drawn as it came.
+        void setDepthMask(bool on) { m_wantDepthMask = on; }
+        // Draws the calls held back so far as they came. Every other entry point does it first; for callers that read or change GSMemory themselves.
+        enum MaskEnd : uint8_t
+        {
+            MaskOtherDraw, MaskOtherPalette, MaskOtherOrder, MaskLevelB, MaskTransfer, MaskRead, MaskPictureEnd, MaskReset, MaskSettings, MaskMode, MaskEndCount
+        };
+        void settleMask(MaskEnd why)
+        {
+            if (m_mask.holding() && !m_maskBusy)
+                releaseMask(why);
+        }
         // n4-b: a render scope's draws are kept until the scope ends and recorded then, as one rendering scope; device
         // ops that touch neither of its targets go in before them instead of ending it (GS memory uploads, masked
         // merges and read-backs, stores and loads of other targets, texture refills; a texture the kept draws read is
@@ -269,6 +298,8 @@ namespace toa::render
         // its pages takes along the other ones of its kind (same size, format and palette) whose pages are newer too. An
         // effect that reads a whole frame back as tiles then ends the render scope once, not once per tile.
         void setDecodeAhead(bool on) { m_decodeAhead = on; }
+        // PS2X_NATIVE_SKIP_OUTSIDE (gsload-1223, on by default): sprites wholly outside the scissor are left out before any vertex is made (submit()).
+        void setSkipOutside(bool on) { m_skipOutside = on; }
         // PS2X_NATIVE_DRAW_TRACE=<field> (test, default off; the backend turns scope defer off): for the draws that arrive while the backend's
         // field counter is `field`, one line per draw: the target, the area the draw may touch (its scissor), how many pixels of it changed since the last
         // look, their mean RGBA, a hash of the area, and the draw's state words. Numbers only; the same field on two machines gives comparable lines
@@ -373,6 +404,11 @@ namespace toa::render
 
         // A target made again starts as tall as it has been (m_heights); on by default.
         void setHeightHints(bool on) { m_heightHints = on; }
+        // battle-hitch-1222 (PS2X_NATIVE_DEPTH_ON_SHOWN=0: as before): a draw that only tests its Z (ZMSK) and names a Z buffer that is not there
+        // but lies on the picture shown is drawn as if the Z buffer were its own frame buffer: without one. A Z target made there took the
+        // shown picture's target away, and a present in between had to read GS memory back (85 ms, about every 10 s in battle).
+        void setDepthOnShown(bool on) { m_depthOnShown = on; }
+        uint64_t depthOnShown() const { return m_depthOnShownBinds; }
         // Debugging: the first `lines` target events (made, grown, dropped and why) on stderr.
         void setDebug(uint32_t lines) { m_debugLines = lines; }
         // Debugging: called with every texture decoded (RGBA8, its draw's state).
@@ -402,6 +438,7 @@ namespace toa::render
             uint64_t used = 0;                // m_field when last drawn or read
             uint64_t id = 0, version = 0;     // which target, and a count of its content changes (textures made from it)
             uint64_t draws = 0;               // draw calls into it (drawsInto)
+            uint64_t shown = 0;               // m_field + 1 when last presented (frameTarget, readFrame)
         };
         static constexpr uint32_t kTexelSources = 4; // n4-b b7: targets one texture is made from at most
         struct CachedTexture
@@ -565,12 +602,15 @@ namespace toa::render
             uint32_t colorBlock = 0, bw = 0, zBlock = 0;
             uint8_t colorPsm = 0, zPsm = 0;
             bool z = false;
+            bool zSkipped = false; // battle-hitch-1222: z, but bound without its Z buffer (setDepthOnShown): good for draws that only test it
         } m_bound;                                     // what bind() bound them for
         bool m_open = false;                           // the device records draws into them
         uint64_t m_lastScopeTarget = 0;                // Stats::sameTargetScopes
         uint32_t m_scopeDraws = 0;                     // Stats::draws when the scope opened
         bool m_scopeDefer = true;
         bool m_decodeAhead = false;
+        bool m_skipOutside = false;
+        uint64_t m_outside = 0; // sprites left out by it
         uint32_t m_aheadMost = 0; // the largest group so far (the log names each new one)
         bool m_zJoin = true; // setZJoin
         bool m_vertexDirect = false; // setVertexDirect
@@ -607,6 +647,19 @@ namespace toa::render
                     m_span[m_size++] = v;
                 else
                     m_host.push_back(v);
+            }
+            // Room for n more vertices, to be written whole and in their order (the span may be write-combined memory).
+            GpuVertex *append(size_t n)
+            {
+                if (room(n))
+                {
+                    GpuVertex *at = m_span + m_size;
+                    m_size += n;
+                    return at;
+                }
+                const size_t old = m_host.size();
+                m_host.resize(old + n);
+                return m_host.data() + old;
             }
             void insert_end(const GpuVertex *first, const GpuVertex *last)
             {
@@ -656,7 +709,7 @@ namespace toa::render
             std::vector<GpuVertex> m_host;
             GpuVertex *m_span = nullptr;
             size_t m_size = 0, m_cap = 0;
-            uint32_t m_ask = 16384u; // vertices asked for at least (grows after a spill)
+            uint32_t m_ask = 16384u; // vertices asked for at least (grows after a spill where the device's buffers do not)
             bool m_tried = false;    // a span was asked for in this scope already
         };
         VertexSink m_pendingVertices;
@@ -758,7 +811,11 @@ namespace toa::render
         // only, T y only); a Gouraud sprite with two colours stays one quad. A covered triangle is cut at those centres into up to
         // 3 x 3 cells (convex polygons, fanned), S and T on its plane at the position clamped into the centres' range.
         bool m_spriteCover = false;
+        bool m_coverThin = false; // the wide view is on: a stroke that covers no GS pixel centre keeps its own edges
+        bool m_ownLetters = false; // the wide view is wider than 16:9: letters keep their own edges
         uint64_t m_coverSprites = 0, m_coverEmpty = 0, m_coverLeft = 0, m_coverTriangles = 0, m_coverBands = 0;
+        bool m_coverSparks = false; // PS2X_NATIVE_COVER_SPARKS=1 (tests): small added sprites (spray, sparks) in one piece
+        uint64_t m_coverSparkSprites = 0;
         uint64_t m_coverPlain = 0, m_coverSame = 0, m_coverPieces = 0; // rev4: one piece (no texture / the same texels), pieces of the edge bands
         uint32_t m_textureScale = 1;     // CachedTexture::scale of the texture texture() last returned (1 with the knob off)
         uint32_t m_textureKeptScale = 1; // m_textureScale of m_texture (the kept batch's texture)
@@ -819,9 +876,11 @@ namespace toa::render
         bool m_upLazy = true;
         uint64_t m_upLazyWanted = 0, m_upLazyHeld = 0;
         // PS2X_NATIVE_AF_COPY (anisotropic filtering above 1x): 3D draws filter the upscaled copy through its mip levels
-        // instead of keeping the 1x texture. 0: off (the 1x texture, as before), 1: two levels blended (default), 2: the
+        // instead of keeping the 1x texture. 0: off (the 1x texture, as before), 1: two levels blended, 2: the
         // nearest level. m_afCopyOn: on, with AF above 1x, a copy mode and a device with mip levels (the worker makes them).
+        // 3 (=sampler, the default for upscaled copies): the card's own sampler; 1 (=1): by hand in the shader, as before.
         uint32_t m_afCopy = 1;
+        uint64_t m_upSampDraws = 0, m_upSampPx = 0, m_upSampAlphaDraws = 0, m_upSampAlphaPx = 0; // drawn through it; of those: the alpha from the pixel's centre
         bool m_afCopyOn = false, m_afCopyLogged = false;
         uint64_t m_upAfCopyDraws = 0, m_upAfCopyPx = 0, m_upLevelsMade = 0;
         // esrall-af-1202 round 3: GS-thread time of upscaleTake (all of it) and of each copy's texture create + upload
@@ -853,6 +912,7 @@ namespace toa::render
         };
         void hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
         bool m_hdIcons = false;
+        bool m_packAlpha = true;  // setTexturePack: files with 0..255 alpha are scaled (PS2X_NATIVE_TEXTURE_PACK_ALPHA)
         bool m_packAfMips = true; // pack draws under AF read one level, no taps (PS2X_NATIVE_TEXTURE_PACK_AF=taps: AF taps)
         // texpack-native-1208: PCSX2-format replacement packs (PS2X_NATIVE_TEXTURE_PACK=<folder>, unset or 0 = off; main.cpp sets it
         // from toa.ini Display.TexturePack when the PCSX2 GS's pack folder holds replacements/). The key is
@@ -923,6 +983,41 @@ namespace toa::render
         bool m_clutFromCpu = true, m_clutVerify = false;
         std::vector<uint8_t> m_clutVerifyCopy; // PS2X_NATIVE_CLUT_CPU=verify: the GPU's copy of the pages of a CLUT load
         bool m_heightHints = true;
+        void submitLine(const GSPrimitiveBatch &batch);
+        bool ownPixel(const GSPrimitiveBatch &batch) const;
+        bool m_wantDepthMask = true;
+        bool m_maskBusy = false;    // the held calls or the one sprite on their way through submit()
+        bool m_maskWhole = false;   // submit() draws the one sprite: its texture is depthMaskTexture()'s
+        bool m_maskLogged = false;
+        uint16_t m_maskEndsLogged = 0u;
+        uint64_t m_maskUsed = 0u, m_maskFell = 0u, m_maskUsedSaid = 0u, m_maskFellSaid = 0u;
+        DepthMaskList m_mask;
+        CachedTexture m_maskSlot; // the mask, 512 x 448
+        bool holdMask(const GSPrimitiveBatch &batch);
+        void drawMask();
+        void releaseMask(MaskEnd why);
+        const Texture *depthMaskTexture(const GSDrawState &st);
+        bool m_wantOwnPixel = true, m_own = false; // m_own: the kept state's primitives read their own pixel
+        bool m_ownIssue = false, m_ownLogged = false;
+        std::vector<std::array<GSVertex, 3>> m_ownPrims; // the pending ones, at most 5
+        std::array<GpuVertex, 6> m_ownRect{};            // the rectangle drawn for them (flush)
+        // setFastClear: the pending batch as strips from the left edge on, each over the whole height. next: where the next one has to start.
+        struct Fill
+        {
+            bool on = false;
+            float next = 0.0f;
+            uint32_t color = 0, z = 0;
+        };
+        bool fillState(const GSDrawState &st) const;
+        void fillStrip(const GSPrimitiveBatch &batch);
+        void fillClear();
+        Fill m_fill;
+        bool m_wantFastClear = true, m_fillLogged = false;
+        bool m_lines = false, m_lineQuad = false, m_lineLog = false; // m_lineQuad: submit() gets a piece of a line (no sprite cover)
+        std::vector<std::array<uint64_t, 5>> m_lineKinds;            // m_lineLog: the kinds logged
+        uint64_t m_linesDrawn = 0, m_pointsDrawn = 0;
+        bool m_depthOnShown = true;
+        uint64_t m_depthOnShownBinds = 0;
         // The GSMemory page version the GPU's copy of each page holds (UINT64_MAX: unknown), and the pages whose GPU copy
         // is newer than GSMemory's (a target stored there). GSMemory never writes those before fetch().
         std::array<uint64_t, 512> m_mirrorVersion;

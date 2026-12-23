@@ -54,6 +54,8 @@ namespace toa::render
         // the warp ring's newest picture when the last one shown was the warp's, else the CPU path's last picture.
         // False when the last picture was a plain GPU merge (the back end merges it again from its targets).
         bool representLast();
+        // blink-1222: the last present came from the warp's ring: its newest picture is the one on the screen.
+        bool lastFromRing() const { return m_haveMerge && m_lastWarp; }
         // PS2X_FRAME_HASH=1: the rows hash the picture, which the GPU merge does not bring back.
         bool hashing() const { return m_hash; }
         // The rows of a movie that plays now (count 0: none). The back end merges only these (presentMerged's height

@@ -20,4 +20,32 @@ namespace toa::render
             return kTexPaceRateMin;
         return std::clamp(medianIntervalMs - kTexPaceRateRoom, kTexPaceRateMin, kTexPaceRateMax);
     }
+
+    // texbudget-1222 (PS2X_NATIVE_TEX_PACE_GPU, default on): the rule above gave 4 ms at 60 also where the game alone fills the GPU (Engeve on a GTX 1650:
+    // 15 to 18 of 16.7 ms), and pictures came late until every texture of the disc was on disk. Now the budget is what the GPU has left: with the game's
+    // share of the GPU's time measured, the network fills it up to 75 %, at most half a present period and 8 ms. Under 0.3 ms: nothing for the bake of
+    // the rest of the disc. A texture the scene waits for (it is shown unscaled until then) always gets texPaceSceneMs, also while a late picture holds the
+    // bake.
+    constexpr double kTexPaceShare = 0.75, kTexPaceLeast = 0.3, kTexPaceMost = 8.0;
+
+    // The game's share of the GPU's time. `parked30`: field60 holds this map at 30 game ticks; the budget reckons with the 60 it may go back to.
+    inline double texPaceShareOf(double flightMs, double presentMs, double wallMs, bool parked30)
+    {
+        return wallMs > 0.0 ? (flightMs * (parked30 ? 2.0 : 1.0) + presentMs) / wallMs : 1.0;
+    }
+
+    // Once per texture: the result stays in the cache. A map that field60 holds at 30 has 33 ms for a picture of the game, about twice what it needs, and
+    // shows 35 to 40 pictures a second there: 3 ms each are a 256x512 texture (about 6 s of a GTX 1650) in under a minute.
+    inline double texPaceSceneMs(bool parked30)
+    {
+        return parked30 ? 3.0 : kTexPaceRateMin;
+    }
+
+    inline double texPaceRoomMs(double medianIntervalMs, size_t samples, double gameShare)
+    {
+        if (samples < 8u || !std::isfinite(medianIntervalMs) || !(medianIntervalMs > 0.0) || !std::isfinite(gameShare))
+            return kTexPaceRateMin;
+        const double room = (kTexPaceShare - std::max(gameShare, 0.0)) * medianIntervalMs;
+        return room < kTexPaceLeast ? 0.0 : std::min({room, 0.5 * medianIntervalMs, kTexPaceMost});
+    }
 }

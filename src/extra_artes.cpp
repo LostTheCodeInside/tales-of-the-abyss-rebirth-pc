@@ -43,22 +43,22 @@ namespace toa::extra_artes
 {
 namespace
 {
-    constexpr uint32_t kGamePtr = 0x5D7808u;     // g_Game
+    constexpr uint32_t kGamePtr = TOA_A(0x5D7808u);     // g_Game
     constexpr uint32_t kRecBase = 0x690u, kRecSize = 0x350u, kRecMax = 16u;
     constexpr uint32_t kSlots = 0xA0u, kSlots2 = 0x278u, kSlotsLen = 8u;
     constexpr uint32_t kCuts = 0xFCu, kCuts2 = 0x280u, kCutsLen = 16u;
-    constexpr uint32_t kPadPtr = 0x5D8078u;      // pad table: entry per controller, 0x7C bytes; held word at +0x38
+    constexpr uint32_t kPadPtr = TOA_A(0x5D8078u);      // pad table: entry per controller, 0x7C bytes; held word at +0x38
     constexpr uint32_t kPadStride = 0x7Cu, kPadHeld = 0x38u, kPadHeldCut = 0x3Cu; // the cheat's words
     constexpr uint32_t kBtnL1 = 0x4u, kBtnL3 = 0x200u;
     constexpr uint32_t kActorCtl = 0x249u, kActorRec = 0x28u;
 
-    constexpr uint32_t kSlotShow = 0x35E770u, kSlotBind = 0x35E5A0u;
-    constexpr uint32_t kCutShow = 0x36DA80u, kCutGet = 0x36D9A0u, kCutSet = 0x28B570u;
-    constexpr uint32_t kPadTest = 0x342F70u, kPadTestReturn = 0x35C7F8u, kPadTestMask = 0x80u;
-    constexpr uint32_t kCutSetMenuReturn = 0x36DA4Cu; // 0x28B570's return address in the shortcut menu (0x36DA00)
+    constexpr uint32_t kSlotShow = TOA_A(0x35E770u), kSlotBind = TOA_A(0x35E5A0u);
+    constexpr uint32_t kCutShow = TOA_A(0x36DA80u), kCutGet = TOA_A(0x36D9A0u), kCutSet = TOA_A(0x28B570u);
+    constexpr uint32_t kPadTest = TOA_A(0x342F70u), kPadTestReturn = TOA_A(0x35C7F8u), kPadTestMask = 0x80u;
+    constexpr uint32_t kCutSetMenuReturn = TOA_A(0x36DA4Cu); // 0x28B570's return address in the shortcut menu (0x36DA00)
     constexpr uint32_t kArteList = 0xA8u, kArteLearned = 0xACu; // record: pointer to {count, arte ids}, learned bits
-    constexpr uint32_t kSfx = 0x3A3F20u, kInfo = 0x361010u;
-    constexpr uint32_t kBtlArte = 0x665810u, kBtlCut = 0x6656B0u;
+    constexpr uint32_t kSfx = TOA_A(0x3A3F20u), kInfo = TOA_A(0x361010u);
+    constexpr uint32_t kBtlArte = TOA_A(0x665810u), kBtlCut = TOA_A(0x6656B0u);
 
     enum Fn { SlotShow, SlotBind, CutShow, CutGet, CutSet, PadTest, BtlArte, BtlCut, FnCount };
     PS2Runtime::RecompiledFunction g_orig[FnCount] = {};

@@ -1402,7 +1402,11 @@ namespace
         return q;
     }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define EN_INLINE // MSVC has no such attribute on a lambda; it inlines them on its own at /O2
+#else
 #define EN_INLINE __attribute__((always_inline))
+#endif
 // The context fields a special-address LoadN/StoreN and SignalException read or write: PS2Memory's read/write
 // paths never see a context, and raiseCop0Exception (ps2_runtime.cpp) uses only pc, branch_pc, in_delay_slot and
 // the cop0 registers, which the local copy never holds (gen_local.py refuses any field it does not list). Syncing

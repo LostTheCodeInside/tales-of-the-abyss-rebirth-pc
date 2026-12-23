@@ -113,7 +113,7 @@ async function capture(actionKey, device) {
   const error = h('div', { class: 'capture__error', role: 'alert' });
   const hint = device === 'pad'
     ? (pad ? `Listening to ${shortName(pad.id)}.` : 'No gamepad seen yet: connect it and press any button on it.')
-    : 'Esc, F1 to F5, F8, F9 and F11 belong to the game window.';
+    : 'Esc, F1 to F6, F8, F9 and F11 belong to the game window.';
   const body = h('div', { class: 'capture' },
     h('div', { class: 'capture__icon' }, icon(device === 'pad' ? 'gamepad' : 'keyboard', 'icon--lg')),
     h('div', {}, device === 'pad' ? 'Press a button or push a stick' : 'Press a key'),
@@ -361,7 +361,7 @@ function gameKeys() {
     h('p', { class: 'game-keys__lead' }, 'They always do the same thing, so they cannot be bound to a button.'),
     h('ul', { class: 'game-keys__list' },
       row('F2', 'Opens the in-game menu'), row('F3', 'Shows the frame rate'), row('F5', 'Saves a save state'),
-      row('F9', 'Loads the save state'), row('F11', 'Switches full screen'), row('Esc', 'Lets go of the mouse')),
+      row('F6', 'Opens the dialogue log during a talk'), row('F9', 'Loads the save state'), row('F11', 'Switches full screen'), row('Esc', 'Lets go of the mouse')),
     h('div', { class: 'game-keys__sub' }, 'Testing keys'),
     h('ul', { class: 'game-keys__list game-keys__list--testing' },
       row('F1', 'A panel that shows what the game is doing'), row('F4', 'Reloads the patch files (.pnach)'),

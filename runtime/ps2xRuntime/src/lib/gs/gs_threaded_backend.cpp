@@ -1,10 +1,12 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/gs/gs_flip_hold.h"
+#include "runtime/gs/gs_levelb.h" // level B at 60: marker batches
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_gpu_backend.h"
 #include "runtime/gs/gs_pcsx2_backend.h"
 #include "runtime/gs/gs_shared_present.h"
 #include "runtime/ps2_fast_forward.h"
+#include "runtime/vu_load.h"
 #include "ThreadPriority.h"
 #include "ThreadNaming.h"
 
@@ -25,6 +27,12 @@
 #include <tuple>
 #include <vector>
 #include <xmmintrin.h>
+#if defined(_WIN32)
+// ThreadNaming.h declares its own HANDLE, which clashes with <windows.h> (as in ps2_async_vif.cpp)
+extern "C" __declspec(dllimport) int WINAPI QueryThreadCycleTime(HANDLE, unsigned long long *);
+#else
+#include <time.h>
+#endif
 
 namespace
 {
@@ -603,8 +611,26 @@ void GSThreadedBackend::WaitCompletedLocked(std::unique_lock<std::mutex> &lock, 
         --m_doneUntracked;
 }
 
+namespace
+{
+    // slowreal-1223: this thread's CPU for the field60 guard (runtime/vu_load.h).
+    void noteGsLoad()
+    {
+#if defined(_WIN32)
+        unsigned long long used = 0u;
+        if (QueryThreadCycleTime(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-2)), &used)) // -2: the calling thread
+            ps2x::gsload::cpu.store(static_cast<int64_t>(used), std::memory_order_relaxed);
+#else
+        timespec ts{};
+        if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0)
+            ps2x::gsload::cpu.store(static_cast<int64_t>(ts.tv_sec) * 1000000000 + ts.tv_nsec, std::memory_order_relaxed);
+#endif
+    }
+}
+
 void GSThreadedBackend::WorkerLoop()
 {
+    unsigned taken = 0u;
     ThreadNaming::SetCurrentThreadName("GSThread");
     ThreadPriority::RaiseCurrentThread(ThreadPriority::Level::AboveNormal, ThreadPriority::Slot::Gs);
     GSPrimitiveBatch draw;
@@ -627,6 +653,8 @@ void GSThreadedBackend::WorkerLoop()
             std::lock_guard<std::mutex> exec(m_execMutex);
             Execute(chunk, draw);
         }
+        if ((++taken & 7u) == 0u)
+            noteGsLoad();
         s_chunksExecuted.fetch_add(1u, std::memory_order_relaxed);
         bool wake = true;
         bool report = false;
@@ -681,8 +709,18 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
             _mm_setcsr(readAt<uint32_t>(payload));
             break;
         case Op::Submit:
+        {
+            // gscost-1219 lever 3: a level B marker batch (vertexCount 0xFF, gs_levelb.h kMarkBatch) goes on during a
+            // cutscene skip too, so the GS thread keeps the run sequence (the back end takes it without drawing).
             if (!discardDraws())
                 m_inner->Submit(readAt<GSPrimitiveBatch>(payload));
+            else if (toa_lbgpu::g_markBatches.load(std::memory_order_relaxed))
+            {
+                const GSPrimitiveBatch batch = readAt<GSPrimitiveBatch>(payload);
+                if (batch.vertexCount == toa_lbgpu::kMarkBatch)
+                    m_inner->Submit(batch);
+            }
+        }
             break;
         case Op::LoadClut:
         {
@@ -713,7 +751,8 @@ void GSThreadedBackend::Execute(const std::vector<uint8_t> &chunk, GSPrimitiveBa
             break;
         case Op::Vertices:
             std::memcpy(&draw, payload, offsetof(GSPrimitiveBatch, state));
-            if (!discardDraws())
+            // (a level B marker batch goes on, as in Op::Submit)
+            if (!discardDraws() || (draw.vertexCount == toa_lbgpu::kMarkBatch && toa_lbgpu::g_markBatches.load(std::memory_order_relaxed)))
                 m_inner->Submit(draw);
             break;
         case Op::Present:

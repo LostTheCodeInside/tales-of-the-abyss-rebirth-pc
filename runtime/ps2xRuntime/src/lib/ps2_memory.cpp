@@ -3179,10 +3179,18 @@ void PS2Memory::processPendingTransfers()
     }
 }
 
+// spr-fast-1222: false only while m_completedDmacCauses is empty, so a store with nothing pending needs neither the lock nor a
+// vector. Written under m_completedDmacMutex; a save state load sets it. One PS2Memory per process.
+namespace ps2x
+{
+    std::atomic<bool> g_completedDmacPending{false};
+}
+
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)
 {
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     m_completedDmacCauses.push_back(cause);
+    ps2x::g_completedDmacPending.store(true, std::memory_order_release);
 }
 
 std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
@@ -3190,6 +3198,7 @@ std::vector<uint32_t> PS2Memory::consumeCompletedDmacCauses()
     std::lock_guard<std::mutex> lock(m_completedDmacMutex);
     std::vector<uint32_t> causes;
     causes.swap(m_completedDmacCauses);
+    ps2x::g_completedDmacPending.store(false, std::memory_order_release);
     return causes;
 }
 

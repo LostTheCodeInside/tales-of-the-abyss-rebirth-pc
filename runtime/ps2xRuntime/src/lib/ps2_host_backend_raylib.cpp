@@ -15,6 +15,7 @@
 // GLFW's X11 natives (raylib links GLFW; GetWindowHandle gives the GLFWwindow* on Linux).
 extern "C" unsigned long glfwGetX11Window(void *window);
 extern "C" void *glfwGetX11Display(void);
+extern "C" int glfwGetWindowAttrib(void *window, int attrib);
 #endif
 
 namespace
@@ -203,8 +204,45 @@ namespace
     }
 
     float rayMouseWheel() { return GetMouseWheelMove(); }
-    void rayCursorEnable() { EnableCursor(); }
-    void rayCursorDisable() { DisableCursor(); }
+    bool g_cursorCaptured = false; // rayCursorDisable's state (raylib tells hidden and captured not apart)
+    void rayCursorEnable()
+    {
+        EnableCursor();
+        g_cursorCaptured = false;
+    }
+    void rayCursorDisable()
+    {
+        DisableCursor();
+        g_cursorCaptured = true;
+    }
+
+    HostCursorFacts rayCursorFacts()
+    {
+        HostCursorFacts facts;
+        const Vector2 delta = GetMouseDelta();
+        facts.active = delta.x != 0.0f || delta.y != 0.0f;
+        for (int button : {MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_BUTTON_MIDDLE})
+            facts.active = facts.active || IsMouseButtonPressed(button) || IsMouseButtonReleased(button);
+        facts.over = IsCursorOnScreen();
+#if defined(__linux__) && !defined(PLATFORM_VITA)
+        // X11: a click with PCSX2's GS child window under the pointer reads as the pointer leaving (GLFW takes the leave
+        // event for the child too). Then the server is asked where the pointer is.
+        constexpr int kGlfwHovered = 0x0002000B; // GLFW_HOVERED
+        if (!facts.over)
+            if (void *const window = GetWindowHandle())
+                facts.over = glfwGetWindowAttrib(window, kGlfwHovered) != 0;
+#endif
+        facts.captured = g_cursorCaptured;
+        return facts;
+    }
+
+    void rayCursorShow(bool shown)
+    {
+        if (shown)
+            ShowCursor();
+        else
+            HideCursor();
+    }
 
     void rayLegacyUploadFrame(HostLegacyTexture &tex, const uint8_t *rgba, uint32_t width, uint32_t height)
     {
@@ -295,6 +333,8 @@ const HostBackendOps kHostRaylib = {
     rayMouseWheel,
     rayCursorEnable,
     rayCursorDisable,
+    rayCursorFacts,
+    rayCursorShow,
     rayLegacyUploadFrame,
     rayLegacyUnloadTexture,
     rayLegacyBeginFrame,

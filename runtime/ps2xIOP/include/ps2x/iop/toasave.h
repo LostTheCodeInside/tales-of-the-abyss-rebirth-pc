@@ -115,8 +115,8 @@ namespace ps2x::toasave
     inline constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
     inline constexpr uint32_t kGameSlots = 50u; // the saves the game lists (sub_002E08E0 sets the count, the same in both releases), numbered from 0 in the directory names
     // The number the game's autosave writes to (autosave_card.h kSlot, the last row of the Load list). It stays off while a save of the
-    // player's is there, so an import leaves it free. The Japanese release has no autosave.
-    inline constexpr uint32_t kAutosaveSlot = kGameCode.substr(0, 4) == "SLUS" ? kGameSlots - 1u : kNoSlot;
+    // player's is there, so an import leaves it free.
+    inline constexpr uint32_t kAutosaveSlot = kGameSlots - 1u;
     inline constexpr uint64_t kMaxFile = 32ull << 20; // a card holds 8 MB; anything larger is not a save file
 
     inline bool enabled()

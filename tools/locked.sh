@@ -7,7 +7,7 @@
 # --run inside an outer --run (TOA_RUN_SLOTS=0) fails at once with exit 2 (it would wait for a slot that never exists).
 # --run: run a game (or a tool that starts one) in one of TOA_RUN_SLOTS (2) game slots instead, the flock'ed files
 # build/remote/run-slot-<n>.lock that the test tools take too (gamehost.py); holding it,
-# it waits up to TOA_RUN_WAIT s (300) until the CPU is TOA_RUN_MIN_IDLE % (30) idle over 2 s and TOA_RUN_MIN_MEM_MB
+# it waits up to TOA_RUN_WAIT s (60 for the CPU, 300 for memory) until the CPU is TOA_RUN_MIN_IDLE % (30) idle over 2 s and TOA_RUN_MIN_MEM_MB
 # (3072) MB are available, then starts anyway. The kernel frees a slot when the last process holding it ends.
 # Both run the command through tools/heavy.sh, which caps the RAM of all builds and games together.
 # TOA_GAME_CPUS=<count or list> (opt-in, --run): pin the command and its game to those CPUs, a PC-like core cap.
@@ -43,6 +43,8 @@ if [ "$run" = 1 ]; then
     min_idle=${TOA_RUN_MIN_IDLE:-30}
     min_mem=${TOA_RUN_MIN_MEM_MB:-3072}
     wait_max=${TOA_RUN_WAIT:-${TOA_RUN_LOAD_WAIT:-300}}
+    # A busy CPU alone holds a game back for 60 s at most (the slot would only stand empty); low memory for wait_max.
+    cpu_wait=${TOA_RUN_WAIT:-${TOA_RUN_LOAD_WAIT:-60}}
     # Why a new game should wait, or nothing: CPU idle over 2 s of /proc/stat (the load average counts tasks waiting
     # on swap, no CPU measure on this host) and MemAvailable.
     host_busy() {
@@ -94,12 +96,13 @@ if [ "$run" = 1 ]; then
                 trap - EXIT INT TERM HUP  # holding the slot: signals behave as before the FIFO
                 waited=0
                 while why=$(host_busy) && [ -n "$why" ]; do
-                    if [ "$waited" -ge "$wait_max" ]; then
+                    case "$why" in *available*) limit=$wait_max ;; *) limit=$cpu_wait ;; esac
+                    if [ "$waited" -ge "$limit" ]; then
                         echo "locked.sh: starting anyway after ${waited} s: $why" >&2
                         break
                     fi
                     if [ $((waited % 60)) -eq 0 ]; then
-                        echo "locked.sh: waiting up to $((wait_max - waited)) s for the host: $why" >&2
+                        echo "locked.sh: waiting up to $((limit - waited)) s for the host: $why" >&2
                     fi
                     sleep 3
                     waited=$((waited + 5))
@@ -145,8 +148,32 @@ mkdir -p "$ROOT/build/remote"
 exec 9>"$ROOT/build/remote/lock.flock"
 me_start=$(start_of $$)
 me_pgid=$(ps -o pgid= -p $$ | tr -d ' ')
+# 12-22 FIFO for builds too: a waiter leaves build/remote/build-waiting/<pid>, only the oldest live one (file mtime, ns) may
+# take the lock; before, whoever looked first after a release got it. A waiter whose process is gone is removed.
+bdir="$ROOT/build/remote/build-waiting"
+bwait="$bdir/$$"
+mkdir -p "$bdir"
+printf '%s %s %s\n' "$$" "$(date '+%Y-%m-%d %H:%M:%S')" "$label" > "$bwait" 2>/dev/null || bwait=""
+trap '[ -n "$bwait" ] && rm -f "$bwait"' EXIT
+trap 'exit 130' INT TERM HUP
+my_build_turn() {
+    [ -n "$bwait" ] && [ -e "$bwait" ] || return 0
+    for w in $(ls -1tr "$bdir" 2>/dev/null); do
+        case "$w" in *[!0-9]*) continue ;; esac
+        if [ "$w" = "$$" ]; then return 0; fi
+        if kill -0 "$w" 2>/dev/null; then return 1; fi
+        rm -f "$bdir/$w"
+    done
+    return 0
+}
 waited=0
 while :; do
+    if ! my_build_turn; then
+        [ $((waited % 60)) -eq 0 ] && echo "locked.sh: waiting for the build lock, others are first: $(cat "$LOCK/owner" 2>/dev/null)" >&2
+        sleep 5
+        waited=$((waited + 5))
+        continue
+    fi
     flock 9
     if mkdir "$LOCK" 2>/dev/null; then
         printf '%s %s %s %s %s\n' "$$" "$me_start" "$me_pgid" "$(date '+%Y-%m-%d %H:%M:%S')" "$label" > "$LOCK/owner"
@@ -167,10 +194,11 @@ while :; do
     if [ $((waited % 60)) -eq 0 ]; then
         echo "locked.sh: waiting for the build lock, held by: ${owner:-<no owner file; made by hand?>}" >&2
     fi
-    sleep 5
-    waited=$((waited + 5))
+    sleep 1 # the first in line looks every second, the others every 5 s
+    waited=$((waited + 1))
 done
 exec 9>&-
+[ -n "$bwait" ] && rm -f "$bwait"
 
 release() {
     if [ "$(cut -d' ' -f1 "$LOCK/owner" 2>/dev/null)" = "$$" ]; then

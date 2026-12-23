@@ -17,6 +17,7 @@
 #include "config.h"
 #include "disc.h"
 #include "display_auto.h"
+#include "tex_cache_size.h"
 #include "game_icon.h"
 #include "json.h"
 #include "memcard.h"
@@ -2259,14 +2260,13 @@ namespace
             uint64_t files = 0;
             const uint64_t bytes = folderSize(shaderCache(), &files);
             // texcache-size-1203: the AI texture cache's size and the free space on its drive (the folder may not exist yet)
-            std::error_code ec;
-            const uint64_t texBytes = folderSize(texCache());
-            fs::path probe = texCache();
-            while (!probe.empty() && !fs::exists(probe, ec) && probe.has_parent_path() && probe.parent_path() != probe)
-                probe = probe.parent_path();
-            const fs::space_info space = fs::space(probe, ec);
+            // and the size that applies while the player has not chosen one, for Scale 1 to 8 (cachedef-1222; toa.exe takes the same rule)
+            const toa::tex_cache_size::Room room = toa::tex_cache_size::roomOf(texCache());
+            Value texDefaults = Value::array();
+            for (int scale = 1; scale <= 8; ++scale)
+                texDefaults.push(static_cast<uint64_t>(toa::tex_cache_size::defaultMB(scale, room)));
             return Value::object().set("bytes", bytes).set("files", files).set("path", utf8(shaderCache()))
-                .set("texBytes", texBytes).set("texFree", ec ? 0 : static_cast<uint64_t>(space.available)).set("texFreeKnown", !ec);
+                .set("texBytes", room.held).set("texFree", room.free).set("texFreeKnown", room.known).set("texDefaults", texDefaults);
         }, false);
     }
 

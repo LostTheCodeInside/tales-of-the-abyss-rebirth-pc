@@ -17,6 +17,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -24,6 +26,16 @@ struct GSPrimitiveBatch;
 
 namespace toa_lbgpu
 {
+    // lbchk-1222: a test output that needs every VU run's packets, or a CPU GS beside the renderer. Level B's runs never reach either, so
+    // the recording or the comparison would lack them. The name of the first such knob that is set, or nullptr. Level B does not start then.
+    inline const char *needsEveryRun()
+    {
+        for (const char *name : {"PS2X_GS_RECORD", "PS2X_GS_GIF_CAPTURE", "PS2X_NATIVE_COMPARE"})
+            if (const char *v = std::getenv(name); v && *v)
+                return name;
+        const char *reference = std::getenv("PS2X_NATIVE_REFERENCE");
+        return reference && (std::strcmp(reference, "1") == 0 || std::strcmp(reference, "shadow") == 0) ? "PS2X_NATIVE_REFERENCE" : nullptr;
+    }
     constexpr uint64_t kBegin = 1ull << 63;
     constexpr uint64_t kMagic = 0x4C42ull << 32;      // in every debug-mode marker (the game writes 0x7F itself)
     constexpr uint64_t kTagMask = 0x7FFFFFFFull << 32; // bits 32-62
@@ -74,6 +86,67 @@ namespace toa_lbgpu
         const std::vector<std::vector<uint8_t>> *packets = nullptr; // core -> phase 1 / 2: the kept packets
     };
     inline thread_local VuSkip t_skip;
+    // heavy-1222 (PS2X_LEVELB_AT60=1, by hand; from gscost-1219 lever 3): level B at 60, where the front end that
+    // sees the markers is the EE side's, not on the GS thread (no frame-rate wrapper, or the wrapper with its cooked stream,
+    // PS2X_FRAME_RATE_COOKED60=1). It sends each real marker in order as a batch through its back end's queue:
+    // vertexCount kMarkBatch, the marker value in vertices[0].z's bits, vertices[1].z 1 when the batch's state is the begin /
+    // pass template. The native back end takes it on the GS thread as the inner front end's marker. g_markBatches: set by
+    // the native back end (Vulkan, mode 4) when the knob is on.
+    inline std::atomic<bool> g_markBatches{false};
+    // tat302-1222, PS2X_LEVELB_AT60=auto: level B starts, but takes runs only while g_take is set. The field60 guard sets it (src/field60.cpp
+    // levelBTick): only in the field and only where the GPU has room. The VU thread reads it before each run; a field may hold runs of both
+    // kinds, as it always does (setup runs, a 2nd light, a full ring stay on the CPU).
+    inline std::atomic<bool> g_take{true};
+    inline bool autoAsked()
+    {
+        const char *at60 = std::getenv("PS2X_LEVELB_AT60");
+        return at60 && std::strcmp(at60, "auto") == 0;
+    }
+    // The knobs and the rate say so: PS2X_FRAME_RATE at most 60 (unset = 60; "unlocked" is above) and PS2X_LEVELB_AT60=1 or auto, or
+    // PS2X_LEVELB=1 with PS2X_LEVELB_AT60 unset (set by hand, 1 means on at every rate). Never next to a needsEveryRun() output.
+    inline bool markBatchesAsked()
+    {
+        const char *on = std::getenv("PS2X_LEVELB_AT60");
+        if (!on || !*on)
+            on = std::getenv("PS2X_LEVELB");
+        const char *rate = std::getenv("PS2X_FRAME_RATE");
+        const long hz = rate && *rate ? std::strtol(rate, nullptr, 10) : 60;
+        return on && (std::strcmp(on, "1") == 0 || std::strcmp(on, "auto") == 0) && hz > 0 && hz <= 60 && !needsEveryRun();
+    }
+    // tat302-1222: the GPU's copies of the runs, 4 MB buffers, about 30 in use at once. Made in the middle of play one picture hung for 77 to 177 ms on a
+    // GTX 1650 (the allocator takes blocks of up to 128 MB at once), wherever they were. At 60 they are made at the game's start (gs_native_backend.cpp),
+    // allocations of their own so a later one is small, in normal RAM: the card's CPU-visible window is only 256 MB there. PS2X_LEVELB_BUFFERS_RAM=0 / 1:
+    // test. Above 60 as before.
+    inline bool buffersInRam()
+    {
+        static const bool ram = []
+        {
+            const char *v = std::getenv("PS2X_LEVELB_BUFFERS_RAM");
+            return v && *v ? std::strcmp(v, "0") != 0 : markBatchesAsked();
+        }();
+        return ram;
+    }
+    constexpr uint32_t kBufferBytes = 256u * 0x4000u;
+    constexpr uint32_t kWarmBuffers = 32u;
+    inline std::atomic<bool> g_buffersMade{false}; // all kWarmBuffers are there: the field60 guard may open level B (PS2X_LEVELB_AT60=auto)
+    // Level B's pipelines, made at their first use (GS thread): how many, microseconds in all, the longest.
+    inline std::atomic<uint32_t> g_pipes{0u}, g_pipesUs{0u}, g_pipeMaxUs{0u};
+    constexpr uint8_t kMarkBatch = 0xFFu;
+    template <class Batch>
+    inline void packMark(Batch &b, uint64_t value, bool tpl)
+    {
+        static_assert(sizeof(b.vertices[0].z) == sizeof(value), "the marker value travels in a vertex's z");
+        b.vertexCount = kMarkBatch;
+        std::memcpy(&b.vertices[0].z, &value, sizeof(value));
+        b.vertices[1].z = tpl ? 1.0 : 0.0;
+    }
+    template <class Batch>
+    inline uint64_t markValue(const Batch &b)
+    {
+        uint64_t value = 0;
+        std::memcpy(&value, &b.vertices[0].z, sizeof(value));
+        return value;
+    }
     inline std::atomic<bool> g_ready{false};        // the back end draws real markers (set at its first one)
     inline std::atomic<uint32_t> g_consumed{0u};    // the last ring seq the back end took (begin marker)
     inline std::atomic<uint64_t> g_lost{0u};        // runs skipped on the VU side that the back end never drew
@@ -91,7 +164,9 @@ namespace toa_lbgpu
         std::atomic<uint64_t> noKick{0u}, inPlace{0u}; // of them: kicked nothing (off screen), wrote their input block
         std::atomic<uint64_t> fails[3] = {};  // checks failed: end pc / vi15, kick packets, cycle budget
         std::atomic<uint64_t> checkedCycles{0u}, estimateCycles{0u}, estimateError{0u}; // checked runs after a key's first: their cycles, the estimate, |difference|
+        std::atomic<uint64_t> gated{0u};      // runs seen while g_take was off (all on the CPU)
         std::atomic<uint64_t> hello{0u};      // hello markers sent while the back end was not ready
+        std::atomic<uint32_t> ahead{0u};      // the most runs in the ring that the back end had not taken yet
     };
     inline VuCounters g_vu;
 

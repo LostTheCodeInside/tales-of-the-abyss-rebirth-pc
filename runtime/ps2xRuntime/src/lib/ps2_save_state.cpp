@@ -32,6 +32,11 @@ void loadVuState(VU1Interpreter &vu, ps2x::state::Reader &in);
 void saveSyscallHostState(ps2x::state::Writer &out);
 void loadSyscallHostState(ps2x::state::Reader &in, uint8_t *rdram);
 
+namespace ps2x
+{
+    extern std::atomic<bool> g_completedDmacPending; // ps2_memory.cpp
+}
+
 namespace ps2x::iop::detail
 {
     void dropCardSave(); // iop_memcard.h
@@ -574,6 +579,10 @@ struct GSStateAccess
         regs.emplace_back(0x45u, gs.m_dthe);                                                      // DTHE
         regs.emplace_back(0x46u, gs.m_colclamp);                                                  // COLCLAMP
         regs.emplace_back(0x49u, uint64_t{gs.m_pabe});                                            // PABE
+        uint32_t q;
+        std::memcpy(&q, &gs.m_curQ, 4);
+        regs.emplace_back(0x01u, uint64_t{gs.m_curR} | (uint64_t{gs.m_curG} << 8) | (uint64_t{gs.m_curB} << 16) | (uint64_t{gs.m_curA} << 24) |
+                                     (uint64_t{q} << 32));                                        // RGBAQ: a tag with ST and XYZ alone uses the last one
         for (const int i : {1, 0}) // context 2 first: context 1's TEX0 loads the CLUT last
         {
             const GSContext &c = gs.m_ctx[i];
@@ -771,6 +780,8 @@ void EeScheduler::serializeMachine(Ar &ar)
     {
         std::lock_guard<std::mutex> lock(mem.m_completedDmacMutex);
         field(ar, mem.m_completedDmacCauses);
+        if constexpr (Ar::kLoading)
+            ps2x::g_completedDmacPending.store(true, std::memory_order_release); // the next store looks into the list
     }
     if constexpr (Ar::kLoading)
     {

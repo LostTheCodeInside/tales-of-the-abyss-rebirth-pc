@@ -42,7 +42,7 @@ void sub_0037D090_0x37d090(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 //   Continue: mode 2 with bit 0x4000: the wrapper starts the game's load of the autosave slot instead of the list, and
 //     then does what sub_00341500 does after a load from the list. A failed load opens the list.
 //   New Game+: the whole retail New Game path first (fresh game, party, start map); then, instead of mode 6, mode 3 with
-//     bit 0x4000: the Grade Shop. When it closes: mode 6, the retail start. Circle in its list: back to the title.
+//     bit 0x4000: the Grade Shop. When it closes: mode 6, the retail start. Cancel in its list: back to the title.
 // Bits 0x2000 / 0x4000 of the mode word (g_Game + 0x3AC) are free: the game masks the word with 0xFFF, uses 0x8000 for
 // "started", and every mode write clears them.
 //
@@ -55,8 +55,9 @@ namespace
     constexpr uint32_t kRamMask = PS2_RAM_SIZE - 1u;
     constexpr uint32_t kGamePtr = TOA_A(0x5D7808u), kTitlePtr = TOA_A(0x5D7C64u), kPadPtr = TOA_A(0x5D8078u);
     constexpr uint32_t kRecordsShown = TOA_A(0x615670u); // != 0: Sound Test and Game Record are in the menu
-    constexpr uint32_t kResources = TOA_A(0x5E5400u), kMenuPlayer = TOA_A(0x638A00u), kLoadedFromMenu = TOA_A(0x64A2C4u);
+    constexpr uint32_t kResources = TOA_A(0x5E5400u), kMenuPlayer = TOA_A(0x638A00u);
     constexpr uint32_t kTick = TOA_A(0x2B1CA0u), kCleanup = TOA_A(0x2B2A10u), kResume = TOA_A(0x2B3424u);
+    constexpr uint32_t kLoadedFromMenu = TOA_A(0x64A2C4u);
     constexpr uint32_t kLoadInit = TOA_A(0x2B12B0u), kLoadTick = TOA_A(0x2B1240u);
     constexpr uint32_t kConfigInit = TOA_A(0x2B13D0u), kConfigTick = TOA_A(0x2B1380u), kShopTick = TOA_A(0x3A90F0u);
     constexpr uint32_t kAlloc = TOA_A(0x334F10u), kFree = TOA_A(0x334EB0u);
@@ -69,12 +70,18 @@ namespace
     constexpr uint16_t kModeMask = 0x0FFFu, kOurs = 0x4000u, kStep2 = 0x2000u, kStarted = 0x8000u;
     constexpr uint32_t kFlagOnlyNewGame = 0x7DBu, kFlagShopDone = 0x7DDu;
     constexpr uint32_t kMenuDraw = TOA_A(0x37D090u);
-    // A story flag no script or game code uses, set by our New Game+ only (when the shop is left): it opens Very Hard /
+    // A story flag set by our New Game+ (when the shop is left): it opens Very Hard /
     // Unknown in that game's Config menu. Saved with the game like every flag.
     constexpr uint32_t kFlagOurNgPlus = 0xFF2u;
     constexpr uint32_t kClears = 0x2154u; // the save's clear count (the retail gate of Very Hard / Unknown)
     constexpr uint32_t kCfgContext = 0xA8u, kCfgTarget = 0xACu, kCfgFour = 0xCu; // menu object; 1 = from the title
-    constexpr uint32_t kUp = 0x801000u, kDown = 0x404000u, kConfirm = 0x840u, kCircle = 0x20u, kCross = 0x40u;
+    constexpr uint32_t kUp = 0x801000u, kDown = 0x404000u;
+#ifdef TOA_REGION_JP
+    constexpr uint32_t kAccept = 0x20u, kCancel = 0x40u;
+#else
+    constexpr uint32_t kAccept = 0x40u, kCancel = 0x20u;
+#endif
+    constexpr uint32_t kConfirm = 0x800u | kAccept;
 
     constexpr uint32_t kSpriteSize = 0x180u, kRetailSprites = 0x4A0u;
     constexpr float kX = 320.0f, kLastY = 412.0f, kHiddenY = -200.0f;
@@ -336,7 +343,8 @@ namespace
         case 6u:
         {
             // The state of the menu, before the sprites are shown.
-            const bool records = rd32(rdram, kRecordsShown) != 0u, autosave = autosave_card::hasAutosave();
+            const bool records = rd32(rdram, kRecordsShown) != 0u;
+            const bool autosave = autosave_card::hasAutosave();
             const Rows rows = rowsOf(autosave, records);
             wr32(rdram, block + kBTitle, title);
             wr32(rdram, block + kBContinue, autosave ? 1u : 0u);
@@ -721,7 +729,7 @@ namespace
         const uint32_t game = ctx->pc == kConfigTick ? ours(rdram, 3u) : 0u;
         if (game == 0u || (!ng_plus::menuOpen(rdram) && (rd16(rdram, game + kMode) & kStep2) != 0u))
         {
-            sub_002B1380_0x2b1380(rdram, ctx, runtime); // Config; or the shop left with Circle: back to the title
+            sub_002B1380_0x2b1380(rdram, ctx, runtime); // Config; or the shop left with Cancel: back to the title
             return;
         }
         if (!ng_plus::menuOpen(rdram))
@@ -771,7 +779,7 @@ namespace
         sub_0037D090_0x37d090(rdram, ctx, runtime);
     }
 
-    // Circle in the shop's list leaves it. Retail has no way back there: its state 2 ("press X") closes without buying.
+    // Cancel in the shop's list leaves it. Retail has no way back there: its state 2 ("confirm") closes without buying.
     void shopTickHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (const uint32_t game = ctx->pc == kShopTick ? ours(rdram, 3u) : 0u; game != 0u)
@@ -781,14 +789,14 @@ namespace
             const uint16_t mode = rd16(rdram, game + kMode);
             const uint32_t state = rd32(rdram, shop + 0xA0u);
             if ((mode & kStep2) == 0u && state == 0u && (rd32(rdram, shop + 0x38u) & 1u) != 0u &&
-                rdF(rdram, shop + 0x548u) <= 0.0f && (rd32(rdram, trigger) & kCircle) != 0u)
+                rdF(rdram, shop + 0x548u) <= 0.0f && (rd32(rdram, trigger) & kCancel) != 0u)
             {
                 wr16(rdram, game + kMode, mode | kStep2);
                 wr32(rdram, shop + 0xA0u, 2u);
-                wr32(rdram, trigger, rd32(rdram, trigger) | kCross);
+                wr32(rdram, trigger, rd32(rdram, trigger) | kAccept);
             }
             else if ((mode & kStep2) != 0u && state == 2u)
-                wr32(rdram, trigger, rd32(rdram, trigger) | kCross); // a transition was on: the press is still due
+                wr32(rdram, trigger, rd32(rdram, trigger) | kAccept); // a transition was on: the press is still due
         }
         sub_003A90F0_0x3a90f0(rdram, ctx, runtime);
     }
@@ -807,8 +815,10 @@ void install(PS2Runtime &runtime, const std::filesystem::path &discImage)
         uint32_t address;
         PS2Runtime::RecompiledFunction function;
     };
-    constexpr Bind kBinds[] = {{kTick, &tickHandler}, {kCleanup, &cleanupHandler}, {kLoadInit, &loadInitHandler},
-                               {kLoadTick, &loadTickHandler}, {kConfigInit, &configInitHandler},
+    constexpr Bind kBinds[] = {{kTick, &tickHandler}, {kCleanup, &cleanupHandler},
+                               {kLoadInit, &loadInitHandler},
+                               {kLoadTick, &loadTickHandler},
+                               {kConfigInit, &configInitHandler},
                                {kConfigTick, &configTickHandler}, {kShopTick, &shopTickHandler},
                                {kMenuDraw, &menuDrawHandler}};
     bool ok = !runtime.hasFunction(kResume);

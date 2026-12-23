@@ -31,14 +31,16 @@ void sub_002BB140_0x2bb140(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 // No encounters: sub_002BB140(symbol) is the contact test of an enemy walking in a town or dungeon (called once per field
 // from 0x2BC9A4, result unused). On contact it starts the map script event in symbol +0x86C. The ordinary ones all name
 // event 2499, the same battle script in every map; an enemy of the story has 2498 or 2497, an event of its own map (disc
-// scan 2026-12-15, 635 scripts). Only 2499 is left out, the way the game skips the test during the grace time after a
-// battle. Battles that scripts start themselves never come through here.
+// scan 2026-12-15, 635 scripts; on the Japanese disc in the same maps). Only 2499 is left out, the way the game skips
+// the test during the grace time after a battle. Battles that scripts start themselves never come through here.
 namespace toa::cheats
 {
 namespace
 {
-    constexpr uint32_t kGradeAdd = 0x2301B0u, kGradeAddCall = 0x6951A0u, kGradeAddWord = 0x0C08C06Cu; // jal 0x2301B0
-    constexpr uint32_t kArteAdd = 0x289C40u, kArteAddCall = 0x65A76Cu, kArteAddWord = 0x0C0A2710u;    // jal 0x289C40
+    constexpr uint32_t kGradeAdd = TOA_A(0x2301B0u), kGradeAddCall = TOA_A(0x6951A0u);
+    constexpr uint32_t kGradeAddWord = 0x0C000000u | (kGradeAdd >> 2);
+    constexpr uint32_t kArteAdd = TOA_A(0x289C40u), kArteAddCall = TOA_A(0x65A76Cu);
+    constexpr uint32_t kArteAddWord = 0x0C000000u | (kArteAdd >> 2);
 
     // The battle result struct ($s4) and the game data ($a0 of the Grade add).
     constexpr uint32_t kWinGald = 0x44u, kWinExp = 0x48u, kWinBonusExp = 0x54u, kWinSize = 0x58u;
@@ -52,7 +54,7 @@ namespace
     constexpr int32_t kMaxRecordExp = 1000000000;
     constexpr uint32_t kMaxWinLines = 64u;
 
-    constexpr uint32_t kSymbolContact = 0x2BB140u, kSymbolSize = 0x898u, kSymbolEvent = 0x86Cu;
+    constexpr uint32_t kSymbolContact = TOA_A(0x2BB140u), kSymbolSize = 0x898u, kSymbolEvent = 0x86Cu;
     constexpr int32_t kOrdinaryEvent = 2499;
 
     int g_exp = 1, g_gald = 1, g_arte = 1;
@@ -158,9 +160,9 @@ namespace
 
 void installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
 {
-    g_exp = factor(section, "ExpMultiplier");
-    g_gald = factor(section, "GaldMultiplier");
-    g_arte = factor(section, "ArteUsageMultiplier");
+    g_exp = factor(section, TOA_S("ExpMultiplier"));
+    g_gald = factor(section, TOA_S("GaldMultiplier"));
+    g_arte = factor(section, TOA_S("ArteUsageMultiplier"));
     if (g_exp == 1 && g_gald == 1 && g_arte == 1)
         return;
     const bool win = (g_exp == 1 && g_gald == 1) || runtime.replaceFunction(kGradeAdd, &gradeAdd);
@@ -171,12 +173,13 @@ void installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::st
 
 void installNoEncounters(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
 {
-    const auto it = section.find("NoEncounters");
+    const char *key = TOA_S("NoEncounters");
+    const auto it = section.find(key);
     if (it == section.end() || it->second.empty() || it->second == "0")
         return;
     if (it->second != "1")
     {
-        std::fprintf(stderr, "[cheats] toa.ini [Cheats] NoEncounters is not 0 or 1: 0 used\n");
+        std::fprintf(stderr, "[cheats] toa.ini [Cheats] %s is not 0 or 1: 0 used\n", key);
         return;
     }
     const bool bound = runtime.replaceFunction(kSymbolContact, &symbolContact);

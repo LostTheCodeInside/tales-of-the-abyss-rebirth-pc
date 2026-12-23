@@ -16,6 +16,7 @@
 
 #include "gs_native_frame_rate.h"
 #include "live_knobs.h"
+#include "runtime/gs/gs_flip_hold.h"
 #include "runtime/gs/gs_live_backend.h"
 #include "runtime/gs/present_stats.h" // logOn(): PS2X_PRESENT_LOG
 
@@ -84,6 +85,20 @@ namespace toa::render
             const char *value = std::getenv(name);
             return (value && *value) ? std::atoi(value) : fallback;
         }
+
+        // guard-1222: 1 = a wait for our own pacing in the show queue counts as a blocked present for the present guard (interp_budget.h), as before.
+        bool presentGuardRoom()
+        {
+            static const bool on = envInt("PS2X_PRESENT_GUARD_ROOM", 0) != 0;
+            return on;
+        }
+
+        // guard2-1222: how much of a present of this thread was a wait for our own pacing (0 without the show thread).
+        struct PaceWait
+        {
+            double from = toa::render::warpShowPaceWaitMs();
+            double ms() const { return presentGuardRoom() ? 0.0 : std::max(0.0, toa::render::warpShowPaceWaitMs() - from); }
+        };
 
         double msNow()
         {
@@ -364,6 +379,7 @@ namespace toa::render
             void VSync(const toa::interp::VSyncRegs &, bool, float) override {}
         };
 
+        bool parkLagOn();
         class FrameRateBackend final : public GSRasterBackend, public GSBackendStateAccess, public GSLiveBackend
         {
         public:
@@ -774,6 +790,7 @@ namespace toa::render
                 double spaceMs = 0.0; // h1-budget: the presents' spacing (periodMs, the display's period, the guard's)
                 double winStart = -1.0, winLen = kFieldMs, candStart = -1.0, candLen = kFieldMs;
                 double nextSlot = -1.0, target = -1.0, lastPresent = -1.0;
+                double lag = 0.0; // f60-fallback-1222: the window's slots start this much after candStart (ParkLag())
                 float t = 1.0f;
                 uint64_t fields = 0;
                 std::FILE *tlog = nullptr;
@@ -1041,6 +1058,36 @@ namespace toa::render
             bool m_field30 = false, m_fieldKept = false;
             uint64_t m_fieldSpans = 0, m_fieldFrames = 0;
             double m_field60PresentEnd = -1e9, m_field60PresentMs = 0.0; // play-hang-1221: the armed 60-tick path's last present: its end, its length
+            double m_flightMs = 0.0, m_keepOff = 0.0, m_parkLag = 0.0; // f60-fallback-1222: the late-show policy's flight, window start to keep, the window's delay
+            double ParkLag();
+            void ParkLine();
+            // The moment of the game each show stands for (a vsync, or between two). It grows from show to show; after a long frame two pictures can come closer
+            // together than their window is long, and the window's nominal times then overlap the ones already shown (counted; no older picture is shown).
+            // `shownAt`: when it goes on the
+            // screen (its slot, or the call's end when that was later); the difference is how old the movement is.
+            void NoteMoment(double at, double shownAt = -1.0)
+            {
+                if (!m_fieldArmed || m_c.sim)
+                    return;
+                if (m_moment >= 0.0 && at < m_moment - 0.5)
+                    ++m_momentOverlap;
+                else if (m_moment >= 0.0 && at < m_moment + 0.5)
+                    ++m_momentSame;
+                m_moment = at;
+                ++m_moments;
+                if (m_field30 && shownAt > 0.0 && parkLagOn())
+                {
+                    m_ageSum += shownAt - at;
+                    m_ageMax = std::max(m_ageMax, shownAt - at);
+                    m_lagSum += m_c.lag;
+                    m_lagMax = std::max(m_lagMax, m_c.lag);
+                    if (++m_ageN >= 600u) // about 10 s
+                        ParkLine();
+                }
+            }
+            double m_moment = -1.0;
+            uint64_t m_moments = 0, m_momentOverlap = 0, m_momentSame = 0, m_ageN = 0;
+            double m_ageSum = 0.0, m_ageMax = 0.0, m_lagSum = 0.0, m_lagMax = 0.0;
             uint64_t m_spanFields = 0, m_spanBetweens = 0, m_spanTaken = 0; // the current span (field at 30 / not): fields, in-betweens sent / taken
             void FieldSpan(bool on);
             uint32_t m_gate[7] = {}; // nft-warp-mac: which VSync path each field took (no window, no probe, no interpolator, D2 60 path, interpolator without a frame, interpolator frame)
@@ -1072,6 +1119,8 @@ namespace toa::render
             m_interp = std::make_unique<toa::interp::Interpolator>(m_interpSink, config);
             m_fieldsSinceFrame = 1u;
             m_passStart = -1.0;
+            if (m_fieldArmed)
+                parkLagOn(); // its line
             if (m_field30)
                 FieldSpan(false);
             if (m_bp.quiet)
@@ -1173,8 +1222,10 @@ namespace toa::render
             const double cost = costFree ? 0.0 : m_warp && c.given == 0u ? m_realEma : m_passEma;
             if (m_warp && m_warpPendN >= 16u)
                 return false;
-            const double slot = std::max(c.nextSlot, now + cost);
-            const double tt = (slot - c.candStart) / c.candLen;
+            double slot = std::max(c.nextSlot, now + cost);
+            if (c.lag > 0.0 && slot < c.candStart + c.lag - 0.5 * c.spaceMs)
+                slot = c.candStart + c.lag; // the delay starts (or grew by more than half a slot)
+            const double tt = (slot - c.candStart - c.lag) / c.candLen;
             // A slot inside the window shows an in-between image at its t; the first slot past the window's end
             // belongs to the next frame's window, so the real pass after in-between images is sent but not presented.
             // PS2X_FRAME_RATE_SNAP=1 (A/B): the real image in the slot nearest the end instead.
@@ -1182,7 +1233,7 @@ namespace toa::render
             c.target = slot;
             // h1-budget: the display has this one slot in the window (a 60 frame scene on a 60 Hz panel): the real
             // image in it, no in-between pass.
-            if (!c.snap && c.given == 0u && m_budget.Capped(c.periodMs) && slot + c.spaceMs >= c.candStart + c.candLen)
+            if (!c.snap && c.given == 0u && m_budget.Capped(c.periodMs) && slot + c.spaceMs >= c.candStart + c.lag + c.candLen)
             {
                 if (tt < 1.0) // past the window's end there is no in-between image without the cap either
                     m_budget.Refused(toa::interp::PresentBudget::OneSlot);
@@ -1198,7 +1249,7 @@ namespace toa::render
                 return false;
             }
             // The real pass must still fit in the window after this one (real time only).
-            if (!costFree && slot + cost + (m_warp ? 0.0 : m_realEma) > c.candStart + c.candLen + c.spaceMs)
+            if (!costFree && slot + cost + (m_warp ? 0.0 : m_realEma) > c.candStart + c.lag + c.candLen + c.spaceMs)
             {
                 m_budget.Refused(toa::interp::PresentBudget::NoFit);
                 c.target = -1.0;
@@ -1396,9 +1447,10 @@ namespace toa::render
             const double gridGap = fifo ? 0.95 * c.spaceMs : c.spaceMs;
             const double t0 = msNow();
             m_native->Flush();
-            const bool kept = m_sink.WarpKeep(requestOf(regs, m_shotTick.load(std::memory_order_relaxed)));
+            const GSPresentationRequest keep = requestOf(regs, m_shotTick.load(std::memory_order_relaxed));
+            const bool kept = m_sink.WarpKeep(keep);
             if (m_field30)
-                m_fieldKept = kept;
+                m_fieldKept = toa::render::stretchHasPicture(m_fieldKept, kept, ps2x::fliphold::held(keep.dispfb1));
             if (!kept)
                 return false;
             const double keepMs = msNow() - t0;
@@ -1412,7 +1464,7 @@ namespace toa::render
                 if (threaded)
                 {
                     // pace-b-1220: before timing WarpShow, never a cut or a slot snapped to the real picture.
-                    if (between && !c.sim && t < 0.999f && target > 0.0 && c.spaceMs > 0.0)
+                    if (between && !c.sim && t < 0.999f && target > 0.0 && c.spaceMs > 0.0 && c.lag <= 0.0) // (a later window: posted at once, both warps right behind the flight)
                         WarpPaceBetween(target);
                     // fps-cap-1214 D1: the presenter shows it at least one present spacing after the previous show (no spacing: unlocked).
                     toa::render::warpShowGap().store(gridOn ? gridGap : -1.0, std::memory_order_relaxed);
@@ -1422,6 +1474,7 @@ namespace toa::render
                     WarpHold(target);
                 c.t = t;
                 const uint32_t skips0 = toa::render::warpShowSkips().load(std::memory_order_relaxed);
+                const PaceWait paceWait;
                 const double s0 = msNow();
                 m_sink.WarpShow(request, t);
                 if (m_fieldArmed && between && t < 1.0f)
@@ -1432,7 +1485,10 @@ namespace toa::render
                         ++m_spanTaken;
                     if (m_field30 && between && t < 1.0f && !frameShows)
                         ++m_fieldFrames;
+                    else if (m_field30 && between && t < 1.0f && c.lag > 0.0)
+                        toa::render::parkSecondShows().fetch_add(1u, std::memory_order_relaxed);
                     ++frameShows; // Count only shows the device took.
+                    NoteMoment(c.candStart - (1.0 - static_cast<double>(t)) * c.candLen, std::max(c.Now(), target)); // without the presenter's own wait
                 }
                 const double presented = msNow();
                 ++m_log.presents;
@@ -1445,15 +1501,16 @@ namespace toa::render
                     c.nextSlot = std::max(c.nextSlot, done + c.spaceMs);
                     ++c.spaced;
                 }
-                c.lastPresent = done;
+                c.lastPresent = c.lag > 0.0 ? std::max(done, target) : done; // a later window: posted ahead, on the screen until then
                 if (c.tlog && c.tlogRows < 500000u)
                 {
                     std::fprintf(c.tlog, "%llu,%.3f,%.4f,%d\n", static_cast<unsigned long long>(c.fields), done, c.t, between ? 1 : 0);
                     if (++c.tlogRows % 120u == 0u)
                         std::fflush(c.tlog);
                 }
-                const double showMs = presented - s0;
-                m_budget.Presented(between ? 0.0 : sendMs, showMs, presented, between, !c.sim);
+                const double paceMs = paceWait.ms();
+                m_budget.Presented(between ? 0.0 : sendMs, presented - s0, presented, between, !c.sim, paceMs);
+                const double showMs = std::max(0.0, presented - s0 - paceMs); // what a show costs: not the wait for its time
                 double &ema = between ? m_passEma : m_realEma;
                 const double ms = between ? showMs : sendMs + showMs;
                 ema = ema == 0.0 ? ms : ema * 0.8 + ms * 0.2;
@@ -1495,6 +1552,9 @@ namespace toa::render
                     std::fprintf(stderr, "[gs] native warp late-show policy (PS2X_FRAME_RATE_WARP_LATESKIP): off, the GPU timestamps are not on (PS2X_WARP_STAMPS=1)\n");
                 if (flightEma > 0.0)
                     cutoff = t0 + flightEma - 0.5 * c.spaceMs;
+                m_flightMs = flightEma;
+                const double off = std::clamp(t0 - c.candStart, 0.0, 8.0);
+                m_keepOff = off > m_keepOff ? off : m_keepOff + (off - m_keepOff) * 0.05;
                 ++frames;
                 seen += m_warpPendN;
                 for (uint32_t i = 0; i < m_warpPendN; ++i)
@@ -1774,6 +1834,7 @@ namespace toa::render
                 }
                 m_ffLastPresent = now;
             }
+            const PaceWait paceWait;
             const double presentStart = msNow();
             const int64_t cpuPres0 = split ? threadCpuNow() : -1;
             m_native->Flush();
@@ -1786,6 +1847,7 @@ namespace toa::render
             }
             m_flushedGif = false;
             const double presented = msNow();
+            const double paceMs = paceWait.ms();
             if (split)
             {
                 const int64_t cpuEnd = threadCpuNow();
@@ -1831,11 +1893,11 @@ namespace toa::render
                         std::fflush(c.tlog); // test runs end with a kill
                 }
             }
-            m_budget.Presented(sendMs, presented - presentStart, presented, between, !c.sim && !ff);
+            m_budget.Presented(sendMs, presented - presentStart, presented, between, !c.sim && !ff, paceMs);
             // Cost of the pass: its GIF data through the inner front end plus the present call (not the hold).
             if (sendMs >= 0.0)
             {
-                const double ms = sendMs + (presented - presentStart);
+                const double ms = sendMs + std::max(0.0, presented - presentStart - paceMs);
                 double &ema = between ? m_passEma : m_realEma;
                 ema = ema == 0.0 ? ms : ema * 0.8 + ms * 0.2;
                 if (between)
@@ -2071,12 +2133,70 @@ namespace toa::render
             return !m_realFfSkipped;
         }
 
+        // park-1222 PS2X_FIELD_60_PARK_LAG (default 1): a map that fell back to 30 ticks shows two in-betweens per game picture, at their own t. Both need the new
+        // picture finished on the GPU (about 18 ms after the vsync at Engeve on a GTX 1650), and the late-show policy leaves out the slot before that:
+        // one picture of 30 instead of two. The window starts later by just enough for that policy: the flight less half a slot, never more than one
+        // slot. It follows the GPU time slowly (at most 0.5 ms per picture, 1.5 % of its movement), so a lighter scene gets a shorter delay by itself.
+        // Only where the presents are 15 ms apart or more (60 Hz): nothing else was measured, and at 120 and 144 the window stays where it was. 0: no
+        // delay, as before.
+        bool parkLagOn()
+        {
+            static const bool on = []
+            {
+                const bool v = envInt("PS2X_FIELD_60_PARK_LAG", 1) != 0;
+                std::fprintf(stderr, "[gs] field at 30 ticks: the pictures' window %s (PS2X_FIELD_60_PARK_LAG=%d)\n",
+                             v ? "waits for the GPU time less half a slot" : "starts at the vsync", v ? 1 : 0);
+                return v;
+            }();
+            return on;
+        }
+
+        double FrameRateBackend::ParkLag()
+        {
+            const double space = m_c.spaceMs;
+            // parkon-1222: not in a stretch's first 120 fields. After a battle or a map entry the field stands at 30 for about a second and then goes to 60: the
+            // delay would slide in for nothing and end with a step of the movement. fell-1222: a fall of the guard from 60 keeps the map at 30 for seconds: at once.
+            static const bool atOnce = []
+            {
+                const char *v = std::getenv("PS2X_FIELD_60_PARK_LAG_FELL"); // =0: after 2 s then too
+                const bool on = !(v && *v == '0');
+                std::fprintf(stderr, "[gs] field at 30 ticks: after a fall of the guard from 60 the later window starts %s (PS2X_FIELD_60_PARK_LAG_FELL)\n", on ? "at once" : "after 2 s");
+                return on;
+            }();
+            const bool early = m_spanFields < 120u && !(atOnce && toa::render::fieldFellTo30().load(std::memory_order_relaxed));
+            if (!parkLagOn() || early || m_flightMs <= 0.0 || space < 15.0 || !toa::render::warpShowThreadActive().load(std::memory_order_relaxed))
+                return m_parkLag = 0.0;
+            if (m_flightMs > 0.95 * m_c.candLen && m_c.candLen > 1.5 * kFieldMs) // the GPU needs the whole picture's length: a delay of one slot shows nothing more
+                return m_parkLag = std::max(0.0, m_parkLag - 0.5);
+            const double need = std::clamp(m_keepOff + m_flightMs + 1.0 - 0.5 * space, 0.0, std::min(space, kFieldMs));
+            if (need > m_parkLag) // from 0 at the start of a span: slides in over about a second, the movement 1.5 % slower
+                m_parkLag += std::min(0.5, need - m_parkLag);
+            else if (need < m_parkLag - 2.0)
+                m_parkLag -= 0.1;
+            return m_parkLag;
+        }
+
+        void FrameRateBackend::ParkLine()
+        {
+            if (m_ageN)
+                std::fprintf(stderr, "[gs] field at 30 ticks: %llu shows, their movement %.1f ms old on average (longest %.1f); window %.1f ms after the vsync (longest %.1f), "
+                                     "flight %.1f ms, vsync to keep %.1f ms; so far %llu shows with a nominal overlap, %llu of the same moment\n",
+                             static_cast<unsigned long long>(m_ageN), m_ageSum / static_cast<double>(m_ageN), m_ageMax, m_lagSum / static_cast<double>(m_ageN), m_lagMax,
+                             m_flightMs, m_keepOff, static_cast<unsigned long long>(m_momentOverlap), static_cast<unsigned long long>(m_momentSame));
+            m_ageN = 0;
+            m_ageSum = m_ageMax = m_lagSum = m_lagMax = 0.0;
+        }
+
         void FrameRateBackend::FieldSpan(bool on)
         {
             if (m_field30 == on)
                 return;
+            if (!on)
+                ParkLine();
             m_field30 = on;
             m_fieldKept = false;
+            m_parkLag = 0.0;
+            m_c.lag = 0.0;
             if (on)
             {
                 ++m_fieldSpans;
@@ -2102,9 +2222,10 @@ namespace toa::render
                 warpShowGridPostGap().store(-1.0, std::memory_order_relaxed);
             }
             std::fprintf(stderr, "[gs] field at 30 ticks: in-betweens %s (span %llu, %llu real frames with in-betweens so far; the span before: %llu fields, "
-                                 "%llu in-betweens sent, %llu taken)\n",
+                                 "%llu in-betweens sent, %llu taken; %llu shows so far, %llu with a nominal overlap, %llu of the same moment)\n",
                          on ? "on" : "off", static_cast<unsigned long long>(m_fieldSpans), static_cast<unsigned long long>(m_fieldFrames),
-                         static_cast<unsigned long long>(m_spanFields), static_cast<unsigned long long>(m_spanBetweens), static_cast<unsigned long long>(m_spanTaken));
+                         static_cast<unsigned long long>(m_spanFields), static_cast<unsigned long long>(m_spanBetweens), static_cast<unsigned long long>(m_spanTaken),
+                         static_cast<unsigned long long>(m_moments), static_cast<unsigned long long>(m_momentOverlap), static_cast<unsigned long long>(m_momentSame));
             m_spanFields = m_spanBetweens = m_spanTaken = 0;
         }
 
@@ -2197,6 +2318,7 @@ namespace toa::render
             if (left30)
                 FieldSpan(false);
             const bool noBetween = keepOnly || battleNow || left30 || (m_fieldArmed && !m_fieldKept);
+            c.lag = m_field30 && !noBetween && !c.sim ? ParkLag() : 0.0;
             // blk60c-1220 (blk60b-1220 PC arm g): real-only frames use no present grid (D1 floor, N1 post grid). The grid has no catch-up and
             // the lock drops no real picture, so one show behind stayed behind for the whole battle (every picture ~33 ms late at random);
             // without the grid the queue drains (battle delay p50 0.2 / p99 0.4 ms at 120 and 144). The fields until the next real frame keep it.
@@ -2602,9 +2724,11 @@ namespace toa::render
                     else if (!(ff && nowMs - m_ffLastPresent < ps2x::ff::presentGapMs()))
                     {
                         m_ffLastPresent = nowMs;
+                        const PaceWait paceWait;
+                        NoteMoment(nowMs);
                         realPresent(regs);
                         m_field60PresentEnd = msNow();
-                        m_field60PresentMs = m_field60PresentEnd - nowMs;
+                        m_field60PresentMs = m_field60PresentEnd - nowMs - paceWait.ms(); // guard2-1222: pictures that wait for their time are not slow
                     }
                     ++m_fields;
                     return;
@@ -2750,6 +2874,8 @@ namespace toa::render
         if (!native)
             return native;
         std::fprintf(stderr, "[gs] native frame rate %u: in-between frames on (PS2X_FRAME_RATE)\n", nativeFrameRate());
+        std::fprintf(stderr, "[gs] native present guard: waits for our own pacing %s (PS2X_PRESENT_GUARD_ROOM)\n",
+                     presentGuardRoom() ? "count as blocked presents" : "left out");
         return std::make_unique<FrameRateBackend>(std::move(native), sink);
     }
 }

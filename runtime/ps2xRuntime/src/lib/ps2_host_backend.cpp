@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,8 @@ namespace
 {
     // Written only by hostBackendSelect and hostWindowOpen, on the main thread before any other thread starts.
     const HostBackendOps *g_host = &kHostRaylib;
+    HostCursorRule g_cursor;   // main thread
+    bool g_cursorKeep = false; // main thread; hostCursorKeep since the last tick
     [[maybe_unused]] bool g_sdl3Picked = false; // SDL3 chosen; hostWindowOpen still falls back if SDL fails
 
     void selectLine(const char *backend, const char *why)
@@ -157,7 +160,11 @@ void hostWindowOpen(const HostWindowConfig &config)
     kHostRaylib.windowOpen(config);
 }
 
-void hostWindowClose() { g_host->windowClose(); }
+void hostWindowClose()
+{
+    hostCursorRelease();
+    g_host->windowClose();
+}
 bool hostWindowReady() { return g_host->windowReady(); }
 bool hostWindowShouldClose() { return stopSignalled() || g_host->windowShouldClose(); }
 void hostWindowPollEvents() { g_host->windowPollEvents(); }
@@ -184,6 +191,32 @@ HostVec2 hostMousePosition() { return g_host->mousePosition(); }
 float hostMouseWheel() { return g_host->mouseWheel(); }
 void hostCursorEnable() { g_host->cursorEnable(); }
 void hostCursorDisable() { g_host->cursorDisable(); }
+
+void hostCursorTick(bool keepVisible)
+{
+    if (!g_host->windowReady())
+        return;
+    HostCursorFacts facts = g_host->cursorFacts();
+    facts.focused = g_host->windowFocused();
+    facts.keep = keepVisible || g_cursorKeep;
+    g_cursorKeep = false;
+    const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now().time_since_epoch())
+                                                   .count());
+    const bool was = g_cursor.hidden();
+    if (const bool hidden = g_cursor.update(now, facts); hidden != was)
+        g_host->cursorShow(!hidden);
+}
+
+void hostCursorRelease()
+{
+    if (g_cursor.hidden())
+        g_host->cursorShow(true);
+    g_cursor.reset();
+}
+
+void hostCursorKeep() { g_cursorKeep = true; }
+bool hostCursorHidden() { return g_cursor.hidden(); }
 
 void hostLegacyUploadFrame(HostLegacyTexture &tex, const uint8_t *rgba, uint32_t width, uint32_t height)
 {

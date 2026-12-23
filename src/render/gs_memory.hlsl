@@ -265,6 +265,9 @@ void cs_decode(uint3 id : SV_DispatchThreadID)
     const uint psm = pc.psm, raw = readGs(psm, pc.block, pc.bw, p.x, p.y);
     const uint ta0 = pc.flags & 0xFFu, ta1 = (pc.flags >> 8) & 0xFFu;
     const bool aem = ((pc.flags >> 16) & 1u) != 0u;
+#ifdef DEPTH_MASK // PS2X_NATIVE_DEPTH_MASK (gs_depth_mask.h): a 16-bit depth's high byte through the palette
+    const uint c = mem.Load(pc.palette + ((raw >> 8) & 0xFFu) * 4u);
+#else
     uint c = raw;
     if (psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H || psm == PSM_T4HL || psm == PSM_T4HH)
         c = mem.Load(pc.palette + (raw & 0xFFu) * 4u);
@@ -280,6 +283,7 @@ void cs_decode(uint3 id : SV_DispatchThreadID)
         c = raw | ((aem && raw == 0u ? 0u : ta0) << 24);
     else if (psm != PSM_CT32 && psm != PSM_Z32 && psm != PSM_Z24)
         c = 0xFFFF00FFu;
+#endif
     const float4 v = float4(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24) / 255.0;
     // scale-native: a texture made at the targets' scale gets each texel as scale x scale pixels (1: as before).
     const uint S = max(pc.scale, 1u);

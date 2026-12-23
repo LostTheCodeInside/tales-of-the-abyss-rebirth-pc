@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.8.0 - 2026-12-23
+
+### Added
+- Dialogue log: press SELECT (or F6) during a message or a skit to read the last 200 lines again, answers included. The scene
+  waits while you read. It is also in the camp menu under Library, Extras, Log (#11).
+- Extras in the camp menu's Library: play the skits you have already seen again, and listen to the game's own music (#11).
+- Side quests: the list in the Port panel (F1) covers 77 side quests instead of 16, part by part, with the town of the next
+  part. The List row switches between the open ones, the ones that go on later and the closed ones.
+- World map: a small "!" beside a town or dungeon you have found means a side quest is open there, an orange one that it is
+  about to close, and a white star shows where the story goes next. Both can be switched off in the F1 panel (#11).
+- 3440x1440 as its own widescreen choice (thanks to Slackjaw1431).
+- The mouse pointer hides after three seconds without movement and comes back when you move or click the mouse (#32).
+- Japanese disc: battle subtitles in romaji, autosave and Continue, side-quest markers, the dialogue log and Extras, New
+  Game+ from the start, 21:9 and 32:9, an even 60 in battles above 60 FPS, the L2 options, "No encounters" and the EXP, Gald
+  and arte usage multipliers. It runs on macOS too now (experimental).
+
+### Changed
+- 60 FPS in towns and dungeons: heavy places need much less from your PC. With a GTX 1650 at Scale 3, Engeve and the plaza of
+  Grand Chokmah now hold 60 most of the time. The game measures each place and moves part of the 3D work to the graphics
+  card where that helps.
+- A place that is still too heavy goes back to 30 after about ten seconds instead of running in slow motion, and looks
+  smoother there than before (the picture comes about 5 to 15 ms later).
+- AI textures with anisotropic filtering cost the graphics card 2 to 8 ms less per picture (GTX 1650 at 1080p).
+- The picture stays smoother while the game still prepares its sharper textures. In demanding places they take longer to
+  appear.
+- Skits fill the whole width at 21:9, 3440x1440 and 32:9 (thanks to Slackjaw1431).
+- Battle subtitles fade in and out softly and are a little smaller (#11). A caption goes after 4 seconds even when the voice
+  goes on, for example during Tear's fonic hymns (#15).
+- PCSX2 GS renderer (Windows): movies no longer show the black bars stored inside them. The ending keeps its bars (#33).
+- The AI texture cache may now take 4 GB at Scale 3 and 8 GB from Scale 4 on, if the drive has room. A size you chose stays.
+- Building on Windows: the native renderer can be built there too, with a dxc.exe of your own (thanks to Slackjaw1431).
+
+### Fixed
+- One very demanding scene could make the game slow for the rest of the session, for example the fountains of Grand Chokmah.
+- Loading a save state at 60 FPS no longer leaves the old picture on the screen for as long as you had played since saving.
+- G-Sync / FreeSync screens: the game could run up to 1.5 % too slow or too fast, seen as about 59 FPS at a set 60, and the
+  sound could break up.
+- AI textures at Scale 3: walls and floors no longer show a different part of their texture on some graphics cards, for
+  example at the inn in Daath.
+- The picture no longer flashes dark for an instant, for example on the world map after boarding the Albiore.
+- The fountains of Grand Chokmah show water again instead of white squares.
+- 60 FPS in towns and dungeons: the party stays on the lifts and cable cars of Baticul and Akzeriuth (#29), places like
+  Tataroo Valley no longer drop to 30 although the PC has power to spare, and battles no longer stop for a moment about every
+  ten seconds.
+- After an update, the first demanding place no longer stops the game for a third of a second. The first start takes about a
+  second longer instead.
+- Texture packs that store transparency from 0 to 255, or none at all, no longer look washed out or see-through (#29, thanks
+  to Slackjaw1431).
+- Battle: the thin streaks that fly off when a hit lands are drawn now.
+- Most of the small black dots along the seams of the ground above 60 FPS are gone.
+- Wide view: the logos before the opening movie and skits with several portraits keep their shape, and thin strokes of
+  letters and menu lines no longer drop out (thanks to Slackjaw1431).
+- Side-quest markers: several quests showed as open, closed or missed at the wrong time, among them the St. Binah medicine
+  shop, the Fanzine, Tear's Pendant, Jewel of Gardios and King's Portrait.
+- Characters and scenery no longer stay missing when the graphics renderer fails and the game switches to its built-in one.
+- Texture preparation stops when the drive is full instead of starting over every time, the launcher says so when it cannot
+  write to the texture folder, and the cache keeps room for what you see while playing.
+- The FPS bar shows the GPU time with 60 FPS in towns and dungeons off too.
+- Japanese disc: less CPU work everywhere, and party members no longer get stuck walking in place at 60 FPS.
+
 ## 0.7.0 - 2026-12-21
 
 ### Added

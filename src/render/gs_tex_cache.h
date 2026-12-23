@@ -71,11 +71,18 @@ namespace toa::render
         void rescan();
         // This process writes in the folder (takes the write lock when it is free; tried at most once a second).
         bool writer();
+        // The lock file could not be opened: the folder takes nothing from this process (read-only, no rights), nobody else writes there for it.
+        bool refusesWriting();
         // Closes this process's packs and drops the write lock (taken again by the next store when it is free).
         void releaseWriter();
 
         TexDiskCacheStats stats();
         uint64_t cap() const { return m_cap; }
+        // texbudget-1222: the pinned packs' share of the cap. The disc's first tier is 2.0 GB at Scale 4: under the default cap of 2 GB nothing made while
+        // playing could stay, and its textures went through the network again after every start.
+        // Over kPinnedOverPercent a start makes room, down to the share: a bake ends a few textures over it (those in work when it was reached, whole clusters).
+        static constexpr uint64_t kPinnedPercent = 70u, kPinnedOverPercent = 80u;
+        uint64_t pinnedCap() const { return m_cap / 100u * kPinnedPercent; }
         const std::filesystem::path &folder() const { return m_folder; }
 
         static constexpr uint32_t kFormat = 2u;
@@ -109,6 +116,8 @@ namespace toa::render
         bool readRecord(const Where &at, const Key &key, const uint32_t *src, std::vector<uint32_t> &out);
         Writer *writerFor(bool pin, uint32_t scale, const std::string &tag);
         void closeWriter(Writer &w);
+        bool unpinPack(size_t pack);                  // a pinned pack becomes a runtime pack (renamed)
+        void unpinOverShare();                        // pinned packs over kPinnedOverPercent: the least recently used become runtime packs, down to pinnedCap()
         void evict();                                 // past the cap: least recently used runtime packs, down to 90 % of it
         void recount();
         void drop(size_t pack);
@@ -123,6 +132,7 @@ namespace toa::render
         uint64_t m_cap;
         uint64_t m_cluster = 4096;
         bool m_opened = false;
+        bool m_lockRefused = false; // takeWriter: the lock file could not be opened
         uint32_t m_logged = 0;
         uint64_t m_idSerial = 0;
         intptr_t m_writeLock = -1;                    // writer.lock: a HANDLE (Windows) or a descriptor, -1 when not the writer

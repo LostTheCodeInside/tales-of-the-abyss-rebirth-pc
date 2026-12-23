@@ -37,6 +37,7 @@ export const RESERVED = {
   F3: 'F3 shows the frame rate',
   F4: 'F4 reloads the patch files',
   F5: 'F5 is the quick save',
+  F6: 'F6 opens the dialogue log',
   F8: 'F8 writes a test capture',
   F9: 'F9 is the quick load',
   F11: 'F11 switches full screen',

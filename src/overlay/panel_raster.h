@@ -90,7 +90,8 @@ int panelListRowsFit(const PanelModel &head, float bottom);
 // Where the rows of a model end (1080p units, before the footer): for minRowsBottom.
 float panelRowsBottom(const PanelModel &model);
 
-// true: every character of the UTF-8 text has a glyph in the panel's font and in the card's (both hold Latin-1).
+// true: every character of the UTF-8 text has a glyph in the panel's font and in the card's (both hold Latin-1; toa_jp:
+// also the characters of the Japanese side-quest names).
 bool panelCovers(const std::string &utf8);
 
 // The cutscene skip's plate (cutscene-skip-1214) at the area's bottom right, 1080p units scaled by areaHeight/1080, in

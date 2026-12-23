@@ -5,6 +5,7 @@
 #include "runtime/gs/gs_levelb.h"
 #include "runtime/gs/gs_state_padding.h"
 #include "runtime/ps2_button_icons.h"
+#include "runtime/ps2_widescreen.h"
 
 #include <algorithm>
 #include <chrono>
@@ -89,6 +90,11 @@ namespace toa::render
         constexpr uint8_t kUpPicture = 0x40u;
         // texture()'s m_textureUpWrap for a network copy (esrgan; the copy's scale alone does not tell it at Scale 2).
         constexpr uint16_t kUpAi = 0x100u;
+        constexpr uint16_t kUpFlatAlpha = 0x200u; // afsamp-1222: TexUpscaleResult::flatAlpha
+        uint32_t afCopyMode(const char *v) // PS2X_NATIVE_AF_COPY
+        {
+            return v[0] == '0' ? 0u : std::strcmp(v, "nearest") == 0 ? 2u : std::strcmp(v, "sampler") == 0 ? 3u : 1u;
+        }
         // esrgan R1: triangles of a batch measured at most (evenly spread), and the rule: median screen px per texel x Scale.
         constexpr uint32_t kUpMagTris = 64u;
         constexpr float kUpMagRule = 3.0f;
@@ -258,7 +264,7 @@ namespace toa::render
         m_mirrorVersion.fill(UINT64_MAX); // the GPU's copy unknown (a device may hold an earlier renderer's)
         // PS2X_NATIVE_AF_COPY read here too: pack replacements use it without the tex upscaler (setTexUpscale reads it again).
         if (const char *afCopy = std::getenv("PS2X_NATIVE_AF_COPY"); afCopy && *afCopy)
-            m_afCopy = afCopy[0] == '0' ? 0u : std::strcmp(afCopy, "nearest") == 0 ? 2u : 1u;
+            m_afCopy = afCopyMode(afCopy);
         // texpack-native-1208: PS2X_NATIVE_TEXTURE_PACK=<folder> (a folder holding replacements/, or SLUS-21386/replacements,
         // or the files); PS2X_NATIVE_TEXTURE_PACK_VRAM_MB (default 1024) caps the replacements' GPU memory.
         if (const char *pack = std::getenv("PS2X_NATIVE_TEXTURE_PACK"); pack && *pack && std::strcmp(pack, "0") != 0)
@@ -298,6 +304,10 @@ namespace toa::render
             const bool capOn = !(cap && *cap == '0');
             std::fprintf(stderr, "[gs] native texture pack: replacement scale cap %s\n", capOn ? (std::to_string(m_scale) + "x (the renderer's scale)").c_str()
                                                                                           : "off (PS2X_NATIVE_TEXTURE_PACK_SCALE_CAP=0: TEST)");
+            // Replacements whose alpha is made for 0..255 scaled to the GS's 0..128 (texpack::stretchedAlpha); 0 = as stored, as before.
+            const char *packAlpha = std::getenv("PS2X_NATIVE_TEXTURE_PACK_ALPHA");
+            m_packAlpha = !(packAlpha && *packAlpha == '0');
+            std::fprintf(stderr, "[gs] native texture pack: alpha %s (PS2X_NATIVE_TEXTURE_PACK_ALPHA)\n", m_packAlpha ? "from 0..255 files scaled to the game's range" : "as stored");
             if (m_pack->size())
                 m_packWorker = std::make_unique<texpack::Worker>(static_cast<size_t>(512) << 20u, maxSide, capOn ? m_scale : 15u,
                                                                  m_device.textureLevelsSupported()); // levels: the AF copy path
@@ -338,6 +348,11 @@ namespace toa::render
         if (cover && *cover && *cover != '0')
         {
             m_spriteCover = m_scale > 1u;
+            const char *sparks = std::getenv("PS2X_NATIVE_COVER_SPARKS");
+            m_coverSparks = sparks && *sparks == '1';
+            const char *wide = std::getenv("PS2X_WIDESCREEN");
+            m_coverThin = m_spriteCover && wide && ps2_widescreen::ratio(wide) > 0.0f;
+            m_ownLetters = m_spriteCover && wide && ps2_widescreen::ratio(wide) > ps2_widescreen::ratio("16:9");
             std::fprintf(stderr, "[gs] native sprite cover: %s at %ux (PS2X_NATIVE_SPRITE_COVER%s)\n", m_spriteCover ? "on" : "not used", m_scale,
                          m_spriteCover ? ", a sprite (or a flat triangle of an axis-aligned quad) draws the subpixels of the GS pixels it covers at 1x" : ": Scale 1 draws them already");
         }
@@ -345,13 +360,15 @@ namespace toa::render
 
     void GSRenderer::syncCopyLevels()
     {
+        if (m_afCopy == 3u && m_device.copySamplerTaps() < 2u)
+            m_afCopy = 1u; // no anisotropic sampler on this card: by hand
         m_afCopyOn = m_upscaler && m_afCopy != 0u && m_anisotropy > 1u && m_device.textureLevelsSupported();
         if (m_upscaler)
             m_upscaler->setLevels(m_afCopyOn);
         if (m_upscaler && m_anisotropy > 1u && !m_afCopyLogged)
         {
             m_afCopyLogged = true;
-            std::fprintf(stderr, "[gs] native anisotropic copy: %s (PS2X_NATIVE_AF_COPY%s)\n", m_afCopyOn ? (m_afCopy == 2u ? "nearest level" : "two levels blended") : "off",
+            std::fprintf(stderr, "[gs] native anisotropic copy: %s (PS2X_NATIVE_AF_COPY%s)\n", m_afCopyOn ? (m_afCopy == 2u ? "nearest level" : m_afCopy == 3u ? "the card's sampler" : "two levels blended") : "off",
                          m_afCopyOn ? ", 3D draws filter the upscaled copy through its mip levels"
                          : m_afCopy == 0u ? "=0: those draws keep the 1x texture"
                                           : ": the device has no mip levels, those draws keep the 1x texture");
@@ -360,6 +377,7 @@ namespace toa::render
 
     void GSRenderer::switchTexUpscale(TexUpscaleMode mode)
     {
+        settleMask(MaskSettings);
         if ((m_upscaler ? m_upscaler->mode() : TexUpscaleMode::Off) == mode)
             return;
         close(EndFrame);
@@ -368,6 +386,7 @@ namespace toa::render
         if (m_upscaler)
             m_upscaler->cancelAll();
         m_textures.clear();
+        m_maskSlot = {};
         m_packGpu.clear(); // the replacements go with their slots
         m_packBytesNow = 0;
         m_textureBytes = 0;
@@ -393,7 +412,7 @@ namespace toa::render
         const char *lazy = std::getenv("PS2X_NATIVE_TEX_LAZY");
         m_upLazy = !(lazy && lazy[0] == '0');
         const char *afCopy = std::getenv("PS2X_NATIVE_AF_COPY");
-        m_afCopy = !afCopy || !*afCopy ? 1u : afCopy[0] == '0' ? 0u : std::strcmp(afCopy, "nearest") == 0 ? 2u : 1u;
+        m_afCopy = !afCopy || !*afCopy ? 3u : afCopyMode(afCopy); // not set: the card's sampler
         syncCopyLevels();
         std::fprintf(stderr, "[gs] native tex upscale: %s (PS2X_NATIVE_TEX_UPSCALE%s%s), textures loaded into GS memory scaled 2x on a worker, "
                      "budget %zu MB\n", texUpscaleModeName(mode), texUpscaleHasXbrz() ? "" : "; xBRZ not built in: texels repeated",
@@ -733,7 +752,8 @@ namespace toa::render
                         packRelease(slot);
                         slot.packTag = ++m_packNextTag;
                         slot.packPath = path;
-                        if (m_packWorker->submit(texpack::Job{slot.packTag, *path, w0, h0}))
+                        const texpack::AlphaRange own = m_packAlpha ? texpack::alphaRange(m_memory, t, st.texa) : texpack::AlphaRange{};
+                        if (m_packWorker->submit(texpack::Job{slot.packTag, *path, w0, h0, own.max, own.mean}))
                             slot.packState = 1u;
                         else
                             ++m_packQueueFull; // asked again at a later hit
@@ -757,12 +777,12 @@ namespace toa::render
         std::fprintf(stderr, "[gs] native texture pack: %s %llu, %llu hashed in %llu us, %llu hits, %llu misses, %llu filtered, %llu region left out, "
                              "%llu not replaceable, %llu kept at new texels, %llu stale but CPU-written, %llu stale kept their own texels (%llu had a replacement before); %llu made, "
                              "%llu from the GPU cache, %llu failed, %llu evicted, %llu queue full, %llu fields at the upload cap; %zu MB on the GPU (peak %zu MB); worker %llu decodes, %llu cache hits, "
-                             "%llu us; %llu binds (%llu under AF through their mips); uploads %llu KB, take %llu us; per field max: hash %llu us, take %llu us, upload %llu KB\n",
+                             "%llu us, alpha scaled in %llu files, none of their own in %llu; %llu binds (%llu under AF through their mips); uploads %llu KB, take %llu us; per field max: hash %llu us, take %llu us, upload %llu KB\n",
                      final ? "end at field" : "field", u(m_field), u(m_packHashed), u(m_packHashMicros), u(m_packHits), u(m_packMisses),
                      u(m_packFiltered), u(m_packRegionSkipped), u(m_packIneligible), u(m_packKept), u(m_packStaleWritten), u(m_packStale), u(m_packStaleDropped),
                      u(m_packMade), u(m_packShared), u(m_packFailed), u(m_packEvicted), u(m_packQueueFull),
                      u(m_packFieldCapped), m_packBytesNow >> 20u, m_packBytesPeak >> 20u, u(m_packWorker->decodes()), u(m_packWorker->cacheHits()),
-                     u(m_packWorker->workMicros()), u(m_packDraws), u(m_packAfDraws), u(m_packUploadBytes >> 10u), u(m_packTakeMicros), u(m_packMaxHashUs),
+                     u(m_packWorker->workMicros()), u(m_packWorker->alphaScaled()), u(m_packWorker->noAlpha()), u(m_packDraws), u(m_packAfDraws), u(m_packUploadBytes >> 10u), u(m_packTakeMicros), u(m_packMaxHashUs),
                      u(m_packMaxTakeUs), u(static_cast<uint64_t>(m_packMaxFieldBytes) >> 10u));
     }
 
@@ -1185,7 +1205,7 @@ namespace toa::render
             slot.upscaled = std::move(texture);
             slot.upBytes = bytes;
             // bits 2-5: a scale other than 2; kUpAi: the network's
-            slot.upWrap = static_cast<uint16_t>(r.wrap | (r.scale != 2u ? (r.scale & 15u) << 2u : 0u) | (r.ai ? kUpAi : 0u));
+            slot.upWrap = static_cast<uint16_t>(r.wrap | (r.scale != 2u ? (r.scale & 15u) << 2u : 0u) | (r.ai ? kUpAi : 0u) | (r.flatAlpha ? kUpFlatAlpha : 0u));
             m_upBytes += bytes;
             m_upPeak = std::max(m_upPeak, m_upBytes);
             m_upFieldBytes += bytes;
@@ -1240,6 +1260,8 @@ namespace toa::render
             std::fprintf(stderr, "[gs] native rt scale: %llu textures made at %ux (peak %.1f MB), %llu at 1x past the %zu MB budget, %llu draws read one\n",
                          static_cast<unsigned long long>(m_scaledMade), m_scale, m_scaledPeak / 1048576.0,
                          static_cast<unsigned long long>(m_scaledFallback), kScaledBudget >> 20u, static_cast<unsigned long long>(m_scaledDraws));
+        if (m_outside)
+            std::fprintf(stderr, "[gs] native skip outside: %llu sprites outside the picture left out (PS2X_NATIVE_SKIP_OUTSIDE)\n", static_cast<unsigned long long>(m_outside));
         if (m_bloom1x)
             std::fprintf(stderr, "[gs] native bloom 1x: %llu draws read the 1x texture\n", static_cast<unsigned long long>(m_bloomDraws));
         if (m_growKeep)
@@ -1280,6 +1302,9 @@ namespace toa::render
                          u(m_upDraws), u(m_upPx), u(m_upAfDraws), u(m_upAfPx), u(m_upRegionDraws), u(m_upRegionPx), u(m_upWrapDraws), u(m_upWrapPx),
                          u(m_upHdTextDraws), u(m_upHdTextPx), u(m_upAiDraws), u(m_upAiPx), u(m_upPicXbrzDraws), u(m_upPicXbrzPx), u(m_upLazyWanted), u(m_upLazyHeld),
                          u(m_upAfCopyDraws), u(m_upAfCopyPx), u(m_upLevelsMade));
+            if (m_afCopy == 3u)
+                std::fprintf(stderr, "[gs] native anisotropic copy: the card's sampler (%ux): %llu draws (%llu px); of them %llu draws (%llu px) take their alpha from the pixel's centre\n",
+                             m_device.copySamplerTaps(), u(m_upSampDraws), u(m_upSampPx), u(m_upSampAlphaDraws), u(m_upSampAlphaPx));
         }
         if (m_hdIcons)
         {
@@ -1298,12 +1323,13 @@ namespace toa::render
                          static_cast<unsigned long long>(m_coverBands));
         if (m_spriteCover)
             std::fprintf(stderr, "[gs] native sprite cover: %llu sprites and triangles without a texture kept in one piece, %llu sprites whose extended coordinates read "
-                         "the bands' texels (nearest, 1x texture, 1 texel per pixel) too; the edge bands made %llu pieces (a sprite's are 2 triangles each, a triangle's 1)\n",
-                         static_cast<unsigned long long>(m_coverPlain), static_cast<unsigned long long>(m_coverSame), static_cast<unsigned long long>(m_coverPieces));
+                         "the bands' texels (nearest, 1x texture, 1 texel per pixel) too, %llu small added ones (spray, sparks: PS2X_NATIVE_COVER_SPARKS); the edge bands made %llu pieces (a sprite's are 2 triangles each, a triangle's 1)\n",
+                         static_cast<unsigned long long>(m_coverPlain), static_cast<unsigned long long>(m_coverSame), static_cast<unsigned long long>(m_coverSparkSprites), static_cast<unsigned long long>(m_coverPieces));
     }
 
     bool GSRenderer::begin(const GSFrameReg &frame, const GSZbufReg &zbuf, uint32_t width, uint32_t height)
     {
+        settleMask(MaskSettings);
         m_mainFrame = frame;
         m_mainZbuf = zbuf;
         m_mainWidth = width;
@@ -1343,6 +1369,17 @@ namespace toa::render
         for (const auto &t : m_targets)
             if (!t->depth && t->block == block && t->bw == bw)
                 sum += t->draws;
+        return sum;
+    }
+
+    uint64_t GSRenderer::drawsIntoNow(uint32_t block, uint32_t bw)
+    {
+        settleMask(MaskPictureEnd);
+        flush();
+        uint64_t sum = 0;
+        for (const auto &t : m_targets)
+            if (!t->depth && t->bw == bw && t->block <= block && ((block >> 5) - (t->block >> 5)) / std::max(bw, 1u) * (is16(t->psm) ? 64u : 32u) < t->height)
+                sum += t->draws; // findView's rule: the buffer starts inside it
         return sum;
     }
 
@@ -2138,11 +2175,15 @@ namespace toa::render
 
     void GSRenderer::VertexSink::spill()
     {
-        // Rare: the scope's vertices so far to host memory (read back once), the span given back unused; the next
-        // span asks for twice as much.
+        // Rare: the scope's vertices so far to host memory (read back once), the span given back unused. The device makes its
+        // next buffers larger, and later spans ask for no more than before: when every span asked for twice what had not
+        // fitted, no buffer had that much left after the first scope, so from one spill on every scope sent what was recorded
+        // and waited for the GPU (the plaza of Grand Chokmah: 9 to 11 waits a field, for the rest of the session). A device
+        // whose buffers do not grow (Direct3D 12) keeps being asked for twice as much.
         m_host.assign(m_span, m_span + m_size);
-        m_ask = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(size_t(m_ask) * 2u, m_size * 2u), size_t(1) << 20));
         m_device->endVertices(0);
+        if (!m_device->growVertices())
+            m_ask = static_cast<uint32_t>(std::min<size_t>(std::max<size_t>(size_t(m_ask) * 2u, m_size * 2u), size_t(1) << 20));
         m_span = nullptr;
         m_size = m_cap = 0;
         ++m_stats->spanSpills;
@@ -2346,6 +2387,7 @@ namespace toa::render
 
     void GSRenderer::setDrawTrace(bool on, uint64_t field)
     {
+        settleMask(MaskSettings);
         if (g_drawTrace.on && !on)
             std::fprintf(stderr, "[gs] draw-trace f%llu: end, %u draws\n", static_cast<unsigned long long>(g_drawTrace.field), g_drawTrace.index);
         if (on && !g_drawTrace.on)
@@ -2358,6 +2400,7 @@ namespace toa::render
 
     void GSRenderer::traceMark(uint64_t tick)
     {
+        settleMask(MaskSettings);
         if (g_drawTrace.on)
             std::fprintf(stderr, "[gs] draw-trace f%llu: boundary at vsync tick %llu after %u draws\n", static_cast<unsigned long long>(g_drawTrace.field),
                          static_cast<unsigned long long>(tick), g_drawTrace.index);
@@ -2656,10 +2699,23 @@ namespace toa::render
         const bool z = usesDepth(c);
         rows = std::min(rows, rowLimit(colorBlock, bw, colorPsm, false));
         const uint32_t reach = std::min<uint32_t>(c.scissor.y1 + 1u, rowLimit(colorBlock, bw, colorPsm, false));
+        // battle-hitch-1222: the draw only tests against a Z buffer that would have to be made on the pages of the picture shown (setDepthOnShown).
+        // height: the colour target's, as the Z target would be made.
+        const auto zOnShown = [&](uint32_t height)
+        {
+            constexpr uint64_t kShownFields = 8;
+            if (!m_depthOnShown || !c.zbuf.zmask || find(zBlock, bw, c.zbuf.psm, true))
+                return false;
+            const std::bitset<512> pages = GSMemory::pagesOf(c.zbuf.psm, zBlock, bw, 0, 0, bw * 64u, std::min(std::max(height, 1u), rowLimit(zBlock, bw, c.zbuf.psm, true)));
+            for (const auto &t : m_targets)
+                if (!t->depth && t->shown != 0u && t->shown + kShownFields > m_field && (t->pages & pages).any())
+                    return true;
+            return false;
+        };
         // Bound already (a draw without Z keeps whatever Z buffer is bound: it does not touch it), and no page written
-        // through GS memory since.
+        // through GS memory since. Bound without its Z buffer by the rule above: only for draws that do not write Z.
         if (m_color && m_bound.colorBlock == colorBlock && m_bound.bw == bw && m_bound.colorPsm == colorPsm &&
-            m_color->height >= m_yOffset + rows && (!z || (m_bound.z && m_bound.zBlock == zBlock && m_bound.zPsm == c.zbuf.psm)) &&
+            m_color->height >= m_yOffset + rows && (!z || (m_bound.z && (!m_bound.zSkipped || c.zbuf.zmask) && m_bound.zBlock == zBlock && m_bound.zPsm == c.zbuf.psm)) &&
             m_color->stale.none() && (!m_depth || m_depth->stale.none()))
             return true;
         const bool sameColor = m_color && m_bound.colorBlock == colorBlock && m_bound.bw == bw && m_bound.colorPsm == colorPsm;
@@ -2670,7 +2726,7 @@ namespace toa::render
             // write the same texels with it attached as with the scratch buffer, and its pending device ops (refresh)
             // go in before the scope's draws as other ops do.
             if (m_zJoin && m_scopeDefer && sameColor && z && !m_bound.z && m_yOffset == 0 && m_color->height >= rows &&
-                m_color->stale.none())
+                m_color->stale.none() && !zOnShown(m_color->height))
             {
                 Target *const color = m_color;
                 Target *depth = acquire(zBlock, bw, c.zbuf.psm, true, color->height, color);
@@ -2710,7 +2766,15 @@ namespace toa::render
         if (!color)
             return false;
         Target *depth = nullptr;
-        if (z)
+        const bool zSkipped = z && zOnShown(color->height);
+        if (zSkipped)
+        {
+            ++m_stats.inexact[DepthOnFrame];
+            if (m_depthOnShownBinds++ == 0u)
+                std::fprintf(stderr, "[gs] native depth on the shown picture: first draw without it at field %llu (frame %x, Z %x psm %x)\n",
+                             static_cast<unsigned long long>(m_field), c.frame.fbp, c.zbuf.zbp, c.zbuf.psm);
+        }
+        else if (z)
         {
             depth = acquire(zBlock, bw, c.zbuf.psm, true, color->height, color);
             if (!depth && !m_error.empty())
@@ -2725,7 +2789,7 @@ namespace toa::render
         m_color = color;
         m_depth = depth;
         m_yOffset = offset;
-        m_bound = {colorBlock, bw, zBlock, colorPsm, c.zbuf.psm, z};
+        m_bound = {colorBlock, bw, zBlock, colorPsm, c.zbuf.psm, z, zSkipped};
         m_width = color->width;
         m_height = color->height;
         zRange(depth ? depth->psm : c.zbuf.psm, m_depthScale, m_zMax);
@@ -2884,8 +2948,218 @@ namespace toa::render
         return count;
     }
 
+    // A line covers one GS pixel per step of its longer axis, from the first vertex's pixel to the second's, both drawn; a point is one pixel (as the
+    // CPU GS draws them). Here: the line one pixel wide across the shorter axis, between the two pixels' middles, and half a pixel more at both ends
+    // in the end's own colour. A GS pixel's middle is the integer position, its number the coordinate without its fraction: the fractions go at every
+    // scale, so a line covers the console's own pixels, each as large as the scale makes it.
+    void GSRenderer::submitLine(const GSPrimitiveBatch &batch)
+    {
+        const GSDrawState &st = batch.state;
+        const bool point = batch.vertexCount == 1;
+        ++(point ? m_pointsDrawn : m_linesDrawn);
+        if (m_lineLog)
+        {
+            const GSContext &c = st.context;
+            const std::array<uint64_t, 5> kind{uint64_t{st.prim.type} | uint64_t{st.prim.iip} << 8 | uint64_t{st.prim.tme} << 9 | uint64_t{st.prim.fge} << 10 | uint64_t{st.prim.aa1} << 11 |
+                                                   uint64_t{st.prim.abe} << 12 | uint64_t{st.prim.fst} << 13 | uint64_t{c.zbuf.zmask} << 14 | uint64_t{c.fba & 1u} << 15 | uint64_t{st.pabe} << 16,
+                                               c.alpha, c.test, c.frame.fbmsk, uint64_t{c.frame.psm} | uint64_t{st.prim.tme ? c.tex0.psm : uint8_t{0}} << 8 | uint64_t{st.prim.tme ? c.tex0.tfx : uint8_t{0}} << 16};
+            if (m_lineKinds.size() < 64u && std::find(m_lineKinds.begin(), m_lineKinds.end(), kind) == m_lineKinds.end())
+            {
+                m_lineKinds.push_back(kind);
+                std::fprintf(stderr, "[gs] native line kind: %s field %llu, frame %x psm %x fbmsk %08x, gouraud %d texture %d (psm %x tfx %d %s) fog %d AA1 %d, blend %d ALPHA %llx PABE %d FBA %d, TEST %llx "
+                                     "Z %x ZMSK %d, from %.1f,%.1f to %.1f,%.1f, alpha %u to %u\n",
+                             point ? "point" : "line", static_cast<unsigned long long>(m_field), c.frame.fbp, c.frame.psm, c.frame.fbmsk, st.prim.iip, st.prim.tme, c.tex0.psm, c.tex0.tfx, st.prim.fst ? "UV" : "ST",
+                             st.prim.fge, st.prim.aa1, st.prim.abe, static_cast<unsigned long long>(c.alpha), st.pabe, static_cast<int>(c.fba & 1u), static_cast<unsigned long long>(c.test), c.zbuf.zbp, c.zbuf.zmask,
+                             batch.vertices[0].x - c.xyoffset.ofx / 16.0f, batch.vertices[0].y - c.xyoffset.ofy / 16.0f, batch.vertices[point ? 0 : 1].x - c.xyoffset.ofx / 16.0f,
+                             batch.vertices[point ? 0 : 1].y - c.xyoffset.ofy / 16.0f, batch.vertices[0].a, batch.vertices[point ? 0 : 1].a);
+            }
+        }
+        GSVertex a = batch.vertices[0], b = batch.vertices[point ? 0 : 1];
+        const float ox = st.context.xyoffset.ofx / 16.0f, oy = st.context.xyoffset.ofy / 16.0f;
+        for (GSVertex *v : {&a, &b})
+        {
+            v->x = std::floor(v->x) - std::floor(ox) + ox;
+            v->y = std::floor(v->y) - std::floor(oy) + oy;
+        }
+        if (!st.prim.iip) // flat: the last vertex's colour
+        {
+            a.r = b.r;
+            a.g = b.g;
+            a.b = b.b;
+            a.a = b.a;
+        }
+        const float dx = b.x - a.x, dy = b.y - a.y, length = std::max(std::fabs(dx), std::fabs(dy));
+        const bool alongX = std::fabs(dx) >= std::fabs(dy);
+        const float ux = length > 0.0f ? 0.5f * dx / length : 0.5f, uy = length > 0.0f ? 0.5f * dy / length : 0.0f; // half a pixel along it
+        const float nx = alongX ? 0.0f : 0.5f, ny = alongX ? 0.5f : 0.0f;                                         // and across
+        GSPrimitiveBatch part = batch;
+        part.state.prim.type = GS_PRIM_TRIANGLE;
+        part.vertexCount = 3;
+        const auto quad = [&](const GSVertex &from, float fx, float fy, const GSVertex &to, float tx, float ty)
+        {
+            GSVertex p[4] = {from, from, to, to};
+            for (int i = 0; i < 4; ++i)
+            {
+                const float side = (i & 1) != 0 ? 1.0f : -1.0f;
+                p[i].x = (i < 2 ? fx : tx) + side * nx;
+                p[i].y = (i < 2 ? fy : ty) + side * ny;
+            }
+            part.vertices = {p[0], p[1], p[2]};
+            submit(part);
+            part.vertices = {p[2], p[1], p[3]};
+            submit(part);
+        };
+        m_lineQuad = true;
+        quad(a, a.x - ux, a.y - uy, a, a.x, a.y);
+        if (length > 0.0f)
+            quad(a, a.x, a.y, b, b.x, b.y);
+        const GSVertex &end = length > 0.0f ? b : a; // inside one pixel: the first vertex's values, as the CPU GS
+        quad(end, end.x, end.y, end, end.x + ux, end.y + uy);
+        m_lineQuad = false;
+    }
+
+    // The primitive's texture is the frame buffer it draws into, and each sample's texel is the pixel it writes: nearest filter, the same address, width and format, and
+    // u = x + 0.5, v = y + 0.5 all over it (flat Q). Then every scaled pixel reads itself too: the texel of (i + 0.5) / S is number i.
+    bool GSRenderer::ownPixel(const GSPrimitiveBatch &batch) const
+    {
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        if (!m_wantOwnPixel || !m_exact || !st.prim.tme || st.linearFilter || c.tex0.psm != GS_PSM_CT32 || c.frame.psm != GS_PSM_CT32 || c.tex0.tbp0 != c.frame.fbp << 5 ||
+            c.tex0.tbw != std::max<uint32_t>(c.frame.fbw, 1u) || (c.clamp & 0xAu) != 0u || c.scissor.x1 >= st.textureWidth || c.scissor.y1 >= st.textureHeight || !m_device.ownPixelSupported())
+            return false;
+        for (uint32_t i = 0; i < batch.vertexCount; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            if (!st.prim.fst && !(v.q > 0.0f && v.q == batch.vertices[0].q))
+                return false;
+            const float u = st.prim.fst ? v.u / 16.0f : v.s / v.q * st.textureWidth, w = st.prim.fst ? v.v / 16.0f : v.t / v.q * st.textureHeight;
+            if (!(std::fabs(u - (v.x - c.xyoffset.ofx / 16.0f) - 0.5f) < 0.02f && std::fabs(w - (v.y - c.xyoffset.ofy / 16.0f) - 0.5f) < 0.02f))
+                return false;
+        }
+        return true;
+    }
+
+    // Whether a plain sprite in this state leaves one value in every pixel it covers, whatever was there, and the bound targets can be cleared as a whole.
+    bool GSRenderer::fillState(const GSDrawState &st) const
+    {
+        const GSContext &c = st.context;
+        if (!m_wantFastClear || (m_scale > 1u && !m_spriteCover) || !m_exact || !m_color || !m_device.clearTargetSupported() || m_yOffset != 0u || st.prim.type != GS_PRIM_SPRITE || st.prim.tme || st.prim.abe || st.prim.fge || st.prim.aa1 ||
+            c.frame.psm != GS_PSM_CT32 || c.frame.fbmsk != 0u || (c.test & 1u) != 0u || ((c.test >> 14) & 1u) != 0u || c.scissor.x0 != 0u || c.scissor.y0 != 0u ||
+            c.scissor.x1 + 1u < m_color->width || c.scissor.y1 + 1u < m_color->height)
+            return false;
+        if (((c.test >> 16) & 1u) != 0u && ((c.test >> 17) & 3u) != 1u) // a Z test that depends on the buffer, or never passes
+            return false;
+        if (c.zbuf.zmask)
+            return true; // the colour alone
+        return m_depth && m_depth->width == m_color->width && m_depth->height == m_color->height;
+    }
+
+    void GSRenderer::fillStrip(const GSPrimitiveBatch &batch)
+    {
+        const GSVertex &a = batch.vertices[0], &b = batch.vertices[1]; // the second one's colour and Z
+        const GSContext &c = batch.state.context;
+        const float ox = c.xyoffset.ofx / 16.0f, oy = c.xyoffset.ofy / 16.0f;
+        const uint32_t color = uint32_t{b.r} | uint32_t{b.g} << 8 | uint32_t{b.b} << 16 | (uint32_t{b.a} | ((c.fba & 1u) != 0u ? 0x80u : 0u)) << 24;
+        const uint32_t z = c.zbuf.zmask ? 0u : static_cast<uint32_t>(std::min(std::floor(static_cast<float>(b.z) + 0.5f), static_cast<float>(m_zMax)));
+        const float x0 = a.x - ox, x1 = b.x - ox;
+        const bool first = m_fill.next == 0.0f;
+        m_fill.on = x0 == m_fill.next && x1 > x0 && a.y - oy <= 0.0f && b.y - oy >= static_cast<float>(m_color->height) && (first || (color == m_fill.color && z == m_fill.z));
+        m_fill.next = x1;
+        m_fill.color = color;
+        m_fill.z = z;
+    }
+
+    // The pending strips (their vertices are gone already) as clears, after what is drawn there so far.
+    void GSRenderer::fillClear()
+    {
+        close(EndTarget);
+        const auto clear = [&](Target &t, uint32_t value)
+        {
+            if (!m_device.clearTarget(*t.texture, value))
+                m_error = m_device.error();
+            t.dirty |= t.pages;
+            t.used = m_field;
+            ++t.version;
+        };
+        clear(*m_color, m_fill.color);
+        if (!m_state.context.zbuf.zmask)
+            clear(*m_depth, m_fill.z);
+        if (!m_fillLogged)
+            std::fprintf(stderr, "[gs] native fast clear: first at field %llu (frame %x, colour %08x, Z %x, PS2X_NATIVE_FAST_CLEAR)\n", static_cast<unsigned long long>(m_field),
+                         m_state.context.frame.fbp, m_fill.color, m_fill.z);
+        m_fillLogged = true;
+        ++m_stats.draws;
+        ++m_color->draws; // drawsIntoNow: the shown buffer is being drawn into again (a held flip must not show the cleared one)
+    }
+
+    // Whether the pass is on the way: `batch` is the next one on the list and held back (the whole mask drawn with the last one).
+    bool GSRenderer::holdMask(const GSPrimitiveBatch &batch)
+    {
+        if (m_mask.holding())
+        {
+            if (m_mask.sprite(batch))
+            {
+                if (m_mask.done())
+                    drawMask();
+                return true;
+            }
+            releaseMask(MaskOtherDraw); // then `batch`, as ever
+        }
+        if (batch.state.context.frame.fbmsk != 0x00FFFFFFu || !DepthMaskList::startState(batch.state))
+            return false;
+        chooseMode();
+        // The frame buffer on the depth buffer's pages: the pass would read what it writes.
+        const uint32_t apart = (batch.state.context.zbuf.zbp - batch.state.context.frame.fbp) & 511u;
+        if (!m_mirror || !m_device.depthMaskSupported() || onTextureDecoded || g_drawTrace.on || (m_scale > 1u && !m_spriteCover) || apart < DepthMaskList::kTiles || apart > 512u - DepthMaskList::kTiles / 2u)
+        {
+            if ((m_maskEndsLogged & 1u << MaskMode) == 0u)
+                std::fprintf(stderr, "[gs] native depth mask: not with these settings (exact %d, GS memory on the GPU %d, its shader %d, edge rule %d, frame %x, Z %x)\n", m_exact ? 1 : 0, m_mirror ? 1 : 0, m_device.depthMaskSupported() ? 1 : 0,
+                             m_spriteCover ? 1 : 0, batch.state.context.frame.fbp, batch.state.context.zbuf.zbp);
+            m_maskEndsLogged |= 1u << MaskMode;
+            return false;
+        }
+        return m_mask.sprite(batch);
+    }
+
+    void GSRenderer::drawMask()
+    {
+        const GSPrimitiveBatch whole = DepthMaskList::whole(m_mask.first());
+        m_mask.drop();
+        m_maskBusy = m_maskWhole = true;
+        flush();
+        m_haveState = false; // two masks in a row are two draws, each with its own texture
+        submit(whole);
+        flush();
+        m_haveState = false;
+        m_maskBusy = m_maskWhole = false;
+        ++m_maskUsed;
+        if (!m_maskLogged)
+            std::fprintf(stderr, "[gs] native depth mask: first used at field %llu (frame %x, Z %x, PS2X_NATIVE_DEPTH_MASK)\n", static_cast<unsigned long long>(m_field),
+                         whole.state.context.frame.fbp, whole.state.context.zbuf.zbp);
+        m_maskLogged = true;
+    }
+
+    void GSRenderer::releaseMask(MaskEnd why)
+    {
+        static constexpr const char *kWhy[MaskEndCount] = {"another draw", "another palette", "another order", "a level B draw", "a transfer", "a read", "the end of the picture", "a reset or a loaded state",
+                                                           "a settings change", "the mode"};
+        const GSPrimitiveBatch first = m_mask.first();
+        const uint32_t held = m_mask.held();
+        m_mask.drop();
+        ++m_maskFell;
+        if ((m_maskEndsLogged & 1u << why) == 0u)
+            std::fprintf(stderr, "[gs] native depth mask: %u calls drawn as they came at field %llu, after them: %s\n", held, static_cast<unsigned long long>(m_field), kWhy[why]);
+        m_maskEndsLogged |= 1u << why;
+        m_maskBusy = true;
+        DepthMaskList::replay(
+            first, held, [&](const GSPrimitiveBatch &b) { submit(b); }, [&] { textureFlush(); }, [&](const GSTex0Reg &tex0, const GSTexClutReg &texclut) { loadClut(tex0, texclut); });
+        m_maskBusy = false;
+    }
+
     void GSRenderer::submit(const GSPrimitiveBatch &batch)
     {
+        if (m_wantDepthMask && !m_maskBusy && holdMask(batch))
+            return;
         ++m_stats.batches;
         const GSDrawState &st = batch.state;
         const GSContext &c = st.context;
@@ -2894,7 +3168,11 @@ namespace toa::render
                                st.prim.type == GS_PRIM_TRIFAN) && batch.vertexCount == 3;
         if (!sprite && !triangle)
         {
-            ++m_stats.unsupported;
+            const bool line = (st.prim.type == GS_PRIM_LINE || st.prim.type == GS_PRIM_LINESTRIP) && batch.vertexCount == 2;
+            if (m_lines && (line || (st.prim.type == GS_PRIM_POINT && batch.vertexCount == 1)))
+                submitLine(batch);
+            else
+                ++m_stats.unsupported;
             return;
         }
         if (m_haveMain && c.frame.fbp != m_mainFrame.fbp)
@@ -2928,7 +3206,8 @@ namespace toa::render
         // A draw that reads its own colour target (an effect pass, a primitive at a time) goes on in the same draw
         // while the texels this primitive reads are the texture's: inside its copied area, not drawn since, and nothing
         // written through GS memory since (n4-b; the GS reads its memory as it is: those texels are what it reads).
-        const bool keep = same && shape == m_bloomShape &&
+        const bool own = st.prim.tme && ownPixel(batch);
+        const bool keep = same && shape == m_bloomShape && own == m_own &&
                           (!m_feedback || (m_feedbackRuns && m_feedbackColor && m_texture && m_writeEpoch == m_feedbackEpoch && feedbackClean(batch, sprite)));
         if (!keep)
         {
@@ -2953,14 +3232,34 @@ namespace toa::render
             m_haveState = false;
             if (!bind(st, rows))
                 return;
-            prepareTexture(st);
+            m_own = own;
+            m_fill = {};
+            m_fill.on = sprite && fillState(st);
+            if (own)
+            {
+                // The pixel itself is the texel: nothing goes back into GS memory, no texture, no copy.
+                m_feedback = m_feedbackColor = false;
+                m_source = {};
+                m_moreCount = 0;
+                m_lastKey.clear(); // as texture() starts: nothing of the texture before stays
+                m_textureScale = 1u;
+                m_textureFromTarget = false;
+                m_textureUp = nullptr;
+                m_textureUpWrap = 0u;
+                m_texturePlace = 0u;
+                if (!m_ownLogged)
+                    std::fprintf(stderr, "[gs] native own pixel: first draw at field %llu (frame %x, PS2X_NATIVE_OWN_PIXEL)\n", static_cast<unsigned long long>(m_field), c.frame.fbp);
+                m_ownLogged = true;
+            }
+            else if (!m_maskWhole) // the mask's texture makes its own preparations
+                prepareTexture(st);
             std::memcpy(&m_state, &st, sizeof(GSDrawState));
             gsZeroStatePadding(m_state); // for the comparison above
             m_haveState = true;
             m_clutVersion = m_memory.clutVersion();
             m_bloomKey = bloomKey;
             m_bloomShape = shape;
-            m_texture = st.prim.tme ? texture(st) : nullptr;
+            m_texture = st.prim.tme && !own ? (m_maskWhole ? depthMaskTexture(st) : texture(st)) : nullptr;
             notePicture(st, m_texture);
             m_textureKeptScale = m_textureScale;
             m_textureKeptFromTarget = m_textureFromTarget;
@@ -2970,7 +3269,7 @@ namespace toa::render
             m_feedbackDrawn[0] = m_feedbackDrawn[1] = INT32_MAX;
             m_feedbackDrawn[2] = m_feedbackDrawn[3] = INT32_MIN;
             m_feedbackEpoch = m_writeEpoch;
-            if (st.prim.tme && !m_texture)
+            if (st.prim.tme && !m_texture && !own)
                 return;
             if (!again.empty() && !m_feedback && m_grewBlock == m_color->block && m_grewHeight == againRow && m_color->height > againRow &&
                 m_yOffset == 0u)
@@ -3007,6 +3306,15 @@ namespace toa::render
             box[2] = std::max(box[2], static_cast<int32_t>(std::ceil(x)));
             box[3] = std::max(box[3], static_cast<int32_t>(std::ceil(y)));
         }
+        // gsload-1223: a sprite that goes on in the same draw and lies wholly outside the scissor, a pixel or more away from it, draws nothing:
+        // no vertices, no cover pieces. The fountains of Grand Chokmah's plaza: 1936 of 3200 water sprites a picture (map 582).
+        if (sprite && keep && m_skipOutside && !m_feedbackColor && !own && !m_fill.on &&
+            (box[2] < static_cast<int32_t>(c.scissor.x0) || box[0] > static_cast<int32_t>(c.scissor.x1) + 1 ||
+             box[3] < static_cast<int32_t>(c.scissor.y0 + m_yOffset) || box[1] > static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1))
+        {
+            ++m_outside;
+            return;
+        }
         if (m_picTex && m_texture == m_picTex && (sprite || triangle))
         {
             // esrgan: a sprite or a triangle of the picture-shaped texture (half of a quad spans the quad), as the GS got it.
@@ -3020,6 +3328,10 @@ namespace toa::render
             }
             markPicture(r[0], r[1], r[2], r[3]);
         }
+        if (m_fill.on)
+            fillStrip(batch);
+        if (own && m_ownPrims.size() < 5u)
+            m_ownPrims.push_back({batch.vertices[0], batch.vertices[1], batch.vertices[batch.vertexCount == 3u ? 2 : 1]});
         m_box[0] = std::min(m_box[0], box[0]);
         m_box[1] = std::min(m_box[1], box[1]);
         m_box[2] = std::max(m_box[2], box[2]);
@@ -3081,6 +3393,40 @@ namespace toa::render
         // pixel). Sprites and covered triangles alike.
         const bool hdIconArt = st.prim.tme && m_textureKeptUp && (m_textureKeptUpWrap & kUpHdIcon) != 0u && m_textureKeptScale <= 1u &&
                                (c.clamp & 3u) != 3u && ((c.clamp >> 2) & 3u) != 3u;
+        // The wide view draws the game's 2D narrower (src/widescreen.h), so a stroke of a pixel or two (the spokes of the camp
+        // menu's charts) can end between two pixel centres. The GS draws nothing there, and neither would the covered shape: its
+        // left and right edge move to the same place. And where it holds one centre, the covered shape shows the one texel under it
+        // over its whole width: of a stroke with notches at its side only the notches (a dotted line at 43:18). Such a stroke keeps
+        // its own edges and shows at its own width: any that holds no centre, and a see-through picture less than 1.5 pixels wide.
+        // Upright ones only (taller than a pixel), in the game's 512 pixel wide picture; without the wide view never.
+        const auto thinStroke = [&](float a, float b)
+        {
+            return m_coverThin && c.frame.fbw == 8u && a != b && box[3] - box[1] > 1 &&
+                   (std::ceil(a - ox) == std::ceil(b - ox) || (st.prim.tme && st.prim.abe && std::fabs(a - b) < 1.5f));
+        };
+        // Past 16:9 a letter is so narrow that a GS pixel is as wide as its strokes: moved to whole GS pixels, its edges cut off
+        // an upright at the side or doubled it ("h" looked like "n"). Letters keep their own edges there. A letter: a piece of
+        // at most 24 x 24 texels out of a sheet (T4 with alpha, clamped; the font's are 23 x 23, the numbers' 8 to 12 x 16).
+        // The panels and frames of the menus are T4 too, but larger or repeating: they stay covered, or their seams would show.
+        const auto letter = [&]()
+        {
+            if (!m_ownLetters || !st.prim.tme || hdIconArt || c.frame.fbw != 8u || !c.tex0.tcc || (c.clamp & 15u) != 5u ||
+                (c.tex0.psm != GS_PSM_T4 && c.tex0.psm != GS_PSM_T4HL && c.tex0.psm != GS_PSM_T4HH) ||
+                !(st.prim.abe || ((c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u)))
+                return false;
+            const float w = static_cast<float>(1u << c.tex0.tw), h = static_cast<float>(1u << c.tex0.th);
+            float lo[2] = {1.0e9f, 1.0e9f}, hi[2] = {-1.0e9f, -1.0e9f};
+            for (int i = 0; i < batch.vertexCount; ++i)
+            {
+                const GSVertex &v = batch.vertices[i];
+                if (!st.prim.fst && v.q == 0.0f)
+                    return false;
+                const float at[2] = {st.prim.fst ? v.u / 16.0f : v.s / v.q * w, st.prim.fst ? v.v / 16.0f : v.t / v.q * h};
+                for (int k = 0; k < 2; ++k)
+                    lo[k] = std::min(lo[k], at[k]), hi[k] = std::max(hi[k], at[k]);
+            }
+            return hi[0] - lo[0] < 24.5f && hi[1] - lo[1] < 24.5f;
+        };
         if (sprite)
         {
             // Two triangles; a sprite takes Z, colour and fog of its second vertex. Its texture coordinates go linearly
@@ -3108,7 +3454,7 @@ namespace toa::render
             float band[2][6][2]; // sprite cover: per axis the pieces' edges (position, coordinate), low to high
             int bands[2] = {0, 0};
             bool covered = false;
-            if (m_spriteCover)
+            if (m_spriteCover && !thinStroke(v0.x, v1.x) && !letter())
             {
                 if (!st.prim.fst && (v0.q == 0.0f || v1.q == 0.0f))
                     ++m_coverLeft; // S / Q, T / Q not known at the corners
@@ -3204,23 +3550,38 @@ namespace toa::render
             }
             if (sameTexels)
                 ++m_coverSame;
-            if (covered && st.prim.tme && !sameTexels && bands[0] >= 2 && bands[1] >= 2 && oneColour)
+            // Spray and sparks: small filtered sprites whose light is added to the picture, behind what is nearer (Z tested, not
+            // written). A fountain of Grand Chokmah has 3,200 of them a picture, 5 to 15 pixels wide: nine pieces each were 43 % of
+            // the picture's vertices. In one piece they draw the same subpixels; the outermost ones read up to 8 texels further, past
+            // the picture's rim (with REPEAT the opposite one): not seen where the rim is dark, so for tests only.
+            const bool spark = m_coverSparks && covered && !sameTexels && bands[0] >= 2 && bands[1] >= 2 && oneColour && st.prim.tme && !st.prim.fst && st.linearFilter && !hdIconArt && !m_textureKeptFromTarget &&
+                               st.prim.abe && (c.alpha & 0xFFu) == 0x48u && c.zbuf.zmask && ((c.test >> 16) & 1u) != 0u && ((c.test >> 17) & 3u) >= 2u &&
+                               std::fabs(v0.x - v1.x) <= 16.0f && std::fabs(v0.y - v1.y) <= 16.0f;
+            if (spark)
+                ++m_coverSparkSprites;
+            if (covered && st.prim.tme && !sameTexels && !spark && bands[0] >= 2 && bands[1] >= 2 && oneColour)
             {
-                uint32_t pieces = 0;
+                // Every corner is v0 with an x, s, y, t of its own: the rest of the vertex once, then the pieces in one go.
+                const uint32_t pieces = static_cast<uint32_t>((bands[0] - 1) * (bands[1] - 1));
+                const GSVertex &cv = st.prim.iip ? v0 : last;
+                const float z = static_cast<float>(v0.z), r = cv.r, g = cv.g, b = cv.b, a = cv.a, q = st.prim.fst ? 1.0f : v0.q, fog = v0.fog;
+                GpuVertex *o = nullptr;
+                if (toScope)
+                    o = m_pendingVertices.append(6u * pieces);
+                else
+                {
+                    m_vertices.resize(m_vertices.size() + 6u * pieces);
+                    o = m_vertices.data() + m_vertices.size() - 6u * pieces;
+                }
                 for (int i = 0; i + 1 < bands[0]; ++i)
                     for (int j = 0; j + 1 < bands[1]; ++j)
                     {
-                        const float q[4][4] = {{band[0][i][0], band[0][i][1], band[1][j][0], band[1][j][1]},
-                                               {band[0][i + 1][0], band[0][i + 1][1], band[1][j][0], band[1][j][1]},
-                                               {band[0][i + 1][0], band[0][i + 1][1], band[1][j + 1][0], band[1][j + 1][1]},
-                                               {band[0][i][0], band[0][i][1], band[1][j + 1][0], band[1][j + 1][1]}};
-                        add(v0, last, q[0]);
-                        add(v0, last, q[1]);
-                        add(v0, last, q[2]);
-                        add(v0, last, q[0]);
-                        add(v0, last, q[2]);
-                        add(v0, last, q[3]);
-                        ++pieces;
+                        static constexpr uint8_t cx[6] = {0, 1, 1, 0, 1, 0}, cy[6] = {0, 0, 1, 0, 1, 1};
+                        for (int k = 0; k < 6; ++k, ++o)
+                        {
+                            const float *px = band[0][i + cx[k]], *py = band[1][j + cy[k]];
+                            *o = GpuVertex{px[0], py[0], z, r, g, b, a, px[1], py[1], q, fog};
+                        }
                     }
                 ++m_coverBands;
                 m_coverPieces += pieces;
@@ -3245,7 +3606,7 @@ namespace toa::render
             float piece[384][4]; // sprite cover with edge bands: x, s, y, t of the pieces' triangles (3 vertices each)
             int pieceVertices = 0;
             bool covered = false;
-            if (m_spriteCover)
+            if (m_spriteCover && !m_lineQuad)
             {
                 // A triangle with its legs on the axes (its vertices on two x and two y values: half of a quad, as full-screen
                 // passes draw them) and flat (Z, fog, Q and with Gouraud the colour the same at the three) goes like a sprite: each
@@ -3255,7 +3616,8 @@ namespace toa::render
                 const auto two = [](float a, float b, float c) { return (a == b) + (b == c) + (a == c) == 1; };
                 const auto colour = [](const GSVertex &a, const GSVertex &b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
                 if (two(p0.x, p1.x, p2.x) && two(p0.y, p1.y, p2.y) && p0.z == p1.z && p1.z == p2.z && p0.fog == p1.fog && p1.fog == p2.fog &&
-                    (st.prim.fst || (p0.q == p1.q && p1.q == p2.q && p0.q != 0.0f)) && (!st.prim.iip || (colour(p0, p1) && colour(p1, p2))))
+                    (st.prim.fst || (p0.q == p1.q && p1.q == p2.q && p0.q != 0.0f)) && (!st.prim.iip || (colour(p0, p1) && colour(p1, p2))) &&
+                    !thinStroke(p0.x, p0.x == p1.x ? p2.x : p1.x) && !letter())
                 {
                     const GSVertex *p[3] = {&p0, &p1, &p2};
                     double x[3], y[3], s[3], t[3];
@@ -3722,7 +4084,8 @@ namespace toa::render
                                             return false;
                                     return true;
                                 }();
-        if (known && sameParts && found->second.version != version && upHashable && found->second.upHash != 0u)
+        // Not a slot decoded ahead for a load since (decodeAhead): its image holds that load's texels already, not the ones upHash is of.
+        if (known && sameParts && found->second.version != version && upHashable && found->second.upHash != 0u && found->second.aheadVersion == 0u)
         {
             upHash = upPagesHash(m_memory.data(), pages);
             if (upHash == found->second.upHash)
@@ -3962,6 +4325,74 @@ namespace toa::render
         return texture;
     }
 
+    // The mask (512 x 448, a texel per pixel) made on the GPU from its copy of GS memory, where texture() decodes the pass's tiles: each
+    // pixel's own depth, its high byte through the palette.
+    const Texture *GSRenderer::depthMaskTexture(const GSDrawState &st)
+    {
+        ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        const GSTex0Reg &t = st.context.tex0;
+        m_feedback = m_feedbackColor = false; // begun only with the depth buffer off the frame buffer's pages, and ZMSK on
+        m_source = {};
+        m_moreCount = 0;
+        m_lastKey.clear(); // as texture() starts
+        m_textureScale = 1u;
+        m_textureFromTarget = true;
+        m_textureUp = nullptr;
+        m_textureUpWrap = 0u;
+        m_texturePlace = 0u;
+        // What was drawn on the depth buffer's pages goes into GS memory first, each target whole (prepareTexture).
+        const std::bitset<512> pages = GSMemory::pagesOf(st.context.zbuf.psm, t.tbp0, DepthMaskList::kColumns, 0, 0, DepthMaskList::kWidth, DepthMaskList::kHeight);
+        std::bitset<512> wanted = pages;
+        for (const auto &target : m_targets)
+            if ((target->dirty & pages).any())
+                wanted |= target->dirty;
+        m_syncReason = "the depth mask";
+        syncPages(wanted, FetchTexture, false);
+        Texture *texture = nullptr;
+        if (!m_maskSlot.texture)
+        {
+            m_maskSlot.texture = m_device.createTexture(DepthMaskList::kWidth, DepthMaskList::kHeight, nullptr, true);
+            m_maskSlot.storage = true;
+            m_maskSlot.bytes = static_cast<size_t>(DepthMaskList::kWidth) * DepthMaskList::kHeight * 4u;
+            m_textureBytes += m_maskSlot.bytes;
+            texture = m_maskSlot.texture.get();
+            if (!texture)
+                m_error = m_device.error();
+        }
+        else
+            texture = refillTexture(m_maskSlot, true);
+        if (!texture)
+            return nullptr;
+        closeUnless(EndDecode, nullptr); // not a texture the kept draws read (refillTexture)
+        if (!uploadMirror(pages))
+            return nullptr;
+        Timer gpuTimer{m_stats.mirrorMicros};
+        std::array<uint32_t, 256> palette{};
+        for (uint32_t i = 0; i < 256u; ++i)
+            palette[i] = m_memory.clutEntry(st.texa, i, t);
+        const GsMemoryRange range{kGsMemoryPalette, sizeof(palette), palette.data()};
+        GsMemoryOp op;
+        op.kind = GsMemoryOp::Decode;
+        op.image = texture;
+        GsMemoryConstants &k = op.constants;
+        k.block = t.tbp0;
+        k.bw = DepthMaskList::kColumns;
+        k.psm = st.context.zbuf.psm;
+        k.flags = kGsMemoryDepthMask;
+        k.height = DepthMaskList::kHeight;
+        k.size[0] = DepthMaskList::kWidth;
+        k.size[1] = DepthMaskList::kHeight;
+        if (!m_device.gsMemoryWrite(&range, 1) || !m_device.gsMemoryOp(op))
+        {
+            m_error = m_device.error();
+            return nullptr;
+        }
+        ++m_stats.gpuDecodes;
+        m_stats.decodeTexels += static_cast<uint64_t>(k.size[0]) * k.size[1];
+        ++m_stats.textures;
+        return texture;
+    }
+
     const GSRenderer::PagesMemo &GSRenderer::pagesMemo(uint8_t psm, uint32_t tbp0, uint32_t tbw, uint32_t w, uint32_t h)
     {
         const uint64_t tag = static_cast<uint64_t>(psm) | static_cast<uint64_t>(tbp0 & 0x3FFFu) << 8 | static_cast<uint64_t>(tbw & 0x3Fu) << 22 |
@@ -4035,6 +4466,12 @@ namespace toa::render
 
     void GSRenderer::textureFlush()
     {
+        if (m_mask.holding() && !m_maskBusy)
+        {
+            if (m_mask.flush())
+                return;
+            releaseMask(MaskOtherOrder);
+        }
         flush();
         m_haveState = false;
         m_feedback = false;
@@ -4042,6 +4479,7 @@ namespace toa::render
 
     void GSRenderer::clear(const GSContext &context, uint32_t rgba)
     {
+        settleMask(MaskOtherDraw);
         GSPrimitiveBatch b{};
         b.state.context = context;
         b.state.context.zbuf.zmask = true;
@@ -4068,6 +4506,12 @@ namespace toa::render
     void GSRenderer::loadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
     {
         ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderTexture); // R0d
+        if (m_mask.holding() && !m_maskBusy)
+        {
+            if (m_mask.clut(tex0, texclut))
+                return; // the same palette from the same memory again
+            releaseMask(MaskOtherPalette);
+        }
         if (tex0.cld != 0 && isIndexedPsm(tex0.psm))
         {
             // The CLUT's source in GS memory: 16 x 16 (or 8 x 2) entries at CBP, or one CSM2 row at (COU * 16, COV).
@@ -4108,6 +4552,7 @@ namespace toa::render
 
     void GSRenderer::beginTransfer(const GSTransferCommand &command)
     {
+        settleMask(MaskTransfer);
         const GSBitBltBuf &b = command.bitbltbuf;
         const GSTrxPos &p = command.trxpos;
         const GSTrxReg &r = command.trxreg;
@@ -4129,6 +4574,7 @@ namespace toa::render
 
     void GSRenderer::upload(const uint8_t *data, size_t bytes)
     {
+        settleMask(MaskTransfer);
         // Draws between the pieces of a transfer may have drawn there again (and refreshed the pages).
         if (m_transferPages.any())
             writePages(m_transferPages);
@@ -4141,6 +4587,7 @@ namespace toa::render
 
     void GSRenderer::writeVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
     {
+        settleMask(MaskTransfer);
         writePages(GSMemory::pagesOf(psm, block, bw, x, y, 1, 1));
         m_memory.write(psm, block, bw, x, y, value);
         m_stats.memoryWrites = m_memory.writes();
@@ -4149,6 +4596,7 @@ namespace toa::render
 
     bool GSRenderer::localToHost(const GSTransferCommand &command, std::vector<uint8_t> &out)
     {
+        settleMask(MaskRead);
         out.clear();
         const GSBitBltBuf &b = command.bitbltbuf;
         const GSTrxPos &p = command.trxpos;
@@ -4204,6 +4652,7 @@ namespace toa::render
 
     bool GSRenderer::readVram(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t &value)
     {
+        settleMask(MaskRead);
         m_syncReason = "a VRAM read";
         syncPages(GSMemory::pagesOf(psm, block, bw, x, y, 1, 1));
         value = m_memory.read(psm, block, bw, x, y);
@@ -4220,6 +4669,7 @@ namespace toa::render
 
     bool GSRenderer::syncAll()
     {
+        settleMask(MaskRead);
         m_syncReason = "a read of all of GS memory";
         syncPages(std::bitset<512>{}.set());
         return m_error.empty();
@@ -4227,6 +4677,7 @@ namespace toa::render
 
     bool GSRenderer::rescue()
     {
+        settleMask(MaskReset);
         if (!m_device.error().empty())
             return false;
         const std::string why = std::move(m_error);
@@ -4240,6 +4691,7 @@ namespace toa::render
 
     void GSRenderer::reset(bool fetchFirst)
     {
+        settleMask(MaskReset);
         close(EndFrame);
         // GSMemory has all of GS memory again first (its new contents usually follow: GSMemory::load makes every page
         // newer than the GPU's copy). Not when the caller loads all of GSMemory next: that read-back is wasted.
@@ -4258,6 +4710,7 @@ namespace toa::render
         m_targets.clear();
         m_heights.clear();
         m_textures.clear();
+        m_maskSlot = {};
         m_packGpu.clear(); // the replacements go with their slots
         m_packBytesNow = 0;
         m_textureBytes = 0;
@@ -4276,6 +4729,7 @@ namespace toa::render
 
     bool GSRenderer::end()
     {
+        settleMask(MaskPictureEnd);
         ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
         close(EndFrame);
         m_haveState = false;
@@ -4285,6 +4739,7 @@ namespace toa::render
     bool GSRenderer::readFrame(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, std::vector<uint32_t> &pixels, uint32_t &width,
                                uint32_t &height)
     {
+        settleMask(MaskPictureEnd);
         bw = std::max<uint32_t>(bw, 1u);
         uint32_t offset = 0;
         Target *t = findView(block, bw, targetFormat(psm), false, offset);
@@ -4325,6 +4780,7 @@ namespace toa::render
             return false;
         }
         t->used = m_field;
+        t->shown = m_field + 1u;
         width = t->width;
         height = t->height - offset;
         pixels.resize(m_frameBytes.size() / 4);
@@ -4335,6 +4791,7 @@ namespace toa::render
     bool GSRenderer::frameTarget(uint32_t block, uint32_t bw, uint8_t psm, uint32_t rows, Texture *&texture, uint32_t &originRows,
                                  uint32_t &width, uint32_t &height)
     {
+        settleMask(MaskPictureEnd);
         bw = std::max<uint32_t>(bw, 1u);
         uint32_t offset = 0;
         m_frameMiss = "no view";
@@ -4364,6 +4821,7 @@ namespace toa::render
                          reloaded ? ", pages reloaded from GS memory" : "", static_cast<unsigned long long>(m_field));
         }
         t->used = m_field;
+        t->shown = m_field + 1u;
         texture = t->texture.get();
         originRows = offset * m_scale;
         width = t->width;
@@ -4373,6 +4831,7 @@ namespace toa::render
 
     void GSRenderer::trim()
     {
+        settleMask(MaskPictureEnd);
         ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderScope); // R0d
         ++m_field;
         close(EndOther);
@@ -4401,6 +4860,16 @@ namespace toa::render
                              static_cast<unsigned long long>(m_field), static_cast<unsigned long long>(mb), static_cast<unsigned long long>(m_vramPeakMB));
         }
         m_packCappedNow = false;
+        if (m_field % 300u == 0u && (m_maskUsed != m_maskUsedSaid || m_maskFell != m_maskFellSaid))
+        {
+            std::fprintf(stderr, "[gs] native depth mask: field %llu, in the last 300 fields %llu drawn as one sprite, %llu drawn as they came\n", static_cast<unsigned long long>(m_field),
+                         static_cast<unsigned long long>(m_maskUsed - m_maskUsedSaid), static_cast<unsigned long long>(m_maskFell - m_maskFellSaid));
+            m_maskUsedSaid = m_maskUsed;
+            m_maskFellSaid = m_maskFell;
+        }
+        if (m_lineLog && m_field % 300u == 0u)
+            std::fprintf(stderr, "[gs] native lines: field %llu, %llu lines and %llu points so far\n", static_cast<unsigned long long>(m_field),
+                         static_cast<unsigned long long>(m_linesDrawn), static_cast<unsigned long long>(m_pointsDrawn));
         if (m_pack && m_field % 300u == 0u) // the game is often killed, not closed: a cumulative line every 300 fields
             packLine(false);
         // Places not filled for kUpMotionFields fields are forgotten (an animated one is marked again if it changes again).
@@ -4469,11 +4938,114 @@ namespace toa::render
         const size_t count = direct ? m_pendingVertices.size() - m_batchStart : m_vertices.size();
         if (count == 0)
             return;
+        if (m_fill.on && m_fill.next >= static_cast<float>(m_color->width))
+        {
+            // Dropped first: ending the scope comes back here.
+            m_fill.on = false;
+            if (direct)
+                m_pendingVertices.shrink(m_batchStart);
+            else
+                m_vertices.clear();
+            m_perspective = false;
+            m_box[0] = m_box[1] = INT32_MAX;
+            m_box[2] = m_box[3] = INT32_MIN;
+            fillClear();
+            return;
+        }
+        m_fill.on = false;
         Draw d;
         d.vertices = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
         d.vertexCount = static_cast<uint32_t>(count);
         m_batchKept = false;
+        m_ownIssue = m_own;
+        if (m_own)
+        {
+            // The same rectangle twice in a row (one sprite or its two triangles): once, and the shader goes over the pixel twice.
+            const size_t half = m_ownPrims.size() / 2u;
+            const auto same = [&](size_t i)
+            {
+                for (int k = 0; k < 3; ++k)
+                {
+                    const GSVertex &a = m_ownPrims[i][k], &b = m_ownPrims[half + i][k];
+                    if (a.x != b.x || a.y != b.y || a.z != b.z || a.r != b.r || a.g != b.g || a.b != b.b || a.a != b.a || a.fog != b.fog) // the texel is the pixel: S, T, Q do not matter
+                        return false;
+                }
+                return true;
+            };
+            // A triangle's corner between its legs on the axes; -1: none.
+            const auto corner = [&](const std::array<GSVertex, 3> &t)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    const GSVertex &a = t[i], &b = t[(i + 1) % 3], &e = t[(i + 2) % 3];
+                    if ((a.x == b.x && a.y == e.y) || (a.y == b.y && a.x == e.x))
+                        return i;
+                }
+                return -1;
+            };
+            bool twice = false;
+            if (m_state.prim.type == GS_PRIM_SPRITE)
+                twice = m_ownPrims.size() == 2u && same(0);
+            else if (m_ownPrims.size() == 4u && same(0) && same(1))
+            {
+                const std::array<GSVertex, 3> &s = m_ownPrims[0], &t = m_ownPrims[1];
+                const int i = corner(s), j = corner(t);
+                // Two halves of one rectangle: the corners lie opposite each other, and each is where the other triangle's legs end.
+                if (i >= 0 && j >= 0 && s[i].x != t[j].x && s[i].y != t[j].y)
+                {
+                    const auto box = [](const std::array<GSVertex, 3> &v)
+                    { return std::array<float, 4>{std::min({v[0].x, v[1].x, v[2].x}), std::min({v[0].y, v[1].y, v[2].y}), std::max({v[0].x, v[1].x, v[2].x}), std::max({v[0].y, v[1].y, v[2].y})}; };
+                    twice = box(s) == box(t);
+                }
+            }
+            if (twice && count % 2u == 0u)
+            {
+                d.vertexCount = static_cast<uint32_t>(count / 2u);
+                d.constants.exactFlags = 1u << 8;
+                // One colour, Z and fog: the rectangle itself. As two triangles in pieces (sprite cover) a few pixels on the diagonal come twice above 1x and got too bright.
+                const GSVertex &v = m_ownPrims[0][0];
+                bool plain = true;
+                for (size_t i = 0; i < half; ++i)
+                    for (const GSVertex &w : m_ownPrims[i])
+                        plain = plain && w.r == v.r && w.g == v.g && w.b == v.b && w.a == v.a && w.z == v.z && w.fog == v.fog;
+                if (plain)
+                {
+                    const GSContext &c = m_state.context;
+                    float x0 = v.x, y0 = v.y, x1 = v.x, y1 = v.y;
+                    for (const GSVertex &w : m_ownPrims[0])
+                    {
+                        x0 = std::min(x0, w.x);
+                        y0 = std::min(y0, w.y);
+                        x1 = std::max(x1, w.x);
+                        y1 = std::max(y1, w.y);
+                    }
+                    const float ox = c.xyoffset.ofx / 16.0f, oy = c.xyoffset.ofy / 16.0f - static_cast<float>(m_yOffset);
+                    // Sprite cover: whole GS pixels, those whose sample (the integer position) lies in it.
+                    const auto edge = [&](float e) { return m_spriteCover ? std::ceil(e) - 0.5f : e; };
+                    const float x[2] = {edge(x0 - ox), edge(x1 - ox)}, y[2] = {edge(y0 - oy), edge(y1 - oy)};
+                    for (int i = 0; i < 6; ++i)
+                    {
+                        static const uint8_t corners[6] = {0, 1, 2, 2, 1, 3};
+                        GpuVertex &o = m_ownRect[static_cast<size_t>(i)];
+                        o = GpuVertex{};
+                        o.x = x[corners[i] & 1u];
+                        o.y = y[corners[i] >> 1u];
+                        o.z = static_cast<float>(v.z);
+                        o.r = v.r;
+                        o.g = v.g;
+                        o.b = v.b;
+                        o.a = v.a;
+                        o.q = 1.0f;
+                        o.fog = v.fog;
+                    }
+                    d.vertices = m_ownRect.data();
+                    d.vertexCount = 6u;
+                }
+            }
+            m_ownPrims.clear();
+        }
         issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, m_perspective, d, m_textureKeptUp, m_textureKeptUpWrap, m_textureKeptPlace);
+        m_ownIssue = false;
         m_perspective = false;
         if (direct)
         {
@@ -4494,7 +5066,8 @@ namespace toa::render
                            const Texture *up, uint16_t upWrap, uint64_t place)
     {
         const GSContext &c = st.context;
-        if ((st.prim.tme && !texture) || !open())
+        const bool own = m_ownIssue;
+        if ((st.prim.tme && !texture && !own) || !open())
             return;
         if (place && st.prim.tme)
             noteMag(st, d, place); // esrgan R1
@@ -4644,7 +5217,9 @@ namespace toa::render
                 }
             }
         }
-        if (st.prim.tme)
+        if (own)
+            flags |= DrawFlag::Tme | (c.tex0.tcc ? DrawFlag::Tcc : 0u) | (static_cast<uint32_t>(c.tex0.tfx & 3u) << DrawFlag::TfxShift);
+        else if (st.prim.tme)
         {
             d.texture = texture;
             if (!d.texture)
@@ -4679,7 +5254,26 @@ namespace toa::render
                     const uint32_t taps = !packLevels ? m_anisotropy : m_packAfMips ? 1u : std::max(2u, m_anisotropy / std::max(texScale, 1u));
                     flags |= (taps << DrawFlag::AnisoShift) | (c.tex0.tcc && (tested || blended) ? DrawFlag::AnisoAlpha : 0u);
                     if (afCopyDraw)
+                    {
                         flags |= DrawFlag::AnisoCopy | (m_afCopy == 2u || packLevels ? DrawFlag::AnisoNearest : 0u);
+                        if (m_afCopy == 3u && !packLevels)
+                        {
+                            // Where the alpha decides what is seen and is not the same everywhere (cut-outs), the hand-made taps are weighted by it. The
+                            // sampler's are not: the colour under a transparent texel counts at a far edge, as on the GS itself. Network copies have the
+                            // neighbours' colours there (esrganFill), xBRZ copies the game's own. The shader reads the alpha at the pixel's centre, by a read of its own.
+                            const uint64_t px = bx0 < bx1 && by0 < by1 ? static_cast<uint64_t>(bx1 - bx0) * static_cast<uint64_t>(by1 - by0) : 0u;
+                            if ((upWrap & kUpFlatAlpha) != 0u)
+                                flags &= ~static_cast<uint32_t>(DrawFlag::AnisoAlpha);
+                            if ((flags & DrawFlag::AnisoAlpha) != 0u)
+                            {
+                                ++m_upSampAlphaDraws;
+                                m_upSampAlphaPx += px;
+                            }
+                            flags |= DrawFlag::AnisoSampler;
+                            ++m_upSampDraws;
+                            m_upSampPx += px;
+                        }
+                    }
                     m_packAfDraws += packLevels ? 1u : 0u;
                     ++m_anisoDraws;
                 }
@@ -4727,11 +5321,12 @@ namespace toa::render
         {
             // The shader does the alpha test, DATE, the Z test and write, blending, FBA and FBMSK per pixel.
             d.pipeline.exact = true;
+            d.pipeline.own = own;
             k.flags = flags;
             k.alpha = static_cast<uint32_t>(c.alpha & 0xFFu) | (static_cast<uint32_t>((c.alpha >> 32) & 0xFFu) << 8);
             k.test = static_cast<uint32_t>(c.test & 0x7FFFFu);
             k.fbmsk = c.frame.fbmsk;
-            k.exactFlags = (st.prim.abe ? ExactFlag::Abe : 0u) | (st.pabe ? ExactFlag::Pabe : 0u) |
+            k.exactFlags = (own ? k.exactFlags & 0x300u : 0u) | (st.prim.abe ? ExactFlag::Abe : 0u) | (st.pabe ? ExactFlag::Pabe : 0u) |
                            ((st.colclamp & 1u) ? ExactFlag::ColClamp : 0u) | (c.zbuf.zmask ? ExactFlag::Zmsk : 0u) |
                            (c.frame.psm == GS_PSM_CT24 ? ExactFlag::Ct24 : 0u);
             emit(d);
@@ -4856,8 +5451,9 @@ namespace toa::render
     }
 
     void GSRenderer::submitVu1(const uint8_t *vuMemory, uint32_t top, uint32_t itop, uint32_t kind, const GSPrimitiveBatch &batch,
-                               bool snap, bool secondPass)
+                               bool secondPass)
     {
+        settleMask(MaskLevelB);
         const GSDrawState &st = batch.state;
         const GSContext &c = st.context;
         if (m_haveMain && c.frame.fbp != m_mainFrame.fbp)
@@ -4886,7 +5482,7 @@ namespace toa::render
         d.vu = vu.get();
         d.vertexCount = itop;
         d.constants.vuTop = top;
-        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (snap ? 0x100u : 0u) | (secondPass ? 0x200u : 0u);
+        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (secondPass ? 0x200u : 0u);
         d.constants.gsOffset[0] = c.xyoffset.ofx / 16.0f;
         d.constants.gsOffset[1] = c.xyoffset.ofy / 16.0f - static_cast<float>(m_yOffset);
         m_vuBuffers.push_back(std::move(vu));
@@ -4910,6 +5506,7 @@ namespace toa::render
         // The frame's GPU ring: chunks of 256 windows of 1024 qwords (4 MB, one VU buffer each, kept in m_vuBuffers so
         // it goes with the frame's other level B buffers once the GPU is done with them).
         constexpr uint32_t kLbWindows = 256u, kLbGroup = 128u;
+        static_assert(kLbWindows * 0x4000u == toa_lbgpu::kBufferBytes, "the buffers made ahead of level B's use");
         struct LbRing
         {
             const void *owner = nullptr;
@@ -4922,6 +5519,7 @@ namespace toa::render
 
     uint32_t GSRenderer::lbgpuDraw(const uint32_t *seqs, uint32_t count, uint32_t kind, const GSPrimitiveBatch &batch, bool secondPass)
     {
+        settleMask(MaskLevelB);
         using namespace toa_lbgpu;
         count = std::min(count, kLbGroup);
         if (count == 0u || !g_runs)
@@ -5005,8 +5603,7 @@ namespace toa::render
         Draw d;
         d.pipeline.vu1 = true;
         d.vu = &buffer;
-        const bool snap = m_scale == 1u; // as render_proto's default
-        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (snap ? 0x100u : 0u) | (secondPass ? 0x200u : 0u);
+        d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (secondPass ? 0x200u : 0u);
         if (drawn == 1u)
         {
             d.vertexCount = table[0][1];

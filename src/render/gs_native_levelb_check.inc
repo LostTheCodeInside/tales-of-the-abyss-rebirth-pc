@@ -1,5 +1,6 @@
 // Level B debug check (default off): PS2X_LEVELB_GPU_CHECK=1 checks each level B span's CPU triangles against vs_vu1's
-// strip computed on the CPU from the ring copy (the shader's formulas, positions snapped to 1/16 pixel as at 1x). Per
+// strip computed on the CPU from the ring copy (in floats, floored to 1/16 pixel: the shader's X, Y, Z are the VU's own bits,
+// vu1_position.hlsli, so a vertex near a grid line may be a step off here). Per
 // kind: strip triangles, CPU triangles, matched (in order), CPU-only (level B would not draw them), strip-only (level B
 // would draw them, the CPU program did not), their 1x areas, and attribute differences of the matched ones. Included
 // inside NativeBackend (private section).

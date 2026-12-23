@@ -143,6 +143,24 @@ namespace toa::render
 #endif
         }
 
+        // Can a file be made in the folder? Empty: yes, else the reason. An empty file only: a full drive has its own answer later (why=drive-full).
+        std::string folderRefuses(const std::string &cache)
+        {
+#if defined(_WIN32)
+            const fs::path probe = fs::path(cache) / ("prebake-probe-" + std::to_string(GetCurrentProcessId()));
+#else
+            const fs::path probe = fs::path(cache) / ("prebake-probe-" + std::to_string(::getpid()));
+#endif
+            errno = 0;
+            const bool made = std::ofstream(probe, std::ios::binary).is_open();
+            const int reason = errno;
+            std::error_code ignored;
+            fs::remove(probe, ignored);
+            if (made || reason == ENOSPC)
+                return {};
+            return reason ? std::strerror(reason) : "no file can be made there";
+        }
+
         // One bake per cache folder: a named mutex (Windows) or a lock on <cache>/prebake.lock; dropped with the process.
         class InstanceLock
         {
@@ -524,6 +542,13 @@ namespace toa::render
             std::fprintf(stderr, "[prebake] cannot make %s: %s\n", o.cache.c_str(), error.message().c_str());
             return PrebakeError;
         }
+        // Before the lock: without write access the lock file cannot be made either, which read as "another bake is running".
+        if (const std::string why = folderRefuses(o.cache); !why.empty())
+        {
+            line("prebake end result=error why=cache-folder");
+            std::fprintf(stderr, "[prebake] cannot write in %s: %s\n", o.cache.c_str(), why.c_str());
+            return PrebakeError;
+        }
         const InstanceLock instance(o.cache);
         if (!instance.held())
         {
@@ -613,6 +638,7 @@ namespace toa::render
         int result = PrebakeDone;
         uint64_t total[3] = {}, done[3] = {}, totalTexels[3] = {}, doneTexels[3] = {}; // [tier]: 1, 2
         const uint64_t tier2Cap = o.capBytes / 100u * kTier2Percent;
+        bool driveFull = false; // a write failed while this process holds the folder
         const auto percent = [&] {
             const uint64_t all = totalTexels[1] + totalTexels[2];
             return all ? static_cast<int>((doneTexels[1] + doneTexels[2]) * 100u / all) : 100;
@@ -623,13 +649,22 @@ namespace toa::render
             if (o.background)
             {
                 bool waited = false;
+                int refused = 0; // the folder takes nothing from this process, tries in a row
                 while (!g_userStop)
                 {
                     const char *hold = holdReason();
                     if (hold)
                         disk.releaseWriter(); // the game writes the runtime packs meanwhile (one writer per folder)
                     else if (!disk.writer())
+                    {
                         hold = "paused-game"; // another process writes in this folder: wait for it, as for a game
+                        refused = disk.refusesWriting() ? refused + 1 : 0;
+                        if (refused >= 10) // about 5 s: nobody will let it go
+                        {
+                            driveFull = true;
+                            break;
+                        }
+                    }
                     if (!hold)
                         break;
                     if (net)
@@ -640,6 +675,11 @@ namespace toa::render
                     g_progress.setState(hold);
                     waited = true;
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                }
+                if (driveFull)
+                {
+                    result = PrebakeError;
+                    break;
                 }
                 if (waited)
                     disk.rescan();
@@ -679,7 +719,7 @@ namespace toa::render
                             return true;
                         ++total[tier];
                         totalTexels[tier] += static_cast<uint64_t>(w) * h;
-                        if (tier == 1 ? disk.pinned(hash, w, h, S) : disk.has(hash, w, h, S))
+                        if (disk.has(hash, w, h, S))
                         {
                             ++done[tier];
                             doneTexels[tier] += static_cast<uint64_t>(w) * h;
@@ -739,6 +779,7 @@ namespace toa::render
             auto lastLine = std::chrono::steady_clock::now() - std::chrono::seconds(1);
             std::vector<uint32_t> x4, out;
             bool full1 = false;
+            driveFull = false;
             for (int tier = 1; tier <= 2 && !broke && result == PrebakeDone; ++tier)
             {
                 std::vector<std::string> cvms;
@@ -757,11 +798,11 @@ namespace toa::render
                         if (!inScope(t, w, h))
                             return true;
                         const uint64_t hash = texContentHash(t.texels);
-                        if (!baked.insert(keyOf(hash, w, h)).second || (tier == 1 ? disk.pinned(hash, w, h, S) : disk.has(hash, w, h, S)))
+                        if (!baked.insert(keyOf(hash, w, h)).second || disk.has(hash, w, h, S))
                             return true;
                         const uint64_t bytes = static_cast<uint64_t>(w) * h * (S * S + 1u) * 4u + 64u; // the record: 1x + copy + header
                         const TexDiskCacheStats now = disk.stats();
-                        if (tier == 1 ? now.pinnedBytes + bytes > o.capBytes : now.bytes + bytes > tier2Cap)
+                        if (tier == 1 ? now.pinnedBytes + bytes > disk.pinnedCap() : now.bytes + bytes > tier2Cap)
                         {
                             full1 = tier == 1;
                             result = PrebakeCapReached;
@@ -803,7 +844,11 @@ namespace toa::render
                         if (!stored)
                         {
                             ++failed; // a write failure (counted by the cache): left for a later run
-                            return true;
+                            if (!disk.writer() && !disk.refusesWriting())
+                                return true; // another process writes here now
+                            driveFull = true; // nothing can be kept any more: the rest would be work for nothing
+                            result = PrebakeError;
+                            return false;
                         }
                         ++done[tier];
                         doneTexels[tier] += static_cast<uint64_t>(w) * h;
@@ -845,8 +890,9 @@ namespace toa::render
             break;
         }
         const TexDiskCacheStats st = disk.stats();
+        const char *endWhy = result == PrebakeError && driveFull ? " why=drive-full" : "";
         const char *name = result == PrebakeDone ? "done" : result == PrebakeCapReached ? "cap" : result == PrebakeStopped ? "stopped" : "error";
-        line("prebake end result=%s done=%llu total=%llu texels=%llu totalTexels=%llu bytes=%llu done2=%llu total2=%llu bytes2=%llu failed=%llu seconds=%.1f", name,
+        line("prebake end result=%s%s done=%llu total=%llu texels=%llu totalTexels=%llu bytes=%llu done2=%llu total2=%llu bytes2=%llu failed=%llu seconds=%.1f", name, endWhy,
              static_cast<ull>(done[1]), static_cast<ull>(total[1]), static_cast<ull>(doneTexels[1]), static_cast<ull>(totalTexels[1]),
              static_cast<ull>(st.pinnedBytes), static_cast<ull>(done[2]), static_cast<ull>(total[2]), static_cast<ull>(st.bytes - st.pinnedBytes),
              static_cast<ull>(failed), seconds());

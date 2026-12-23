@@ -43,6 +43,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h> // _NSGetExecutablePath
 #endif
 
 namespace toa::field60::learn
@@ -297,10 +299,11 @@ inline double ratioFor(const State &s, int c, uint32_t map)
 // class's ratio (by kFallWeight; an early fall-back, 3+ frames, by half as much) and the map's own in that class (its first
 // fall-back sets it half way from 1, an early one a quarter; later ones move it by the same weights), each step capped
 // (l28: kMapStepMax / kClassStepMax). A lower reading is a load that dropped, not news: good windows lower ratios.
-inline double learnFall(State &s, int c, uint32_t map, double observed, bool early)
+// mapOnly (slowwarm-1222, a fall-back in the warm-up): the class's ratio stays, the first seconds of one map say nothing about the others.
+inline double learnFall(State &s, int c, uint32_t map, double observed, bool early, bool mapOnly = false)
 {
     const double w = early ? kEarlyFallWeight : kFallWeight, o = clampRatio(observed);
-    if (o > s.ratio[c])
+    if (!mapOnly && o > s.ratio[c])
         s.ratio[c] = clampRatio(s.ratio[c] + std::min(kClassStepMax, w * (o - s.ratio[c])));
     ++s.falls[c];
     State::MapInfo &m = s.maps[map];
@@ -454,6 +457,14 @@ inline uint64_t exeIdentity()
         return 0u;
     buf.resize(n);
     const std::filesystem::path exe(buf);
+#elif defined(__APPLE__)
+    // tat302-1222: no /proc there. The identity was always 0, so a map kept at 30 stayed kept over every update; a file from then names exe 0 and starts again.
+    uint32_t n = 0u;
+    _NSGetExecutablePath(nullptr, &n); // the size it needs, the end included
+    std::string buf(n, '\0');
+    if (n == 0u || _NSGetExecutablePath(buf.data(), &n) != 0)
+        return 0u;
+    const std::filesystem::path exe(buf.c_str());
 #else
     const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
     if (ec)

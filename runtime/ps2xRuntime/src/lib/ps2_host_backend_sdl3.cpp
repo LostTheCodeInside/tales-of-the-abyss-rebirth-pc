@@ -123,6 +123,7 @@ namespace
     HostVec2 g_mousePosition{};
     HostVec2 g_mouseDelta{};
     HostVec2 g_wheel{};
+    bool g_mouseActive = false; // a movement or a mouse button since the last sdlCursorFacts
     uint64_t g_lastPump = 0u; // SDL_GetTicksNS of the last pump
     float g_frameTime = 0.0f;
 
@@ -164,6 +165,7 @@ namespace
         for (auto &button : g_mousePressed)
             button.store(0u, std::memory_order_relaxed);
         g_mousePosition = g_mouseDelta = g_wheel = {};
+        g_mouseActive = false;
     }
 
     bool sdlWindowOpen(const HostWindowConfig &config)
@@ -298,6 +300,8 @@ namespace
             }
             case SDL_EVENT_MOUSE_MOTION:
                 g_mousePosition = toPixels(event.motion.x, event.motion.y);
+                if (event.motion.xrel != 0.0f || event.motion.yrel != 0.0f)
+                    g_mouseActive = true;
                 if (uiMouse)
                     break;
                 g_mouseDelta.x += event.motion.xrel;
@@ -306,6 +310,7 @@ namespace
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
             case SDL_EVENT_MOUSE_BUTTON_UP:
             {
+                g_mouseActive = true;
                 const int index = buttonIndex(event.button.button);
                 if (index < 0)
                     break;
@@ -512,6 +517,24 @@ namespace
             SDL_SetWindowRelativeMouseMode(g_window, true);
     }
 
+    HostCursorFacts sdlCursorFacts()
+    {
+        HostCursorFacts facts;
+        facts.active = g_mouseActive;
+        g_mouseActive = false;
+        facts.over = g_window && SDL_GetMouseFocus() == g_window;
+        facts.captured = g_window && SDL_GetWindowRelativeMouseMode(g_window);
+        return facts;
+    }
+
+    void sdlCursorShow(bool shown)
+    {
+        if (shown)
+            SDL_ShowCursor();
+        else
+            SDL_HideCursor();
+    }
+
     // The legacy present needs raylib's OpenGL window. Under SDL3 the frame, the rectangles and the texts are the ImGui
     // layer's when the game registered one (ps2_host_ui.h; the native renderer draws them on its present). Otherwise,
     // and for the read-back image, it draws nothing and says so once; the end of the frame still pumps the events, as
@@ -598,6 +621,8 @@ const HostBackendOps kHostSdl3 = {
     sdlMouseWheel,
     sdlCursorEnable,
     sdlCursorDisable,
+    sdlCursorFacts,
+    sdlCursorShow,
     sdlLegacyUploadFrame,
     sdlLegacyUnloadTexture,
     sdlLegacyBeginFrame,
