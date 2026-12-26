@@ -2,19 +2,29 @@
   "$schema": "https://recomp.fyi/schema/v1.json",
   "game": "Tales of the Abyss",
   "wikidata": "Q82050",
+  "project": "Tales of the Abyss: Rebirth PC",
   "system": "PS2",
   "type": "recomp",
   "status": "released",
-  "targets": ["Windows"],
+  "targets": ["Windows", "Linux", "macOS"],
   "toolchain": "PS2Recomp",
   "approach": "The game's program is statically recompiled to C++ and runs natively, with no emulator core and no BIOS.",
-  "original": {
-    "region": "USA",
-    "revision": "1.00",
-    "serial": "SLUS-21386"
-  },
+  "original": [
+    {
+      "region": "USA",
+      "revision": "1.00",
+      "serial": "SLUS-21386"
+    },
+    {
+      "region": "Japan",
+      "serial": "SLPS-25586"
+    }
+  ],
   "maintainers": [
     {"name": "LostTheCodeInside", "link": "https://github.com/LostTheCodeInside"}
   ],
-  "notes": "Windows build released. Bring your own disc; the launcher checks it and sets the game up."
+  "launchers": [
+    {"path": "recomplauncher.json"}
+  ],
+  "notes": "Bring your own disc, USA or Japanese (experimental); the launcher checks it and sets the game up. Higher resolutions, widescreen, 60 FPS in towns and dungeons (experimental), AI or PCSX2-format textures, autosave, save states, a side quest list with map markers, a dialogue log and battle subtitles."
 }
