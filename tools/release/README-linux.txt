@@ -19,7 +19,7 @@ To play
 
 Experimental: so far tested only in software rendering, not yet on Linux graphics cards or with sound.
 Not on Linux: AI texture upscaling (xBRZ and Hybrid work), the PCSX2 renderer and the built-in updater. To update,
-download the new archive and copy toa.ini and your savedata folder into the new folder.
+download the new archive and copy toa.ini, your savedata folder and, once you have it, achievements.json into the new folder.
 
 In the game, F1 (or SELECT + START held for a second) opens the settings. Widescreen: Settings > Screen in the
 launcher.

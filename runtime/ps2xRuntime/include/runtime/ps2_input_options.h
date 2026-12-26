@@ -38,4 +38,21 @@ namespace ps2_host_input
     // game gets then), so a filter sees every poll. nullptr = none.
     using ButtonFilter = uint16_t (*)(uint16_t buttons);
     void setButtonFilter(ButtonFilter filter);
+
+    // The settings panel's Controls page (controls-panel-1226). All of it on the window thread, between two sample()s.
+    // Player 1's whole [Pad1] section from now on, as at a start with that section in the file (a missing key = not set).
+    void setPlayerOneSettings(const std::vector<std::pair<std::string, std::string>> &settings);
+    // The keys that are down (or were tapped since the last frame), by the names of the bindings ("Return", "K").
+    [[nodiscard]] std::vector<std::string> heldKeys();
+    // What is held on a controller, by the names of the bindings ("FaceSouth", "-LeftY", "+LeftTrigger").
+    [[nodiscard]] std::vector<std::string> heldPadElements(int device);
+    struct ConnectedPad
+    {
+        int device = 0; // SDL-<device>
+        std::string name;
+    };
+    [[nodiscard]] std::vector<ConnectedPad> connectedPads();
+    [[nodiscard]] bool windowFocused();
+    // The fast-forward key's name as set; a binding that takes the key turns fast-forward's key off.
+    [[nodiscard]] std::string fastForwardKeyName();
 }

@@ -135,3 +135,18 @@ src/extras_page.h 00801000 pad up mask
 src/extras_page.h 00404000 pad down mask
 src/render/gs_depth_mask.h 00FFFFFF frame mask: colour kept, alpha written
 src/render/gs_renderer.cpp 00FFFFFF frame mask: colour kept, alpha written
+runtime/ps2xRuntime/include/ps2_host_backend.h 01000000 HostColor flag bit: any colour (hostRgb)
+runtime/ps2xRuntime/include/ps2_host_backend.h 00FFFFFF HostColor colour mask 0xRRGGBB
+src/render/vk/vk_device.cpp 009203FF mask of draw flags (addlean-1225)
+src/battle_subs.cpp AT2000 bytes below the stack pointer for our strings, no offset into an object
+src/sq_map_marks.cpp AT2000 bytes below the stack pointer for our copy, no offset into an object
+src/l2_switch.cpp AT2000 bytes of stack left for the game's own calls, no offset into an object
+src/title_menu.cpp AT2000 a bit of our menu's state word
+src/extras_page.h AT2000 the pad's bit for right
+src/vu1_native.cpp AT* offsets into the VU1 program and its memory, which are the same in both releases
+src/ee_native.cpp GPFFFFAB20 the heap check: on the Japanese disc it finds no list there and leaves the call to the game's own code
+src/ee_native.cpp GPFFFFAB24 as GPFFFFAB20
+src/ee_native.cpp GPFFFFAB28 as GPFFFFAB20
+src/ee_native.cpp GPFFFFAB2C as GPFFFFAB20
+src/achievements.cpp 01FFFFFF 32 MB RAM mask
+src/achievements.cpp 00100000 lowest address of a program, the same in both releases

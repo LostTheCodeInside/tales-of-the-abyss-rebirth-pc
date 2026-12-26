@@ -85,6 +85,7 @@ namespace toa::render
 
     struct TexUpscaleJob
     {
+        bool known = false; // is it one of gs_tex_title.h? (asked once per content, whatever the class rules say)
         std::vector<uint64_t> key; // the renderer's cache key of the texture
         uint64_t tag = 0;          // which cached texture (made again under the same key: another tag)
         uint64_t version = 0;      // its GS memory write count when the pages were copied
@@ -110,6 +111,8 @@ namespace toa::render
         uint8_t scale = 2; // texels per 1x texel: 2, or the store's scale for a network copy
         bool ai = false;      // a network copy
         bool upgrade = false; // a network copy that replaces the copy handed over before for this version
+        bool library = false; // known: the title screen's library, not its logo
+        uint8_t known = 0;    // the answer to TexUpscaleJob::known. 1: not one of them, 2: its copy, 3: it is, the copy comes later (or never)
         std::shared_ptr<const std::vector<uint32_t>> texels; // scale width x scale height RGBA8; null: not scaled (failed)
         // PS2X_NATIVE_AF_COPY (setLevels): the copy's mip levels 1.. after level 0 (`texels`), each max(1, w >> i) x
         // max(1, h >> i) of level 0's size, one after another; null: level 0 only.
@@ -185,12 +188,21 @@ namespace toa::render
             size_t bytes = 0;
         };
 
-        struct AiJob // a texture for the network thread (esrgan's class, after a miss in memory and on disk)
+        struct AiTarget // a renderer's slot that asked for a network copy
         {
             std::vector<uint64_t> key;
-            uint64_t tag = 0, version = 0, hash = 0;
-            uint32_t width = 0, height = 0;
+            uint64_t tag = 0, version = 0;
             uint8_t wrap = 0;
+        };
+        struct AiJob // a texture for the network thread (esrgan's class, after a miss in memory and on disk)
+        {
+            // Who gets the copy, the newest last. net-hold-1223: a texture loaded again while it waits is one job, not one more (the slot it was asked for
+            // before is often gone); the oldest go past kMaxAiTargets.
+            std::vector<AiTarget> to;
+            uint64_t hash = 0;
+            uint32_t width = 0, height = 0;
+            bool world = false; // the world map's ground (gs_tex_world.h): hash is worldMapKey's, so every `to` has the same wrap
+            bool title = false; // the title screen's (gs_tex_title.h), likewise: titleKey
             std::vector<uint32_t> texels;
             std::chrono::steady_clock::time_point asked{}; // texbudget-1222: how long the scene shows it without the network's copy
         };
@@ -206,7 +218,10 @@ namespace toa::render
         void runAi();
         void serveUrgent(std::unique_lock<std::mutex> &lock);
         bool netScale(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &x4, bool urgent);
-        bool aiScaled(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out, float &ms);
+        // `border`: a world map texture (gs_tex_world.h)
+        bool aiScaled(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out, float &ms, const EsrganBorder *border = nullptr, bool strong = true);
+        // A network copy made before (`hash`: its key's): memory, then the disk cache; null: none.
+        std::shared_ptr<const std::vector<uint32_t>> fromCaches(uint64_t hash, uint32_t width, uint32_t height, const std::vector<uint32_t> &texels, bool &fromDisk);
         void work(TexUpscaleJob &job, GSMemory &memory, std::vector<uint32_t> &decoded);
         std::shared_ptr<const std::vector<uint32_t>> cached(const CacheKey &key);
         void keep(const CacheKey &key, const std::shared_ptr<const std::vector<uint32_t>> &texels);
@@ -216,6 +231,8 @@ namespace toa::render
         const TexUpscaleMode m_mode;
         const size_t m_hostBudget;
         const uint32_t m_aiScale;
+        const bool m_world; // esrgan with worldMapOn() (gs_tex_world.h)
+        const bool m_title; // esrgan with titleTexOn() (gs_tex_title.h)
         std::mutex m_cacheMutex; // m_lru / m_cache (worker and network thread)
         std::once_flag m_diskOnce;
         // The network thread (esrgan): its queue, the urgent request, whether it works now (all under m_mutex).
@@ -230,6 +247,10 @@ namespace toa::render
         std::thread m_aiThread;
         uint64_t m_esrJobs = 0, m_esrRuled = 0, m_esrMemory = 0, m_esrDisk = 0, m_esrNet = 0, m_esrFailed = 0, m_esrDropped = 0;
         size_t m_esrQueueMax = 0;
+        uint64_t m_worldMemory = 0, m_worldDisk = 0, m_worldNet = 0; // world map copies handed over
+        uint64_t m_titleMade = 0, m_titleCache = 0; // the title screen's: made while playing, from memory or disk
+        static constexpr size_t kMaxAiTargets = 64u;
+        uint64_t m_esrJoined = 0; // requests that joined a waiting job
         static constexpr size_t kMaxAiJobs = 512u, kMaxAiBytes = 64u << 20u;
         std::mutex m_mutex;
         std::condition_variable m_wake, m_idle;
@@ -250,6 +271,7 @@ namespace toa::render
             uint32_t width = 0, height = 0;
             int tier = 1;
             std::string tag;
+            bool world = false, title = false; // as AiJob's
             std::vector<uint32_t> texels;
         };
         std::deque<BakeJob> m_bakeJobs;

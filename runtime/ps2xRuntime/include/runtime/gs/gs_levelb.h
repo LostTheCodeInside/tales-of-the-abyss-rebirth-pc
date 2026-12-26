@@ -46,13 +46,62 @@ namespace toa_lbgpu
     struct Run
     {
         std::atomic<uint32_t> seq{0u}; // 0 while written; the run's sequence number once complete
-        uint8_t kind = 0;              // vs_vu1 kind: 0 field, 1 skinned, 2 two-pass, 3 field with scrolling S, T
+        uint8_t kind = 0;              // vs_vu1 kind: 0 field, 1 skinned, 2 two-pass, 3 field with scrolling S, T, 4 field drawn twice
         uint8_t ranges = 0;
+        bool cut = false;              // a vertex behind the camera: drawn by vs_vu1_cut
         uint16_t lo[kMaxRanges] = {}, hi[kMaxRanges] = {}; // qword ranges copied, [lo, hi)
         uint32_t top = 0, itop = 0;
         uint32_t qwords = 0;           // sum of the ranges
         alignas(64) uint8_t mem[0x4000];
     };
+
+    // The kinds that draw their batch twice, the second pass with the vertices' other S, T and the state of a second A+D packet: 2 (0x2768) and
+    // 4 (lb581-1225, entry 0x36F0: the field program's light list; a third of the VU thread's time in one part of Grand Chokmah, map 581).
+    constexpr bool twoPass(uint32_t kind) { return kind == 2u || kind == 4u; }
+    // The strip's visible side, PipelineKey::cull. Kind 4's program (0x3FF.x = 11) tests which way each triangle turns and leaves out one
+    // side; 0x3FF.z says which: 0x20 keeps the clockwise ones, 0 the others. sidesKnown: the words are the ones read in the program.
+    inline uint32_t word(const uint8_t *mem, uint32_t qword, uint32_t part)
+    {
+        uint32_t v;
+        std::memcpy(&v, mem + qword * 16u + part * 4u, 4);
+        return v;
+    }
+    inline uint8_t cullOf(uint32_t kind, const uint8_t *mem) { return kind != 4u ? 0u : word(mem, 0x3FFu, 2u) != 0u ? 1u : 2u; }
+    inline bool sidesKnown(const uint8_t *mem)
+    {
+        const uint32_t side = word(mem, 0x3FFu, 2u);
+        return word(mem, 0x3FFu, 0u) == 11u && (side == 0u || side == 0x20u);
+    }
+    // PS2X_LEVELB_FIELD2=0 (test): kind 4's runs stay on the CPU, as before.
+    inline bool fieldTwice()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_LEVELB_FIELD2");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+
+    // nearcut-1225: a run with a vertex behind the camera is cut by the vertex shader, the way the program's clipper does it. PS2X_LEVELB_NEAR=0 (test):
+    // on the CPU, as before. Only for kinds 0 and 4 (the ones checked against the CPU), for runs that go through the program's strip clipper (0x3FF.x bits 1 and 3 without 2), and only on a device that has
+    // the shader (g_cutReady: Vulkan).
+    constexpr uint32_t kCutVertices = 21u; // for one triangle of the strip (vu1_clip.hlsli VP_CUT_VERTICES)
+    inline std::atomic<bool> g_cutReady{false};
+    inline std::atomic<bool> g_boxCut{false}; // guardbox-1226: runs that leave the clip box are cut too (a fight at 60: field60.cpp levelBFightTick)
+    inline bool nearCut()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_LEVELB_NEAR");
+            return !v || std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    inline bool cutTakes(const uint8_t *mem, uint8_t kind, uint32_t itop)
+    {
+        return nearCut() && (kind == 0u || kind == 4u) && itop >= 3u && itop <= 256u && (word(mem, 0x3FFu, 0u) & 14u) == 10u && g_cutReady.load(std::memory_order_relaxed);
+    }
 
     inline int g_mode = 0;                          // 0 off, 1 mark, 2 run, 3 merge, 4 level B (set once, before the observer starts)
     // Reads PS2X_LEVELB / PS2X_LEVELB_GPU and starts the chosen mode (the VU side, src/render/vu1/vu1_levelb.inc). main()
@@ -104,7 +153,7 @@ namespace toa_lbgpu
     }
     // The knobs and the rate say so: PS2X_FRAME_RATE at most 60 (unset = 60; "unlocked" is above) and PS2X_LEVELB_AT60=1 or auto, or
     // PS2X_LEVELB=1 with PS2X_LEVELB_AT60 unset (set by hand, 1 means on at every rate). Never next to a needsEveryRun() output.
-    inline bool markBatchesAsked()
+    inline bool at60Asked()
     {
         const char *on = std::getenv("PS2X_LEVELB_AT60");
         if (!on || !*on)
@@ -112,6 +161,22 @@ namespace toa_lbgpu
         const char *rate = std::getenv("PS2X_FRAME_RATE");
         const long hz = rate && *rate ? std::strtol(rate, nullptr, 10) : 60;
         return on && (std::strcmp(on, "1") == 0 || std::strcmp(on, "auto") == 0) && hz > 0 && hz <= 60 && !needsEveryRun();
+    }
+    // cook144-1224: above 60 as well, with the wrapper's cooked stream (PS2X_LEVELB=1 with PS2X_FRAME_RATE_COOKED60=1, src/main.cpp's default there): the GIF thread
+    // builds the batches and the GS thread parses nothing a second time. Raw parts of the stream (the start, a wrapper that takes the raw stream) go as before: the
+    // inner front end sees their markers. PS2X_LEVELB_COOKED=0: the raw stream above 60, as before.
+    inline bool cookedAbove60()
+    {
+        const char *on = std::getenv("PS2X_LEVELB_COOKED");
+        return !on || std::strcmp(on, "0") != 0;
+    }
+    inline bool markBatchesAsked()
+    {
+        if (at60Asked())
+            return true;
+        const char *on = std::getenv("PS2X_LEVELB"), *cooked = std::getenv("PS2X_FRAME_RATE_COOKED60"), *rate = std::getenv("PS2X_FRAME_RATE");
+        const long hz = rate && *rate ? std::strtol(rate, nullptr, 10) : 60;
+        return on && std::strcmp(on, "1") == 0 && cooked && std::strtol(cooked, nullptr, 10) != 0 && (hz <= 0 || hz > 60) && cookedAbove60() && !needsEveryRun();
     }
     // tat302-1222: the GPU's copies of the runs, 4 MB buffers, about 30 in use at once. Made in the middle of play one picture hung for 77 to 177 ms on a
     // GTX 1650 (the allocator takes blocks of up to 128 MB at once), wherever they were. At 60 they are made at the game's start (gs_native_backend.cpp),
@@ -122,7 +187,7 @@ namespace toa_lbgpu
         static const bool ram = []
         {
             const char *v = std::getenv("PS2X_LEVELB_BUFFERS_RAM");
-            return v && *v ? std::strcmp(v, "0") != 0 : markBatchesAsked();
+            return v && *v ? std::strcmp(v, "0") != 0 : at60Asked();
         }();
         return ram;
     }
@@ -164,6 +229,8 @@ namespace toa_lbgpu
         std::atomic<uint64_t> noKick{0u}, inPlace{0u}; // of them: kicked nothing (off screen), wrote their input block
         std::atomic<uint64_t> fails[3] = {};  // checks failed: end pc / vi15, kick packets, cycle budget
         std::atomic<uint64_t> checkedCycles{0u}, estimateCycles{0u}, estimateError{0u}; // checked runs after a key's first: their cycles, the estimate, |difference|
+        std::atomic<uint64_t> cuts{0u};       // of the taken ones: with a vertex behind the camera, drawn cut there
+        std::atomic<uint64_t> away{0u}, awayWrong{0u}; // of the taken ones: nothing of it in the picture, not drawn; checked ones where that was wrong
         std::atomic<uint64_t> gated{0u};      // runs seen while g_take was off (all on the CPU)
         std::atomic<uint64_t> hello{0u};      // hello markers sent while the back end was not ready
         std::atomic<uint32_t> ahead{0u};      // the most runs in the ring that the back end had not taken yet

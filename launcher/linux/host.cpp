@@ -10,6 +10,7 @@
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
 
+#include "../achievements_json.h"
 #include "../cheats_json.h"
 #include "../../src/cpu_check.h"
 #include "../config.h"
@@ -21,8 +22,10 @@
 #include "../save_import.h"
 #include "../saves.h"
 #include "../texpack.h"
+#include "../theme.h"
 #include "../util.h"
 #include "display_auto.h"
+#include "pad.h"
 
 #include <dirent.h>
 #include <dlfcn.h>
@@ -73,9 +76,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY", "PS2X_PCSX2_TEXTURES",
+                                          "PS2X_NATIVE_ANISOTROPY", "PS2X_PCSX2_TEXTURES",
                                           "PS2X_PCSX2_TEXTURE_PRECACHE", "PS2X_PCSX2_TEXTURE_DUMP",
                                           "PS2X_NATIVE_TEXTURE_PACK", "PS2X_WIDESCREEN"};
 
@@ -108,6 +111,11 @@ namespace
         bool quitConfirmed = false;
         bool closeAsked = false;
         std::string theme = "system";
+        std::string page = "play"; // the open page (cmdPage)
+        toa::Pad pad;
+        toa::PadState padSent; // what the page knows
+        bool padAsked = false; // the page is there and listens (cmdInit)
+        guint padTimer = 0;
         Value lastRun;
         std::string capturePath;
         std::string e2ePath; // test hook: TOA_LAUNCHER_E2E=<script.js>, its result to TOA_LAUNCHER_E2E_OUT
@@ -331,6 +339,66 @@ namespace
         postToPage(json::dump(message));
     }
 
+    // ---- Gamepad (pad.h) ------------------------------------------------------------------------------------------------
+
+    // The page gets the pad's state when it changes ("pad"), only while the window is in front and no game runs.
+    void sendPad(const toa::PadState &now)
+    {
+        if (now == g.padSent || !g.pageLoaded)
+            return;
+        g.padSent = now;
+        Value pad; // null: no pad
+        if (now.connected)
+        {
+            Value buttons = Value::array(), axes = Value::array();
+            for (int i = 0; i < 17; ++i)
+            {
+                const bool pressed = now.buttons >> i & 1;
+                buttons.push(Value::object().set("pressed", pressed).set("value", pressed ? 1 : 0));
+            }
+            for (const int axis : now.axes)
+                axes.push(axis / 8.0);
+            pad = Value::object().set("id", validUtf8(now.id) ? now.id : "Gamepad (STANDARD GAMEPAD)").set("connected", true);
+            pad.set("buttons", std::move(buttons)).set("axes", std::move(axes));
+        }
+        emit("pad", Value::object().set("pad", std::move(pad)));
+    }
+
+    gboolean onPadTimer(gpointer)
+    {
+        g.padTimer = 0;
+        if (!g.padAsked || !g.pad.usable() || !g.window)
+            return G_SOURCE_REMOVE;
+        if (gameRunning())
+        {
+            g.pad.stop(); // the game gets it for itself
+            sendPad({});
+            g.padTimer = g_timeout_add(500, onPadTimer, nullptr);
+            return G_SOURCE_REMOVE;
+        }
+        toa::PadState now = g.padSent;
+        if (gtk_window_is_active(g.window))
+        {
+            now = g.pad.read(utf8(exeDirectory()));
+            g.padTimer = g_timeout_add(now.connected ? 16 : 200, onPadTimer, nullptr);
+        }
+        else // onWindowActive goes on; nothing stays held meanwhile
+        {
+            now.buttons = 0;
+            std::fill(std::begin(now.axes), std::end(now.axes), 0);
+        }
+        sendPad(now);
+        return G_SOURCE_REMOVE;
+    }
+
+    void wakePad()
+    {
+        if (!g.padTimer)
+            g.padTimer = g_timeout_add(16, onPadTimer, nullptr);
+    }
+
+    void onWindowActive(GObject *, GParamSpec *, gpointer) { wakePad(); }
+
     void runJob(double id, std::function<Value(std::string &error)> job, bool writes = true)
     {
         if (writes && g.busy.exchange(true))
@@ -381,20 +449,17 @@ namespace
     }
 
     // GTK's dark preference (WebKitGTK's prefers-color-scheme follows it) and the page's surface colour
-    // (launcher/ui/css/tokens.css) behind the page, so no white flash on start.
+    // (theme.h) behind the page, so no white flash on start.
     void applyTheme()
     {
         GtkSettings *settings = gtk_settings_get_default();
         if (settings)
         {
-            if (g.theme == "dark" || g.theme == "light")
-                g_object_set(settings, "gtk-application-prefer-dark-theme", g.theme == "dark", nullptr);
-            else
-                g_object_set(settings, "gtk-application-prefer-dark-theme", g.systemPrefersDark, nullptr);
+            const gboolean dark = g.theme == "system" ? g.systemPrefersDark : toa::look::colours(g.theme, g.page, false).dark;
+            g_object_set(settings, "gtk-application-prefer-dark-theme", dark, nullptr);
         }
-        const bool dark = g.theme == "dark" || (g.theme != "light" && systemDark());
-        const GdkRGBA surface = dark ? GdkRGBA{0x10 / 255.0, 0x14 / 255.0, 0x14 / 255.0, 1}
-                                     : GdkRGBA{0xF6 / 255.0, 0xFA / 255.0, 0xF8 / 255.0, 1};
+        const std::uint32_t rgb = toa::look::colours(g.theme, g.page, systemDark()).surface;
+        const GdkRGBA surface{(rgb >> 16 & 0xFF) / 255.0, (rgb >> 8 & 0xFF) / 255.0, (rgb & 0xFF) / 255.0, 1};
         if (g.webview)
             webkit_web_view_set_background_color(g.webview, &surface);
     }
@@ -952,6 +1017,7 @@ namespace
                       resume ? (", resuming " + state).c_str() : "");
         writeText(log, header);
         g.game.pid = pid;
+        wakePad(); // also with the window behind others: lets go of the pad
         g.game.startedAt = nowSeconds();
         g.game.stoppedByUser = false;
         {
@@ -1179,12 +1245,16 @@ namespace
         Value init = initJson();
         std::fprintf(stderr, "toa_launcher: start data ready in %d ms\n", static_cast<int>((g_get_monotonic_time() - start) / 1000));
         reply(id, std::move(init));
+        g.padAsked = true; // a page that was loaded again asks again
+        g.padSent = {};
+        wakePad();
     }
 
-    // toa.ini's settings again (the game's settings panel writes it while the launcher is open, overlay-1212).
+    // toa.ini's settings and bindings again (the game's settings panel writes them while the launcher is open, overlay-1212).
     void cmdSettings(double id, const Value &)
     {
-        reply(id, Value::object().set("settings", settingsJson(config::load(iniPath()))));
+        const config::Loaded ini = config::load(iniPath());
+        reply(id, Value::object().set("settings", settingsJson(ini)).set("pad", padJson(ini, false)));
     }
 
     void cmdSaveSettings(double id, const Value &args)
@@ -1828,6 +1898,9 @@ namespace
         reply(id, cheats::pageJson(cheatsDir(), &release() == &jpRelease()));
     }
 
+    // The Achievements page (achievements_json.h): the list and what the game wrote into achievements.json.
+    void cmdAchievements(double id, const Value &) { reply(id, achievements::pageJson(cheatsDir().parent_path())); }
+
     void cmdTexPackInfo(double id, const Value &)
     {
         runJob(id, [](std::string &) -> Value
@@ -2050,6 +2123,15 @@ namespace
         });
     }
 
+    // The page the player opened: the theme "score" gives each page its own ground (theme.h).
+    void cmdPage(double id, const Value &args)
+    {
+        const std::string page = args["page"].string();
+        g.page = page.size() <= 16 ? page : std::string();
+        applyTheme();
+        reply(id, Value::object());
+    }
+
     void cmdKeepOpen(double id, const Value &)
     {
         g.closeAsked = false;
@@ -2144,7 +2226,7 @@ namespace
         {"disc", cmdDisc},         {"play", cmdPlay},                 {"stop", cmdStop}, {"game", cmdGame},             {"saves", cmdSaves},
         {"backup", cmdBackup},     {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
         {"open", cmdOpen},         {"thumb", cmdThumb},               {"swapSystem", cmdSwapSystem}, {"importSaves", cmdImportSaves}, {"shortcut", cmdShortcut},
-        {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard}, {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
+        {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"achievements", cmdAchievements}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard}, {"clearCache", cmdClearCache},   {"page", cmdPage}, {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
         {"ready", cmdReady},
     };
 
@@ -2265,7 +2347,8 @@ namespace
                     {".css", "text/css; charset=utf-8"},   {".svg", "image/svg+xml"},
                     {".png", "image/png"},                 {".jpg", "image/jpeg"},
                     {".jpeg", "image/jpeg"},               {".webp", "image/webp"},
-                    {".json", "application/json"},         {".woff2", "font/woff2"}};
+                    {".json", "application/json"},         {".woff2", "font/woff2"},
+                    {".ttf", "font/ttf"},                  {".otf", "font/otf"}};
                 for (const auto &[ext, type] : kTypes)
                     if (extension == ext)
                         mime = type;
@@ -2486,6 +2569,24 @@ namespace
         }
     }
 
+    // GTK's accessibility bridge (libatk-bridge) leaves its hooks behind when its connection to the accessibility bus fails at the
+    // start. WebKit's page process may get its own connection all the same, hands the window its part, and the hook then reads
+    // the bridge's missing data: a crash at the start, seen when the bus drops the first client. Without data the hooks go; with it
+    // nothing changes, so screen readers keep working.
+    void dropDeadBridge()
+    {
+        void *bridge = dlopen("libatk-bridge-2.0.so.0", RTLD_NOW | RTLD_NOLOAD);
+        if (!bridge)
+            return;
+        if (void **data = static_cast<void **>(dlsym(bridge, "spi_global_app_data")); data && !*data)
+        {
+            ATK_PLUG_CLASS(g_type_class_ref(ATK_TYPE_PLUG))->get_object_id = nullptr; // the classes stay referenced: so do the changes
+            ATK_SOCKET_CLASS(g_type_class_ref(ATK_TYPE_SOCKET))->embed = nullptr;
+            std::fprintf(stderr, "toa_launcher: no accessibility bus: screen readers cannot read this window\n");
+        }
+        dlclose(bridge);
+    }
+
     int onCommandLine(GApplication *, GApplicationCommandLine *commandLine, gpointer)
     {
         gint argc = 0;
@@ -2499,6 +2600,7 @@ namespace
         if (first)
         {
             first = false;
+            dropDeadBridge();
             // GTK runs from here on (the application's startup): the theme, and GTK's own dark preference to go back to.
             const config::Loaded ini = config::load(iniPath());
             g.theme = settingValue(ini, "Launcher", "Theme", "system");
@@ -2519,6 +2621,7 @@ namespace
             if (fileInfo(g.exeDir / "toa.png").exists)
                 gtk_window_set_icon_from_file(g.window, (g.exeDir / "toa.png").c_str(), nullptr);
             g_signal_connect(g.window, "delete-event", G_CALLBACK(onDeleteEvent), nullptr);
+            g_signal_connect(g.window, "notify::is-active", G_CALLBACK(onWindowActive), nullptr);
             if (play)
                 playFromShortcut();
             else

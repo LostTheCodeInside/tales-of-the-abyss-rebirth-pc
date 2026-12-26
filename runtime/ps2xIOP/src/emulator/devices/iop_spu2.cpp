@@ -391,8 +391,26 @@ namespace ps2x::iop::detail
 
     uint16_t IopSpu2::read16(uint32_t physicalAddress, uint64_t cycle)
     {
-        advanceTo(cycle);
         const uint32_t offset = (physicalAddress - kBase) & 0x7FEu;
+        if (lazyActive() && m_engine->fastMix)
+        {
+            // spumix-1225: the sound driver reads one voice's envelope after the other, a frame or so apart. What the
+            // register will hold once the frames taken ahead are mixed is worked out alone; they stay one block.
+            advance(cycle, true);
+            uint16_t value = 0u;
+            if (m_lazyPending == 0u)
+                return m_engine->read(offset);
+            const bool quiet = SndEngine::quietMix();
+            if ((m_engine->toldFrames == 0u || m_engine->toldQuiet == quiet) &&
+                m_engine->readAhead(offset, static_cast<size_t>(m_lazyPending), value))
+            {
+                m_engine->publishGain();
+                m_engine->toldFrames = m_lazyPending;
+                m_engine->toldQuiet = quiet;
+                return value;
+            }
+        }
+        advanceTo(cycle);
         if (m_engineMode == EngineMode::Native)
             return m_engine->read(offset);
         const uint16_t value = readOwn(offset);
@@ -833,9 +851,18 @@ namespace ps2x::iop::detail
     {
         if (m_lazyPending == 0u)
             return;
-        const uint64_t pending = m_lazyPending;
+        uint64_t pending = m_lazyPending;
+        const uint64_t told = m_engine->toldFrames;
         m_lazyPending = 0u;
-        renderNative(pending);
+        m_engine->toldFrames = 0u;
+        const bool quiet = SndEngine::quietMix();
+        if (told != 0u && m_engine->toldQuiet != quiet)
+        {
+            renderNative(told, m_engine->toldQuiet);
+            pending -= told;
+        }
+        if (pending != 0u)
+            renderNative(pending, quiet);
     }
 
     void IopSpu2::advance(uint64_t cycle, bool lazy)
@@ -864,6 +891,7 @@ namespace ps2x::iop::detail
                     said = true;
                     std::fprintf(stderr, "[spu2] lazy voice render on (PS2X_SPU2_LAZY=0 turns it off): ADMA / input taken at every batch end, the "
                                          "voices mixed when the IOP touches the SPU2 or the output chunk is full\n");
+                    std::fprintf(stderr, "[spu2] block-wise mix %s\n", m_engine->fastMix ? "on (PS2X_SPU2_FASTMIX=0 turns it off)" : "off (PS2X_SPU2_FASTMIX=0)");
                 }
                 m_engine->setAdmaAhead(true);
                 m_engine->takeAdmaAhead(static_cast<size_t>(samples));
@@ -873,7 +901,7 @@ namespace ps2x::iop::detail
                 return;
             }
             renderLazy();
-            renderNative(samples);
+            renderNative(samples, SndEngine::quietMix());
             return;
         }
         if (audioDisabled())
@@ -1365,23 +1393,27 @@ namespace ps2x::iop::detail
         voice.envelope = static_cast<int32_t>(value);
     }
 
-    uint32_t IopSpu2::nextAddress(uint32_t core, uint32_t voice) const noexcept
+    uint32_t IopSpu2::nextAddress(uint32_t core, uint32_t voice)
     {
+        renderLazy();
         return m_engineMode == EngineMode::Native ? m_engine->voices[core][voice].nextA : m_voices[core][voice].nextA;
     }
 
-    uint32_t IopSpu2::loopAddress(uint32_t core, uint32_t voice) const noexcept
+    uint32_t IopSpu2::loopAddress(uint32_t core, uint32_t voice)
     {
+        renderLazy();
         return m_engineMode == EngineMode::Native ? m_engine->voices[core][voice].loopStartA : m_voices[core][voice].loopStartA;
     }
 
-    int32_t IopSpu2::envelope(uint32_t core, uint32_t voice) const noexcept
+    int32_t IopSpu2::envelope(uint32_t core, uint32_t voice)
     {
+        renderLazy();
         return m_engineMode == EngineMode::Native ? m_engine->voices[core][voice].envelope : m_voices[core][voice].envelope;
     }
 
-    uint32_t IopSpu2::endFlags(uint32_t core) const noexcept
+    uint32_t IopSpu2::endFlags(uint32_t core)
     {
+        renderLazy();
         return m_engineMode == EngineMode::Native ? m_engine->endx[core] : m_endx[core];
     }
 
@@ -1390,8 +1422,9 @@ namespace ps2x::iop::detail
         return m_engineMode == EngineMode::Native ? m_engine->transferAddress[core] : m_transferAddress[core];
     }
 
-    std::span<const uint16_t> IopSpu2::ram() const noexcept
+    std::span<const uint16_t> IopSpu2::ram()
     {
+        renderLazy();
         return m_engineMode == EngineMode::Native ? std::span<const uint16_t>(m_engine->ram) : std::span<const uint16_t>(m_ram);
     }
 
@@ -1522,6 +1555,7 @@ namespace ps2x::iop::detail
             return;
         SndEngine &e = *m_engine;
         e.regs = m_regs;
+        e.gainStale = true;
         std::copy(m_ram.begin(), m_ram.end(), e.ram.begin());
         for (uint32_t core = 0u; core < kCores; ++core)
             for (uint32_t voice = 0u; voice < kVoices; ++voice)
@@ -1566,7 +1600,7 @@ namespace ps2x::iop::detail
         }
     }
 
-    void IopSpu2::renderNative(uint64_t samples)
+    void IopSpu2::renderNative(uint64_t samples, bool quiet)
     {
         if (audioDisabled())
         {
@@ -1578,7 +1612,7 @@ namespace ps2x::iop::detail
         while (samples != 0u)
         {
             const size_t frames = static_cast<size_t>(std::min<uint64_t>(samples, capacity - m_audioFrames));
-            m_engine->render(m_audioBuffer.data() + m_audioFrames * 2u, frames);
+            m_engine->render(m_audioBuffer.data() + m_audioFrames * 2u, frames, quiet);
             if (m_shadows)
             {
                 for (auto &shadow : m_shadows->list)

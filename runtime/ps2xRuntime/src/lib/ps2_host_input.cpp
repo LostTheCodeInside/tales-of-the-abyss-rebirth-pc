@@ -81,6 +81,14 @@ namespace ps2_host_input
             {"keypad+enter", hk(HostKey::KpEnter)},
         }};
 
+        // The keys the Controls page can put on a button, by the names it writes (one per key; the letters, digits, keypad
+        // digits and F keys come on top: heldKeys).
+        constexpr std::array<std::string_view, 39> kBindableKeys{
+            "Escape", "Tab", "Backspace", "Return", "Keypad+Enter", "Insert", "Delete", "Pause", "Home", "End", "Left", "Up",
+            "Right", "Down", "PageUp", "PageDown", "LeftShift", "RightShift", "LeftControl", "RightControl", "LeftAlt", "RightAlt",
+            "CapsLock", "Space", "Comma", "Minus", "Period", "Slash", "Semicolon", "Equal", "BracketLeft", "Backslash",
+            "BracketRight", "Apostrophe", "QuoteLeft", "NumLock", "ScrollLock", "Print", "Menu"};
+
         // SDL element names as PCSX2 writes them (SDLInputSource), in SDL's button order.
         constexpr std::array<std::string_view, ps2_host_gamepads::ButtonCount> kSdlButtonNames{
             "FaceSouth", "FaceEast", "FaceWest", "FaceNorth", "Back", "Guide", "Start", "LeftStick", "RightStick",
@@ -352,9 +360,10 @@ namespace ps2_host_input
             return config;
         }
 
-        const std::array<PadConfig, kMaxPlayers> &padConfigs()
+        // Window thread only (sample(), the settings panel's Controls page): no lock, the game's threads read g_state.
+        std::array<PadConfig, kMaxPlayers> &padConfigs()
         {
-            static const std::array<PadConfig, kMaxPlayers> configs = []
+            static std::array<PadConfig, kMaxPlayers> configs = []
             {
                 std::array<PadConfig, kMaxPlayers> list;
                 for (uint32_t pad = 0; pad < kMaxPlayers; ++pad)
@@ -726,18 +735,33 @@ namespace ps2_host_input
 
         std::atomic<const std::atomic<uint64_t> *> g_fieldCounter{nullptr};
         std::atomic<bool> g_blocked{false}; // the in-game menu has the input
+        uint16_t g_hostButtons = 0u;        // window thread: player 1 before the block
         std::atomic<ButtonSource> g_buttonSource{nullptr};
         std::atomic<ButtonFilter> g_buttonFilter{nullptr};
 
         // The fast-forward key: PS2X_FF_KEY (toa.ini [Input] FastForwardKey, a key name as in controls.ini), default
         // Backspace (the default pad map does not use it; Tab is Select). A key that a pad binding already uses is
         // never taken: the binding stays, fast-forward has no key and one log line says so (-1).
+        // Worked out again after player 1's bindings changed (kUnknownKey). Window thread.
+        constexpr int kUnknownKey = -100;
+        // Window thread: the bindings changed while the panel was open, and the keys that were down as it closed.
+        bool g_bindingsChanged = false;
+        std::vector<Element> g_heldAtClose;
+        int g_fastForwardKey = kUnknownKey;
+
+        std::string fastForwardKeySetting()
+        {
+            const char *env = std::getenv("PS2X_FF_KEY");
+            return env && *env ? env : "Backspace";
+        }
+
         int fastForwardKeyCode()
         {
-            static const int code = []
+            if (g_fastForwardKey != kUnknownKey)
+                return g_fastForwardKey;
+            g_fastForwardKey = []
             {
-                const char *env = std::getenv("PS2X_FF_KEY");
-                const std::string name = env && *env ? env : "Backspace";
+                const std::string name = fastForwardKeySetting();
                 const auto found = keyCode(name);
                 if (!found)
                 {
@@ -775,7 +799,7 @@ namespace ps2_host_input
                 }
                 return *found;
             }();
-            return code;
+            return g_fastForwardKey;
         }
 
         // PS2X_FF_FORCE=1: held all run (tests); =<a>-<b>: held from second a to second b after the first sample.
@@ -1286,6 +1310,8 @@ namespace ps2_host_input
         for (uint32_t player = 0; player < players; ++player)
         {
             state[player] = readPort(player);
+            if (player == 0u)
+                g_hostButtons = state[player].buttons;
             if (blocked)
             {
                 PadInputState idle;
@@ -1408,6 +1434,98 @@ namespace ps2_host_input
         settings.emplace_back("LargeMotor", sdl + "LargeMotor");
         settings.emplace_back("SmallMotor", sdl + "SmallMotor");
         return settings;
+    }
+
+    uint16_t hostButtons() { return g_hostButtons; }
+
+    void setPlayerOneSettings(const std::vector<std::pair<std::string, std::string>> &settings)
+    {
+        PadConfig config;
+        for (const auto &[key, value] : settings)
+            applyPadSetting(config, 0u, key, value);
+        padConfigs()[0] = std::move(config);
+        g_bindingsChanged = true;
+        g_fastForwardKey = kUnknownKey;
+        if (ps2x::btnicons::g_labelsReady.load(std::memory_order_relaxed))
+        {
+            publishKeyLabels(padConfigs()[0]);
+            ps2x::btnicons::g_labelEpoch.fetch_add(1u, std::memory_order_release);
+        }
+    }
+
+    std::vector<std::string> heldKeys()
+    {
+        std::vector<std::string> held;
+        const auto add = [&](std::string_view name)
+        {
+            const auto code = keyCode(name);
+            // Also a tap that went down and up between two frames.
+            if (code && (hostKeyDown(static_cast<HostKey>(*code)) || hostKeyPressed(static_cast<HostKey>(*code))))
+                held.emplace_back(name);
+        };
+        for (std::string_view name : kBindableKeys)
+            add(name);
+        for (char ch = 'A'; ch <= 'Z'; ++ch)
+            add(std::string(1u, ch));
+        for (char ch = '0'; ch <= '9'; ++ch)
+        {
+            add(std::string(1u, ch));
+            add(std::string("Keypad+") + ch);
+        }
+        for (int number = 1; number <= 12; ++number)
+            add("F" + std::to_string(number));
+        return held;
+    }
+
+    std::vector<std::string> heldPadElements(int device)
+    {
+        std::vector<std::string> held;
+        for (int i = 0; i < ps2_host_gamepads::ButtonCount; ++i)
+            if (ps2_host_gamepads::button(device, static_cast<ps2_host_gamepads::Button>(i)))
+                held.emplace_back(kSdlButtonNames[static_cast<size_t>(i)]);
+        for (int i = 0; i < ps2_host_gamepads::AxisCount; ++i)
+        {
+            const bool trigger = i == ps2_host_gamepads::LeftTrigger || i == ps2_host_gamepads::RightTrigger;
+            const float value = ps2_host_gamepads::axis(device, static_cast<ps2_host_gamepads::Axis>(i));
+            if (std::abs(value) > (trigger ? 0.5f : 0.55f) && (!trigger || value > 0.0f))
+                held.push_back((value < 0.0f ? "-" : "+") + std::string(kSdlAxisNames[static_cast<size_t>(i)]));
+        }
+        return held;
+    }
+
+    std::vector<ConnectedPad> connectedPads()
+    {
+        std::vector<ConnectedPad> pads;
+        for (const ps2_host_gamepads::DeviceInfo &info : ps2_host_gamepads::devices())
+            if (info.device <= 7) // the numbers toa.ini takes
+                pads.push_back({info.device, info.name});
+        return pads;
+    }
+
+    bool windowFocused() { return hostWindowFocused(); }
+
+    std::string fastForwardKeyName() { return fastForwardKeySetting(); }
+
+    void panelClosed()
+    {
+        g_heldAtClose.clear();
+        if (!std::exchange(g_bindingsChanged, false))
+            return;
+        const auto add = [](const Bindings &bindings)
+        {
+            for (const Chord &chord : bindings)
+                for (const Element &element : chord)
+                    if ((element.source == Source::Keyboard || element.source == Source::Pointer) && elementValue(element) > 0.0f)
+                        g_heldAtClose.push_back(element);
+        };
+        std::for_each(padConfigs()[0].buttons.begin(), padConfigs()[0].buttons.end(), add);
+        std::for_each(padConfigs()[0].sticks.begin(), padConfigs()[0].sticks.end(), add);
+    }
+
+    bool closeKeysHeld()
+    {
+        std::erase_if(g_heldAtClose, [](const Element &element) { return elementValue(element) <= 0.0f; });
+        return !g_heldAtClose.empty();
     }
 
     uint16_t scriptedButtons()

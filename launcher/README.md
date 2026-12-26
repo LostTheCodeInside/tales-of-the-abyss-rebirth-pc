@@ -9,9 +9,11 @@ clang-cl on Linux.
 | File | What |
 |---|---|
 | `launcher.cpp` | Window, WebView2, the page's commands, the game process (output to `logs\last_run.log`), dialogs, shortcuts |
+| `page_watch.h` | When the page or its browser stops answering: load it again, start a new browser, or ask the player |
 | `config.cpp` | `toa.ini`: allowlist of sections, keys and values; line-preserving, atomic write |
 | `saves.cpp` | Backup sets with `manifest.sha256`; restore checks the whole set first and backs up the current saves |
 | `memcard.cpp`, `disc.cpp` | Saves on `Mcd00N.ps2` (titles from icon.sys); the disc serial from SYSTEM.CNF |
+| `achievements_json.h` | The Achievements page: the list built into the game (`src/achievements_table.h`) next to `achievements.json` in the data folder; read only, hidden ones only as a number |
 | `com.h`, `json.h`, `util.cpp` | COM callbacks (no WRL), JSON, text and file helpers, SHA-256 (CNG) |
 | `ui/` | The page (HTML, CSS, JavaScript; no framework, offline, CSP `default-src 'self'`), copied as `launcher-ui\` |
 

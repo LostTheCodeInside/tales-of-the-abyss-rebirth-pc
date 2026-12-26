@@ -83,6 +83,7 @@ namespace ps2x::asyncvif
             bool shadowCheck = false;
             bool shadowPath3Masked = false;
             uint32_t shadowCycle = 0u;
+            uint64_t seq = 0u; // its number in s_kicks
         };
 
         // PS2X_MTVU_QUEUE_ANSWER: the part of the VIF1 state the EE can read back (GIF_STAT.M3P), plus what it takes
@@ -100,11 +101,14 @@ namespace ps2x::asyncvif
         // interpreter's. Only STCYCL and MSKPATH3 change `shadow`. A change to the interpreter's lengths that is not
         // made here shows up as "[mtvu] VIF1 scan out of step" (run() checks every job) and turns the GIF_STAT answer
         // back into a wait.
-        void scanVif1(const uint8_t *data, uint32_t size, Vif1Shadow &shadow)
+        // From the command at <pos>; returns where the first command starts that does not fit in <size> (the state is as
+        // before that one), so a stream that is still growing can go on from there.
+        uint32_t scanVif1(const uint8_t *data, uint32_t size, Vif1Shadow &shadow, uint32_t pos = 0u)
         {
-            uint32_t pos = 0u;
+            uint32_t start = pos;
             while (pos + 4u <= size)
             {
+                start = pos;
                 uint32_t cmd;
                 std::memcpy(&cmd, data + pos, sizeof(cmd));
                 pos += 4u;
@@ -121,26 +125,26 @@ namespace ps2x::asyncvif
                     continue;
                 case 0x20u: // STMASK
                     if (pos + 4u > size)
-                        return;
+                        return start;
                     pos += 4u;
                     continue;
                 case 0x30u: // STROW
                 case 0x31u: // STCOL
                     if (pos + 16u > size)
-                        return;
+                        return start;
                     pos += 16u;
                     continue;
                 case 0x4Au: // MPG
                     pos += (num == 0u ? 256u : num) * 8u;
                     if (pos > size)
-                        return;
+                        return start;
                     continue;
                 case 0x50u: // DIRECT
                 case 0x51u: // DIRECTHL
                 {
                     const uint32_t qwords = imm == 0u ? 65536u : imm;
                     if (qwords > (size - pos) / 16u)
-                        return; // cut short: the interpreter sends what is there and ends the item
+                        return start; // cut short: the interpreter sends what is there and ends the item
                     pos += qwords * 16u;
                     continue;
                 }
@@ -161,9 +165,20 @@ namespace ps2x::asyncvif
                 const uint32_t read = cl < wl ? (written / wl) * cl + std::min(written % wl, cl) : written;
                 pos += (read * bytesPerVector + 3u) & ~3u;
                 if (pos > size)
-                    return;
+                    return start;
             }
+            return pos;
         }
+
+        // scanAheadBegin / scanAhead: how far the chain being put together has been read, and the states before and there.
+        struct ScanAhead
+        {
+            const uint8_t *data = nullptr;
+            uint32_t pos = 0u, size = 0u;
+            Vif1Shadow from, at;
+        };
+        ScanAhead s_ahead;
+        constexpr uint32_t kScanAheadBytes = 8u * 1024u; // read in pieces of this size: they are still in the first cache
 
         struct GifPacketRef
         {
@@ -300,9 +315,54 @@ namespace ps2x::asyncvif
             std::vector<std::vector<uint8_t>> spare;
             bool busy = false;
             bool stop = false;
+            // PS2X_VIF_SCAN_LAZY, under `mutex`: the job the thread runs (its buffers stay as they are until busy goes
+            // false), the VIF1 state it started from, and the last answer given for a job that had not run yet.
+            const Job *running = nullptr;
+            Vif1Shadow runningFrom;
+            uint64_t askedJob = 0u;
+            Vif1Shadow asked;
             std::thread thread;
             GifStage gif;
         };
+
+        // PS2X_VIF_SCAN_LAZY (default on; 0: every job is scanned when it is queued; verify: both, and compared): the game
+        // reads GIF_STAT with VIF1 work queued once in many frames, so the queue is only scanned then.
+        enum class ScanLazy { Off, On, Verify };
+        ScanLazy scanLazy()
+        {
+            static const ScanLazy mode = [] {
+                const char *v = std::getenv("PS2X_VIF_SCAN_LAZY");
+                const ScanLazy m = v && *v == '0' ? ScanLazy::Off : v && std::strcmp(v, "verify") == 0 ? ScanLazy::Verify : ScanLazy::On;
+                std::fprintf(stderr, "[mtvu] VIF1 jobs are scanned %s (PS2X_VIF_SCAN_LAZY)\n",
+                             m == ScanLazy::Off ? "when they are queued" : m == ScanLazy::On ? "when GIF_STAT is read" : "at both times, and compared");
+                return m;
+            }();
+            return mode;
+        }
+
+        // worker.mutex held, a job running or queued: the state once they have all run.
+        Vif1Shadow scanQueue(Worker &worker)
+        {
+            const uint64_t last = worker.jobs.empty() ? worker.running->seq : worker.jobs.back().seq;
+            if (worker.askedJob == last) // the game polls the register
+                return worker.asked;
+            Vif1Shadow state = worker.runningFrom;
+            const auto scan = [&](const Job &job)
+            {
+                for (const Item &item : job.items)
+                    if (item.kind == ItemKind::Vif1)
+                        scanVif1(item.data.data(), static_cast<uint32_t>(item.data.size()), state);
+            };
+            if (worker.busy)
+                scan(*worker.running);
+            else
+                state = Vif1Shadow{worker.memory->vif1_regs.cycle & 0xFFFFu, worker.memory->isPath3Masked()};
+            for (const Job &job : worker.jobs)
+                scan(job);
+            state.cycle &= 0xFFFFu;
+            worker.askedJob = last, worker.asked = state;
+            return state;
+        }
 
         std::function<void(const uint8_t *, uint32_t)> s_gifProcessor;
         thread_local bool t_onGifStage = false;
@@ -611,6 +671,8 @@ namespace ps2x::asyncvif
                     job = std::move(worker.jobs.front());
                     worker.jobs.pop_front();
                     worker.busy = true;
+                    worker.running = &job;
+                    worker.runningFrom = Vif1Shadow{worker.memory->vif1_regs.cycle & 0xFFFFu, worker.memory->isPath3Masked()};
                 }
                 worker.idleCv.notify_all();
                 const Clock::time_point jobStart = Clock::now();
@@ -652,6 +714,12 @@ namespace ps2x::asyncvif
                 }
                 if (memory.m_gifArbiter)
                     memory.m_gifArbiter->drain();
+                if (!job.shadowCheck)
+                {
+                    std::lock_guard<std::mutex> lock(worker.mutex);
+                    if (worker.askedJob == job.seq)
+                        job.shadowCheck = true, job.shadowPath3Masked = worker.asked.path3Masked, job.shadowCycle = worker.asked.cycle;
+                }
                 if (job.shadowCheck && !s_shadowBroken.load(std::memory_order_relaxed))
                 {
                     const bool path3Masked = memory.isPath3Masked();
@@ -731,6 +799,7 @@ namespace ps2x::asyncvif
                         }
                     }
                     worker.busy = false;
+                    worker.running = nullptr;
                 }
                 worker.idleCv.notify_all();
             }
@@ -1071,6 +1140,37 @@ namespace ps2x::asyncvif
         return buffer;
     }
 
+    bool scanAheadBegin(PS2Memory &memory)
+    {
+        static const bool enabled = [] {
+            const char *v = std::getenv("PS2X_VIF_SCAN_AHEAD");
+            const bool on = !(v && *v == '0');
+            std::fprintf(stderr, "[mtvu] VIF1 chains are read %s (PS2X_VIF_SCAN_AHEAD)\n", on ? "while they are put together" : "at the hand-over");
+            return on;
+        }();
+        s_ahead = {};
+        Worker *worker = s_worker;
+        if (!enabled || !worker || worker->memory != &memory || !queueAnswerEnabled() || scanLazy() == ScanLazy::On)
+            return false;
+        {
+            // As enqueue(): the real state if no job is left, else what the last scan expects.
+            std::lock_guard<std::mutex> lock(worker->mutex);
+            if (worker->jobs.empty() && !worker->busy)
+                s_shadow = Vif1Shadow{memory.vif1_regs.cycle & 0xFFFFu, memory.isPath3Masked()};
+        }
+        s_ahead.from = s_ahead.at = s_shadow;
+        return true;
+    }
+
+    void scanAhead(const uint8_t *data, uint32_t size)
+    {
+        s_ahead.data = data; // it moves when the chain outgrows its buffer
+        if (size - s_ahead.size < kScanAheadBytes)
+            return;
+        s_ahead.size = size;
+        s_ahead.pos = scanVif1(data, size, s_ahead.at, s_ahead.pos);
+    }
+
     void enqueue(PS2Memory &memory, std::vector<Item> &&items)
     {
         Worker *worker = s_worker;
@@ -1083,7 +1183,7 @@ namespace ps2x::asyncvif
             std::lock_guard<std::mutex> lock(s_bindMutex);
             job.fbrst = s_fbrstProvider ? s_fbrstProvider() : 0u;
         }
-        if (queueAnswerEnabled())
+        if (queueAnswerEnabled() && scanLazy() != ScanLazy::On)
         {
             // The state after the jobs before this one: the real one if there are none (the EE may have written VIF1
             // registers or loaded a state since), else what the last scan left.
@@ -1093,14 +1193,25 @@ namespace ps2x::asyncvif
                     s_shadow = Vif1Shadow{memory.vif1_regs.cycle & 0xFFFFu, memory.isPath3Masked()};
             }
             for (const Item &item : job.items)
-                if (item.kind == ItemKind::Vif1)
-                    scanVif1(item.data.data(), static_cast<uint32_t>(item.data.size()), s_shadow);
+            {
+                if (item.kind != ItemKind::Vif1)
+                    continue;
+                uint32_t from = 0u;
+                if (s_ahead.data == item.data.data() && s_ahead.size != 0u && s_ahead.size <= item.data.size() &&
+                    s_ahead.from.cycle == s_shadow.cycle && s_ahead.from.path3Masked == s_shadow.path3Masked)
+                {
+                    s_shadow = s_ahead.at;
+                    from = s_ahead.pos;
+                }
+                s_ahead = {};
+                scanVif1(item.data.data(), static_cast<uint32_t>(item.data.size()), s_shadow, from);
+            }
             job.shadowCheck = true;
             job.shadowPath3Masked = s_shadow.path3Masked;
             job.shadowCycle = s_shadow.cycle & 0xFFFFu;
         }
         traceEvent('K', static_cast<uint32_t>(job.items.size()));
-        s_kicks.fetch_add(1u, std::memory_order_relaxed);
+        job.seq = s_kicks.fetch_add(1u, std::memory_order_relaxed) + 1u;
         {
             std::unique_lock<std::mutex> lock(worker->mutex);
             if (worker->jobs.size() >= kMaxQueuedJobs && waitStatsEnabled())
@@ -1115,6 +1226,16 @@ namespace ps2x::asyncvif
             worker->idleCv.wait(lock, [&]
                                 { return worker->jobs.size() < kMaxQueuedJobs; });
             worker->jobs.push_back(std::move(job));
+            if (queueAnswerEnabled() && scanLazy() == ScanLazy::Verify)
+            {
+                static uint64_t compared = 0u, wrong = 0u;
+                const Vif1Shadow lazy = scanQueue(*worker);
+                if (lazy.path3Masked != s_shadow.path3Masked || lazy.cycle != (s_shadow.cycle & 0xFFFFu))
+                    std::fprintf(stderr, "[mtvu] VIF1 lazy scan MISMATCH %llu: MSKPATH3 %d / %d, STCYCL %04x / %04x\n", static_cast<unsigned long long>(++wrong),
+                                 lazy.path3Masked ? 1 : 0, s_shadow.path3Masked ? 1 : 0, lazy.cycle, s_shadow.cycle & 0xFFFFu);
+                if ((++compared & 0x3FFu) == 0u)
+                    std::fprintf(stderr, "[mtvu] VIF1 lazy scan: %llu jobs compared, %llu wrong\n", static_cast<unsigned long long>(compared), static_cast<unsigned long long>(wrong));
+            }
         }
         worker->workCv.notify_one();
     }
@@ -1338,6 +1459,7 @@ namespace ps2x::asyncvif
             Vu1TimingHooks hooks;
             bool enabled = false;
             double scale = 1.0;
+            double share = 1.0; // setVu1Share
             bool primed = false;
             uint64_t accounted = 0;
             uint64_t busyUntil = 0;
@@ -1397,6 +1519,11 @@ namespace ps2x::asyncvif
             s_vu1CycleReader = timing.hooks.vu1Cycles;
             s_vu1ReaderReady.store(true, std::memory_order_release);
         }
+    }
+
+    void setVu1Share(double share)
+    {
+        vu1Timing().share = share;
     }
 
     void vu1Kick()
@@ -1611,6 +1738,8 @@ namespace ps2x::asyncvif
                 s_shadow = Vif1Shadow{memory.vif1_regs.cycle & 0xFFFFu, memory.isPath3Masked()};
                 return s_shadow.path3Masked ? 1 : 0;
             }
+            if (queueAnswerEnabled() && scanLazy() == ScanLazy::On && !s_shadowBroken.load(std::memory_order_acquire))
+                return scanQueue(*worker).path3Masked ? 1 : 0;
         }
         if (!queueAnswerEnabled() || s_shadowBroken.load(std::memory_order_acquire))
             return -1;
@@ -1659,7 +1788,7 @@ namespace ps2x::asyncvif
         }
         if (total > timing.accounted)
         {
-            const uint64_t work = static_cast<uint64_t>(static_cast<double>(total - timing.accounted) * timing.scale);
+            const uint64_t work = static_cast<uint64_t>(static_cast<double>(total - timing.accounted) * timing.scale * timing.share);
             const uint64_t start = timing.kickPending ? std::max(timing.busyUntil, timing.kickCycle) : timing.busyUntil;
             timing.busyUntil = start + work;
             timing.accounted = total;
@@ -1820,6 +1949,8 @@ namespace ps2x::asyncvif
         traceEvent('A', why);
         return true;
     }
+
+    bool dmaEndRaised() { return s_dmaEndRaised; } // EE thread
 
     bool takeDmaEndRaised()
     {

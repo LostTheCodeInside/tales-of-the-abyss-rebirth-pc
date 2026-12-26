@@ -10,6 +10,7 @@
 #include "fmv.h"
 
 #include "audio_out.h"
+#include "bars.h"
 #include "disc.h"
 #include "player.h"
 
@@ -97,11 +98,17 @@ namespace toa::fmv
             Player::Status reported = Player::Status::Preparing;
             uint32_t frames = 0; // handed to the game
             ps2_movie_view::Rows picture{0, ps2_movie_view::kFrameRows}; // the rows that are not black bars
+            // A file whose bars are looked at first (bars.h): the player starts once they are known.
+            DiscFile disc;
+            std::string name;
+            std::unique_ptr<BarScan> scan;
+            std::chrono::steady_clock::time_point scanStart;
         };
 
         // The rows of the 512x448 frames that hold the picture; the rest is black in every frame. Measured over the
-        // USA and Japanese discs' files; the size is part of the key, so a replaced file (subtitles in the bars) is shown
-        // whole. AS_009, the ending, is not here: the game draws the staff roll over it.
+        // USA and Japanese discs' files. A file of another size (an undub, a translation) is cut to them only when a look
+        // through it finds its bars black too (bars.h): subtitles in the bars stay. AS_009, the ending, is not here: the
+        // game draws the staff roll over it.
         struct PictureRows
         {
             const char *name;
@@ -120,13 +127,17 @@ namespace toa::fmv
             {"S_109.SFD", 4083712u, 4083712u, 45, 418},    {"OP.SFD", 108126208u, 108126208u, 48, 399},
         };
 
-        ps2_movie_view::Rows pictureRows(const std::string &name, uint64_t size)
+        const PictureRows *pictureRows(const std::string &name)
         {
             for (const PictureRows &p : kPictureRows)
-                if (name == p.name && (size == p.usa || size == p.japan))
-                    return {p.first, p.last - p.first + 1u};
-            return {0, ps2_movie_view::kFrameRows};
+                if (name == p.name)
+                    return &p;
+            return nullptr;
         }
+
+        // The look through a movie's file takes 0.1 to 1 s (a black screen before the movie); past this the movie plays
+        // whole. The rows are settled before its first frame, so the picture never changes its shape on screen.
+        constexpr auto kScanLimit = std::chrono::milliseconds(4000);
 
         // TOA_MOVIE_VIEW=0 (tests): the movies as the game's own picture, bars and the aspect setting included.
         bool movieView()
@@ -141,6 +152,7 @@ namespace toa::fmv
 
         std::mutex g_mutex; // the wrappers run on guest threads
         std::map<uint32_t, Movie> g_movies;
+        std::map<std::pair<std::string, uint64_t>, ps2_movie_view::Rows> g_scanned; // this session's, by name and size
         uint32_t g_serial = 0;
 
         // TOA_FMV_DUMP=<folder> (TOA_FMV_DUMP_EVERY=<n>, default 30): every n-th frame the movie module uploads, in
@@ -335,6 +347,106 @@ namespace toa::fmv
             returnToCaller(ctx, 0u);
         }
 
+        void openPlayer(Movie &movie, const std::filesystem::path &image)
+        {
+            const bool sound = audio::available();
+            Player::Config config;
+            config.image = image;
+            config.file = movie.disc;
+            config.name = movie.name;
+            config.frameCapacity = size_t(movie.width) * movie.height * 4u;
+            config.audioRate = sound ? audio::kRate : 0u;
+            config.audioLatency = audio::kLatency;
+            try // nothing may throw into the recompiled caller
+            {
+                movie.player = std::make_unique<Player>(std::move(config));
+            }
+            catch (const std::exception &e)
+            {
+                movie.error = e.what();
+                std::cerr << "[fmv] " << movie.file << ": " << movie.error << std::endl;
+                return;
+            }
+            // Without the stream (another movie still holds it) the player's clock gives up on the sound
+            // after 0.5 s and runs on its own.
+            const bool attached = audio::available() && audio::attach(*movie.player);
+            std::cout << "[fmv] " << movie.file << ": native player (" << movie.name << ", " << movie.disc.size << " bytes, sound "
+                      << (attached ? "on" : "off") << ")" << std::endl;
+        }
+
+        void logRows(const Movie &movie, const std::string &why)
+        {
+            std::cout << "[fmv] " << movie.name << ": ";
+            if (movie.picture.count < ps2_movie_view::kFrameRows)
+                std::cout << "picture rows " << movie.picture.top << ".." << movie.picture.top + movie.picture.count - 1u << " of "
+                          << ps2_movie_view::kFrameRows;
+            else
+                std::cout << "shown whole";
+            std::cout << " (" << why << ")" << std::endl;
+        }
+
+        // The rows of the frame to show. True: the file is being looked through first (finishScan).
+        bool findRows(Movie &movie, const std::filesystem::path &image)
+        {
+            const PictureRows *const table = pictureRows(movie.name);
+            if (!movieView() || movie.width != 512u || movie.height != ps2_movie_view::kFrameRows || !table)
+            {
+                logRows(movie, !movieView() ? "TOA_MOVIE_VIEW=0" : "no black bars to cut known for this movie");
+                return false;
+            }
+            const uint64_t size = movie.disc.size;
+            if (size == table->usa || size == table->japan)
+            {
+                movie.picture = {table->first, table->last - table->first + 1u};
+                logRows(movie, "the disc's own file");
+                return false;
+            }
+            if (const auto known = g_scanned.find({movie.name, size}); known != g_scanned.end())
+            {
+                movie.picture = known->second;
+                logRows(movie, "another file than the original disc's, looked through before");
+                return false;
+            }
+            try
+            {
+                movie.scan = std::make_unique<BarScan>(image, movie.disc, movie.width, movie.height, table->first, table->last);
+                movie.scanStart = std::chrono::steady_clock::now();
+                return true;
+            }
+            catch (const std::exception &e)
+            {
+                logRows(movie, std::string("another file than the original disc's, not looked through: ") + e.what());
+                return false;
+            }
+        }
+
+        // Every call of the game for the movie: starts the player once the look through its file is over.
+        void finishScan(Movie &movie)
+        {
+            if (!movie.scan)
+                return;
+            const bool done = movie.scan->done();
+            if (!done && std::chrono::steady_clock::now() - movie.scanStart < kScanLimit)
+                return;
+            std::string why = "another file than the original disc's, ";
+            if (done)
+            {
+                const BarScan::Result &r = movie.scan->result();
+                if (r.black)
+                    movie.picture = {r.first, r.last - r.first + 1u};
+                g_scanned[{movie.name, movie.disc.size}] = movie.picture;
+                why += (r.black ? std::string("its bars are black") : r.why) + ": " + std::to_string(r.pictures) + " key pictures in " +
+                       std::to_string(r.ms) + " ms";
+            }
+            else
+            {
+                why += "not looked through in time";
+            }
+            movie.scan.reset(); // joins its thread
+            logRows(movie, why);
+            openPlayer(movie, PS2Runtime::getIoPaths().cdImage);
+        }
+
         void start(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
             const uint32_t handle = getRegU32(ctx, 4);
@@ -386,7 +498,7 @@ namespace toa::fmv
             const auto found = g_movies.find(handle);
             if (found != g_movies.end() && !found->second.player && !found->second.error.empty())
                 std::cerr << "[fmv] " << file << ": " << found->second.error << std::endl;
-            else if (found != g_movies.end() && !found->second.player)
+            else if (found != g_movies.end() && !found->second.player && !found->second.scan)
             {
                 Movie &movie = found->second;
                 movie.file = file;
@@ -396,32 +508,10 @@ namespace toa::fmv
                 const std::filesystem::path image = PS2Runtime::getIoPaths().cdImage;
                 if (!name.empty() && findCvmFile(image, kMovieArchive, name, disc, error))
                 {
-                    const bool sound = audio::available();
-                    Player::Config config;
-                    config.image = image;
-                    config.file = disc;
-                    config.name = name;
-                    config.frameCapacity = size_t(movie.width) * movie.height * 4u;
-                    config.audioRate = sound ? audio::kRate : 0u;
-                    config.audioLatency = audio::kLatency;
-                    try // nothing may throw into the recompiled caller
-                    {
-                        movie.player = std::make_unique<Player>(std::move(config));
-                    }
-                    catch (const std::exception &e)
-                    {
-                        error = e.what();
-                    }
-                }
-                if (movie.player)
-                {
-                    if (movie.width == 512u && movie.height == ps2_movie_view::kFrameRows)
-                        movie.picture = pictureRows(name, disc.size);
-                    // Without the stream (another movie still holds it) the player's clock gives up on the sound
-                    // after 0.5 s and runs on its own.
-                    const bool attached = audio::available() && audio::attach(*movie.player);
-                    std::cout << "[fmv] " << file << ": native player (" << name << ", " << disc.size << " bytes, sound "
-                              << (attached ? "on" : "off") << ")" << std::endl;
+                    movie.disc = disc;
+                    movie.name = name;
+                    if (!findRows(movie, image))
+                        openPlayer(movie, image);
                 }
                 else
                 {
@@ -458,6 +548,8 @@ namespace toa::fmv
                 std::memset(record, 0, kFrameRecordBytes);
             std::lock_guard<std::mutex> lock(g_mutex);
             const auto found = g_movies.find(handle);
+            if (found != g_movies.end())
+                finishScan(found->second);
             if (record && found != g_movies.end() && found->second.player)
             {
                 Movie &movie = found->second;
@@ -504,7 +596,10 @@ namespace toa::fmv
             if (found != g_movies.end())
             {
                 Movie &movie = found->second;
-                const Player::Status now = movie.player ? movie.player->status() : Player::Status::Error;
+                finishScan(movie);
+                const Player::Status now = movie.player ? movie.player->status()
+                                           : movie.scan ? Player::Status::Preparing
+                                                        : Player::Status::Error;
                 if (now != movie.reported && movie.player)
                 {
                     if (now == Player::Status::Error)
@@ -530,6 +625,8 @@ namespace toa::fmv
             {
                 std::lock_guard<std::mutex> lock(g_mutex);
                 const auto found = g_movies.find(handle);
+                if (found != g_movies.end())
+                    finishScan(found->second);
                 if (found != g_movies.end() && found->second.player)
                     frames = found->second.player->totalFrames();
             }

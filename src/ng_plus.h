@@ -10,6 +10,9 @@ class PS2Runtime;
 // in first is the wanted figure minus that bonus; the shop then shows exactly the wanted figure.
 namespace toa::ng_plus
 {
+    // A story flag set when our shop is left: the game came from this New Game+. Saved with the game like every flag.
+    inline constexpr uint32_t kOurGameFlag = 0xFF2u;
+
     // toa.ini [Game] NewGamePlusGrade = shown Grade at the shop (default 10000, 0..9999999); TOA_NGPLUS_GRADE wins.
     [[nodiscard]] uint32_t shopGrade();
 

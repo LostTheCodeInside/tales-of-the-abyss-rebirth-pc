@@ -72,7 +72,7 @@ namespace
     constexpr uint32_t kMenuDraw = TOA_A(0x37D090u);
     // A story flag set by our New Game+ (when the shop is left): it opens Very Hard /
     // Unknown in that game's Config menu. Saved with the game like every flag.
-    constexpr uint32_t kFlagOurNgPlus = 0xFF2u;
+    constexpr uint32_t kFlagOurNgPlus = ng_plus::kOurGameFlag;
     constexpr uint32_t kClears = 0x2154u; // the save's clear count (the retail gate of Very Hard / Unknown)
     constexpr uint32_t kCfgContext = 0xA8u, kCfgTarget = 0xACu, kCfgFour = 0xCu; // menu object; 1 = from the title
     constexpr uint32_t kUp = 0x801000u, kDown = 0x404000u;

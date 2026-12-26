@@ -41,6 +41,16 @@ namespace toa::render
         return parked30 ? 3.0 : kTexPaceRateMin;
     }
 
+    // net-hold-1223 (PS2X_NATIVE_TEX_PACE_CALM, default on; =0: every late picture holds, as before). A late picture holds the network for 8 pictures, in
+    // case its work on the card made it late. Where the game leaves much of the card idle, late pictures come from the game's own threads (the world map on
+    // a GTX 1650: 35 % of the card, a third of the pictures late with or without the network), and the hold never ended: a view took minutes instead of
+    // seconds. So a late picture holds only when the game's measured share of the card is at least this, or not known. Engeve is at 65 to 90 %.
+    constexpr double kTexPaceCalm = 0.6;
+    inline bool texPaceLateHolds(bool shareKnown, double gameShare)
+    {
+        return !shareKnown || !(gameShare < kTexPaceCalm);
+    }
+
     inline double texPaceRoomMs(double medianIntervalMs, size_t samples, double gameShare)
     {
         if (samples < 8u || !std::isfinite(medianIntervalMs) || !(medianIntervalMs > 0.0) || !std::isfinite(gameShare))

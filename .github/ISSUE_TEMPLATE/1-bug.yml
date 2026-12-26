@@ -14,7 +14,7 @@ body:
     attributes:
       label: Version
       description: At the top of the Tools page in the launcher.
-      placeholder: "0.8.0"
+      placeholder: "0.9.0"
     validations:
       required: true
   - type: dropdown
@@ -47,4 +47,4 @@ body:
     id: log
     attributes:
       label: Log and screenshots
-      description: Drag `logs/last_run.log` from the game's folder in here, plus a screenshot or a short clip.
+      description: Drag `logs/last_run.log` from the game's folder in here, plus a screenshot or a short clip. If the launcher itself is the problem on Windows, add `logs/launcher.log`.

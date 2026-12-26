@@ -5,9 +5,10 @@
 #include "ps2_host_backend.h"
 #include "ps2_host_gamepads.h"
 #include "ps2_host_input.h"
+#include "ps2_panel_pads.h"
 
 #include <algorithm>
-#include <cmath>
+#include <array>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -115,8 +116,9 @@ namespace ps2x::hold
         uint32_t g_lastDown = 0u;     // main thread
         bool g_blockedByPanel = false; // main thread
         bool g_wasOpen = false;        // main thread
+        uint32_t g_downAtClose = 0u;   // main thread: the panel's keys still down since it closed
 
-        uint32_t gather()
+        uint32_t keyboard()
         {
             uint32_t bits = 0u;
             // Down now, or pressed since the last pump: a tap whose key-up came in the same pump (macOS System Events,
@@ -137,41 +139,6 @@ namespace ps2x::hold
                 bits |= kAccept;
             if (held(HostKey::Escape))
                 bits |= kBack;
-            using namespace ps2_host_gamepads;
-            for (int device = 0; device < kMaxDevices; ++device)
-            {
-                if (!connected(device))
-                    continue;
-                for (int b = 0; b < ButtonCount; ++b)
-                {
-                    if (!button(device, static_cast<Button>(b)))
-                        continue;
-                    switch (b)
-                    {
-                    case DPadUp: bits |= kUp; break;
-                    case DPadDown: bits |= kDown; break;
-                    case DPadLeft: bits |= kLeft; break;
-                    case DPadRight: bits |= kRight; break;
-                    case South: bits |= kAccept; break;
-                    case East: bits |= kBack; break;
-                    case Back: bits |= kSelect; break;
-                    case Start: bits |= kStart; break;
-                    default: bits |= kOther; break;
-                    }
-                }
-                const float x = axis(device, LeftX), y = axis(device, LeftY);
-                if (y < -0.5f)
-                    bits |= kUp;
-                if (y > 0.5f)
-                    bits |= kDown;
-                if (x < -0.5f)
-                    bits |= kLeft;
-                if (x > 0.5f)
-                    bits |= kRight;
-                if (std::abs(axis(device, RightX)) > 0.5f || std::abs(axis(device, RightY)) > 0.5f ||
-                    axis(device, LeftTrigger) > 0.5f || axis(device, RightTrigger) > 0.5f)
-                    bits |= kOther;
-            }
             return bits;
         }
     }
@@ -233,21 +200,6 @@ namespace ps2x::hold
             static uint32_t holding = 0u;
             static int64_t holdUntil = 0;
             uint32_t bits = 0u;
-            // PS2X_PAD_SCRIPT / pad fifo buttons of player 1, as a real pad: SELECT, START, Cross, Circle, the d-pad.
-            namespace PB = ps2x::iop::PadButton;
-            const uint16_t pad = ps2_host_input::scriptedButtons();
-            const struct { uint16_t button; uint32_t bit; } kPad[] = {{PB::Select, kSelect}, {PB::Start, kStart}, {PB::Cross, kAccept},
-                                                                     {PB::Circle, kBack}, {PB::Up, kUp}, {PB::Down, kDown},
-                                                                     {PB::Left, kLeft}, {PB::Right, kRight}};
-            uint16_t known = 0u;
-            for (const auto &k : kPad)
-            {
-                known |= k.button;
-                if (pad & k.button)
-                    bits |= k.bit;
-            }
-            if (pad & ~known)
-                bits |= kOther;
             const int64_t loaded = g_loadedNs.load(std::memory_order_acquire);
             if (script.empty() || loaded == 0)
                 return bits;
@@ -289,6 +241,84 @@ namespace ps2x::hold
         }
     }
 
+    namespace
+    {
+        // Every controller, then player 1 as the game's own controls give it (a SELECT or START put elsewhere on the Controls page, the
+        // keyboard's Tab + Enter; for SELECT + START only), then PS2X_PAD_SCRIPT and PS2X_PANEL_SCRIPT (test runs).
+        constexpr int kDevices = ps2_host_gamepads::kMaxDevices, kControls = kDevices, kScript = kDevices + 1;
+        std::array<PanelPad, kDevices + 2> g_pads; // main thread
+
+        PadView readPad(int device)
+        {
+            using namespace ps2_host_gamepads;
+            PadView view;
+            for (int b = 0; b < ButtonCount; ++b)
+                if (button(device, static_cast<Button>(b)))
+                    view.buttons |= 1u << b;
+            for (int a = 0; a < AxisCount; ++a)
+                view.axes[static_cast<size_t>(a)] = axis(device, static_cast<Axis>(a));
+            return view;
+        }
+
+        std::string padName(int pad)
+        {
+            for (const ps2_host_gamepads::DeviceInfo &info : ps2_host_gamepads::devices())
+                if (info.device == pad)
+                    return "SDL-" + std::to_string(pad) + " " + info.name;
+            return pad == kScript ? "the test script" : "player 1's controls";
+        }
+
+        // Once, 3 s after the first frame (controllers are found after the panel's own ready line).
+        void sayPads(int64_t now)
+        {
+            static const int64_t first = now;
+            static bool said = false;
+            if (said || now - first < 3'000'000'000)
+                return;
+            said = true;
+            std::string line;
+            const auto devices = ps2_host_gamepads::devices();
+            for (const auto &info : devices)
+            {
+                const std::string rest = g_pads[static_cast<size_t>(info.device)].resting(readPad(info.device));
+                line += (line.empty() ? ": " : "; ") + padName(info.device) + (rest.empty() ? "" : " (never at rest, left out: " + rest + ")");
+            }
+            std::fprintf(stderr, "[panel] controllers: %zu%s\n", devices.size(), line.c_str());
+        }
+
+        // Every pad's bits; `combo`: SELECT + START were held for a second on one of them.
+        uint32_t gatherPads(uint32_t script, bool &combo)
+        {
+            const int64_t now = nowNs();
+            uint32_t bits = 0u;
+            for (int device = 0; device < kDevices; ++device)
+            {
+                PanelPad &pad = g_pads[static_cast<size_t>(device)];
+                if (ps2_host_gamepads::connected(device))
+                    bits |= pad.step(readPad(device), now);
+                else
+                    pad.disconnected();
+            }
+            g_pads[kControls].step(padViewOf(ps2_host_input::hostButtons()), now);
+            PadView scripted = padViewOf(ps2_host_input::scriptedButtons());
+            scripted.buttons |= (script & kSelect ? 1u << ps2_host_gamepads::Back : 0u) | (script & kStart ? 1u << ps2_host_gamepads::Start : 0u);
+            bits |= g_pads[kScript].step(scripted, now);
+            static bool saidRefused = false;
+            for (size_t i = 0; i < g_pads.size(); ++i)
+            {
+                combo = combo || g_pads[i].combo();
+                if (!saidRefused && g_pads[i].refused() && !g_pads[i].softReset())
+                {
+                    saidRefused = true;
+                    std::fprintf(stderr, "[panel] SELECT + START held on %s, not opened: %s also down\n", padName(static_cast<int>(i)).c_str(),
+                                 g_pads[i].blockerNames().c_str());
+                }
+            }
+            sayPads(now);
+            return bits;
+        }
+    }
+
     void setPanelTick(PanelTick tick) noexcept { g_tick.store(tick, std::memory_order_release); }
 
     PanelResult panelFrame(bool fpsVisible)
@@ -297,12 +327,27 @@ namespace ps2x::hold
         if (!tick)
             return {};
         PanelInput input;
-        input.down = gather() | scriptBits();
+        const uint32_t script = scriptBits();
+        input.down = keyboard() | script;
+        input.down |= gatherPads(script, input.combo);
         input.pressed = input.down & ~g_lastDown;
         g_lastDown = input.down;
         const PanelResult result = tick(input, fpsVisible);
-        // Blocked while open; after a close, until the set is let go (the key or button that closed it included).
-        const bool block = result.open || (g_wasOpen && input.down != 0u) || (g_blockedByPanel && input.down != 0u);
+        // Blocked while open; after a close, until what was down as it closed is let go (the key or button that closed it
+        // included; after a change on the Controls tab also the game's keys, any key can be one). A press after the close counts.
+        if (result.open)
+            g_downAtClose = 0u;
+        else if (g_wasOpen)
+        {
+            g_downAtClose = input.down;
+            ps2_host_input::panelClosed();
+        }
+        g_downAtClose &= input.down;
+        const bool keysHeld = !result.open && ps2_host_input::closeKeysHeld();
+        const bool block = result.open || g_downAtClose != 0u || keysHeld;
+        if (result.open && !g_wasOpen)
+            for (PanelPad &pad : g_pads)
+                pad.panelOpened();
         g_wasOpen = result.open;
         if (block != g_blockedByPanel && !ps2x::menu::isOpen())
         {

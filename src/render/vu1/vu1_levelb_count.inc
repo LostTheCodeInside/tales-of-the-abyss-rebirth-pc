@@ -14,6 +14,7 @@
 #include <limits>
 #include <unordered_map>
 #include <vector>
+#include "runtime/gs/gs_levelb.h"
 
 namespace lbc_rob
 {
@@ -37,6 +38,7 @@ namespace
             kTwoPass,
             kField44,
             kCharacter,
+            kFieldTwice,
             kOther,
             kFamilies
         };
@@ -48,7 +50,7 @@ namespace
             kNoModel,
             kKinds
         };
-        const char *const kFamilyName[kFamilies] = {"skinned", "field", "two-pass", "field44", "character", "other"};
+        const char *const kFamilyName[kFamilies] = {"skinned", "field", "two-pass", "field44", "character", "field-twice", "other"};
         const char *const kKindName[kKinds] = {"B", "near", "lights", "nomodel"};
         constexpr uint32_t kImageBytes = 0x4000u;
         constexpr uint32_t kEntrySlots = 8u;
@@ -63,6 +65,7 @@ namespace
             case 0x2768u: return kTwoPass;
             case 0x2B50u: return kField44;
             case 0x3968u: return kCharacter;
+            case 0x36F0u: return kFieldTwice;
             default: return kOther;
             }
         }
@@ -210,7 +213,8 @@ namespace
 
         Kind classify(const uint8_t *mem, Family family, bool scroll, uint32_t top, uint32_t itop)
         {
-            const bool model = family == kSkinned || family == kField || family == kTwoPass || (family == kField44 && scroll);
+            const bool model = family == kSkinned || family == kField || family == kTwoPass || (family == kField44 && scroll) ||
+                               (family == kFieldTwice && toa_lbgpu::fieldTwice() && toa_lbgpu::sidesKnown(mem));
             if (!model)
                 return kNoModel;
             uint32_t ambient;
@@ -268,6 +272,145 @@ namespace
                     return kNear;
             }
             return kLevelB;
+        }
+
+        // guardbox-1226: how far the card's colours or fog would be off for a field batch in front of the camera that leaves the program's clip box (x, y or
+        // far), in steps of 255. The program cuts such a triangle and gives each new corner the colour and fog of that place in space; the card, given the
+        // whole triangle, blends them straight across the screen. Between corners both are straight, so the largest difference is at a new corner.
+        // Jade's Mystic Arte showed it: glow triangles far larger than the screen, up to 16 steps off. Stops at the first difference above the limit.
+        float boxError(const uint8_t *mem, uint32_t top, uint32_t itop, float limit)
+        {
+            const uint32_t n = std::min(itop, 256u);
+            const auto vertex = [&](uint32_t k, uint32_t part) { return mem + ((top + 4u * k + part) & 0x3FFu) * 16u; };
+            uint64_t tag;
+            std::memcpy(&tag, mem + 0x3FAu * 16u, 8);
+            const bool fogged = ((tag >> 52) & 1u) != 0u; // the vertex packet's PRIM
+            bool varies = fogged;
+            for (uint32_t k = 1u; k < n && !varies; ++k)
+                varies = std::memcmp(vertex(0u, 2u), vertex(k, 2u), 16) != 0;
+            if (!varies)
+                return 0.0f; // one colour comes out the same either way
+            float rows[4][4], scale[4], clipX[4], clipY[4], fogK[4], light[4], tint[4], extra[4];
+            const auto load = [&](float *to, uint32_t qword, size_t bytes = 16u) { std::memcpy(to, mem + qword * 16u, bytes); };
+            load(rows[0], 0x3F0u, sizeof rows), load(scale, 0x3F7u), load(clipX, 0x3FDu), load(clipY, 0x3FEu);
+            load(fogK, 0x3F6u), load(light, 0x3D4u), load(tint, 0x3FBu), load(extra, 0x3FCu);
+            for (auto &row : rows)
+            {
+                row[0] = (row[0] - row[3] * 0.5f) * scale[0] * clipX[1];
+                row[1] = (row[1] - row[3] * 0.5f) * scale[1] * clipY[1];
+            }
+            struct Corner
+            {
+                float x, y, z, w;
+            };
+            Corner at[256];
+            uint8_t out[256], any = 0u; // bits: +x, -x, +y, -y, far
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                float p[4];
+                std::memcpy(p, vertex(k, 0u), 16);
+                Corner &c = at[k];
+                c.x = rows[3][0] + p[0] * rows[0][0] + p[1] * rows[1][0] + p[2] * rows[2][0];
+                c.y = rows[3][1] + p[0] * rows[0][1] + p[1] * rows[1][1] + p[2] * rows[2][1];
+                c.w = rows[3][3] + p[0] * rows[0][3] + p[1] * rows[1][3] + p[2] * rows[2][3];
+                c.z = clipX[2] + clipY[2] * c.w;
+                out[k] = static_cast<uint8_t>((c.x > c.w) | (c.x < -c.w) << 1 | (c.y > c.w) << 2 | (c.y < -c.w) << 3 | (c.z > c.w) << 4);
+                any |= out[k];
+            }
+            if (!any)
+                return 0.0f;
+            float worst = 0.0f;
+            for (uint32_t t = 0; t + 2u < n; ++t)
+            {
+                const uint32_t cross = out[t] | out[t + 1u] | out[t + 2u];
+                if (!cross || (out[t] & out[t + 1u] & out[t + 2u]))
+                    continue; // whole, or nothing of it left
+                float value[5][3]; // r, g, b, a, fog (before its clamp) at the three vertices
+                for (uint32_t i = 0; i < 3u; ++i)
+                {
+                    int32_t own[4];
+                    std::memcpy(own, vertex(t + i, 2u), 16);
+                    for (uint32_t c = 0; c < 4u; ++c)
+                        value[c][i] = std::min(static_cast<float>(own[c]) + (c < 3u ? light[c] * extra[0] : 0.0f), 255.0f) * tint[c];
+                    value[4][i] = fogged ? (at[t + i].w - fogK[3]) * fogK[2] : 0.0f;
+                }
+                float span = 0.0f;
+                for (const auto &v : value)
+                    span = std::max(span, std::max({v[0], v[1], v[2]}) - std::min({v[0], v[1], v[2]}));
+                const float w0 = std::min({at[t].w, at[t + 1u].w, at[t + 2u].w}), w1 = std::max({at[t].w, at[t + 1u].w, at[t + 2u].w});
+                const float ratio = std::sqrt(w1 / w0);
+                const float *fog = value[4];
+                const auto inside = [](float f) { return f >= 0.0f && f <= 255.0f; };
+                if (span * (ratio - 1.0f) <= std::max(limit, worst) * (ratio + 1.0f) && ((inside(fog[0]) && inside(fog[1]) && inside(fog[2])) || span <= limit))
+                    continue; // the most two such blends can differ by
+                // Cut at the planes a vertex is outside of; b: the share of each of the three vertices in a corner.
+                struct Part
+                {
+                    float b[3];
+                } poly[2][9];
+                uint32_t count = 3u, from = 0u;
+                for (uint32_t i = 0; i < 3u; ++i)
+                    for (uint32_t c = 0; c < 3u; ++c)
+                        poly[0][i].b[c] = i == c ? 1.0f : 0.0f;
+                for (uint32_t plane = 0; plane < 5u && count >= 3u; ++plane)
+                {
+                    if (!(cross & (1u << plane)))
+                        continue;
+                    float side[3];
+                    for (uint32_t i = 0; i < 3u; ++i)
+                    {
+                        const Corner &c = at[t + i];
+                        side[i] = c.w - (plane == 0u ? c.x : plane == 1u ? -c.x : plane == 2u ? c.y : plane == 3u ? -c.y : c.z);
+                    }
+                    const auto dist = [&](const Part &p) { return p.b[0] * side[0] + p.b[1] * side[1] + p.b[2] * side[2]; };
+                    const Part *in = poly[from];
+                    Part *to = poly[from ^= 1u];
+                    uint32_t made = 0u;
+                    for (uint32_t i = 0; i < count; ++i)
+                    {
+                        const Part &a = in[i], &b = in[(i + 1u) % count];
+                        const float da = dist(a), db = dist(b);
+                        if (da >= 0.0f && made < 9u)
+                            to[made++] = a;
+                        if ((da >= 0.0f) != (db >= 0.0f) && made < 9u)
+                        {
+                            const float s = da / (da - db);
+                            for (uint32_t c = 0; c < 3u; ++c)
+                                to[made].b[c] = a.b[c] + (b.b[c] - a.b[c]) * s;
+                            ++made;
+                        }
+                    }
+                    count = made;
+                }
+                for (uint32_t i = 0; count >= 3u && i < count; ++i)
+                {
+                    const float *b = poly[from][i].b;
+                    const float w = b[0] * at[t].w + b[1] * at[t + 1u].w + b[2] * at[t + 2u].w;
+                    for (uint32_t c = 0; c < 5u; ++c)
+                    {
+                        float own = 0.0f, card = 0.0f;
+                        for (uint32_t k = 0; k < 3u; ++k)
+                        {
+                            const float v = c == 4u ? std::clamp(value[c][k], 0.0f, 255.0f) : value[c][k];
+                            own += b[k] * value[c][k];
+                            card += b[k] * at[t + k].w / w * v;
+                        }
+                        worst = std::max(worst, std::fabs((c == 4u ? std::clamp(own, 0.0f, 255.0f) : own) - card));
+                    }
+                }
+                if (worst > limit)
+                    return worst;
+            }
+            return worst;
+        }
+
+        // The card cuts a batch at the box (vs_vu1_cut: 21 heavy vertices for each triangle, 3 to 7 ns a vertex on the card) only where the picture would be off without it.
+        // By itself only in a fight at 60 (g_boxCut). PS2X_LEVELB_BOX (test): 0 = never, 1 = everywhere.
+        bool leavesBox(const uint8_t *mem, uint32_t top, uint32_t itop)
+        {
+            static const float limit = [] { const char *v = std::getenv("PS2X_LEVELB_BOX_STEPS"); return v && *v ? static_cast<float>(std::atof(v)) : 1.0f; }();
+            static const int knob = [] { const char *v = std::getenv("PS2X_LEVELB_BOX"); return v && *v ? std::atoi(v) : -1; }();
+            return (knob < 0 ? toa_lbgpu::g_boxCut.load(std::memory_order_relaxed) : knob != 0) && boxError(mem, top, itop, limit) > limit;
         }
 
         double ms(uint64_t ns) { return static_cast<double>(ns) / 1e6; }

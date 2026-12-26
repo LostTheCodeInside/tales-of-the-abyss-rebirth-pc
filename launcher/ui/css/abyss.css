@@ -1,0 +1,352 @@
+/* Theme "The Abyss": the launcher built like the game's own camp menu. The parts and their jobs:
+   brown mount = holds the plates you press; lit plate and pen nib = the chosen one; gold bar = a heading; ruled line = a row;
+   staff at the foot = where help stands. Flat colours; everything is drawn here, nothing comes from the game.
+   tokens.css "light" is below it, so a token that is not named here still has a value. */
+
+@font-face { font-family: "ToA Abyss"; src: url("fonts/abyss.ttf") format("truetype"); font-weight: 400 700; font-display: block; }
+@font-face { font-family: "ToA Abyss Narrow"; src: url("fonts/abyss-narrow.ttf") format("truetype"); font-weight: 400 700; font-display: block; }
+
+:root[data-look="abyss"] {
+  --md-ref-typeface-brand: "ToA Abyss Narrow", "Arial Narrow", "Segoe UI", system-ui, sans-serif;
+  --md-ref-typeface-plain: "ToA Abyss", "Segoe UI", system-ui, sans-serif;
+  --md-sys-typescale-display-large: 600 66px/62px var(--md-ref-typeface-brand);
+  --md-sys-typescale-display-medium: 600 50px/54px var(--md-ref-typeface-brand);
+  --md-sys-typescale-headline-small: 600 24px/28px var(--md-ref-typeface-brand);
+  --md-sys-typescale-title-large: 600 24px/28px var(--md-ref-typeface-brand);
+  --md-sys-typescale-title-medium: 600 17px/24px var(--md-ref-typeface-plain);
+  --md-sys-typescale-body-medium: 400 15px/20px var(--md-ref-typeface-plain);
+  --md-sys-typescale-body-small: 400 13px/16px var(--md-ref-typeface-plain);
+
+  --md-sys-shape-corner-extra-small: 2px;
+  --md-sys-shape-corner-small: 3px;
+  --md-sys-shape-corner-medium: 3px;
+  --md-sys-shape-corner-large: 4px;
+  --md-sys-shape-corner-extra-large: 4px;
+  --md-sys-shape-corner-full: 4px;
+
+  --abyss-mount: #4e3223;
+  --abyss-bar: #69500e;
+  --abyss-on-bar: #fbf4d8;
+  --abyss-plate: #ece5c6;
+  --abyss-lit: #fdf5b8;
+  --abyss-red: #7d161c; /* names on plates */
+  --abyss-rule: #a58a45;
+  --abyss-inset: 28px;
+
+  --md-sys-color-primary: #8c1c22;
+  --md-sys-color-on-primary: #fff7df;
+  --md-sys-color-primary-container: #fdf5b8;
+  --md-sys-color-on-primary-container: #7d161c;
+  --md-sys-color-secondary: #4e3223;
+  --md-sys-color-on-secondary: #fbf4d8;
+  --md-sys-color-secondary-container: #d9c78c;
+  --md-sys-color-on-secondary-container: #35200f;
+  --md-sys-color-tertiary: #69500e;
+  --md-sys-color-on-tertiary: #fbf4d8;
+  --md-sys-color-tertiary-container: #e8cc74;
+  --md-sys-color-on-tertiary-container: #2d2100;
+  /* red is the menu's own text colour, so errors are orange (they always have their sign and text too) */
+  --md-sys-color-error: #9c2f00;
+  --md-sys-color-on-error: #ffffff;
+  --md-sys-color-error-container: #f4cfa9;
+  --md-sys-color-on-error-container: #3a0f00;
+  --md-sys-color-surface: #d8c68d; /* also theme.h */
+  --md-sys-color-on-surface: #2e1b10;
+  --md-sys-color-on-surface-variant: #573d2a;
+  --md-sys-color-surface-dim: #c9b678;
+  --md-sys-color-surface-bright: #f4f0dc;
+  --md-sys-color-surface-container-lowest: #f8f5e6;
+  --md-sys-color-surface-container-low: #d8c68d;
+  --md-sys-color-surface-container: #efead2;
+  --md-sys-color-surface-container-high: #e6dfbd;
+  --md-sys-color-surface-container-highest: #dcd2a4;
+  --md-sys-color-outline: #75602c;
+  --md-sys-color-outline-variant: #b8a260;
+  --md-sys-color-inverse-surface: #3b2417;
+  --md-sys-color-inverse-on-surface: #fbf4d8;
+  --md-sys-color-inverse-primary: #fdf5b8;
+  --toa-success: #3d5c14;
+  --toa-face-triangle: #1c6a55;
+  --toa-face-circle: #a03a12;
+  --toa-face-cross: #2c4f9c;
+  --toa-face-square: #8a2f7a;
+}
+/* On the brown mount and on the gold bars the focus ring is the lit yellow */
+:root[data-look="abyss"] :is(.group, .padmap__body, .padmap__top, .hero__overline, .banner__overline, .bindings__head, .log-card__head, .table-card__head, .side-tabs) {
+  --md-sys-color-secondary: #fdf5b8;
+}
+
+/* ---- The menu ---------------------------------------------------------------------------------------------- */
+
+:root[data-look="abyss"] .app { grid-template: minmax(0, 1fr) auto / 210px minmax(0, 1fr); }
+:root[data-look="abyss"] .rail {
+  --md-sys-color-secondary: #fdf5b8;
+  --md-sys-color-tertiary: #e8cc74;
+  --md-sys-color-on-tertiary: #2d2100;
+  --md-sys-color-tertiary-container: #69500e;
+  --md-sys-color-on-tertiary-container: #fbf4d8;
+  --md-sys-color-on-surface: #fbf4d8;
+  --md-sys-color-on-surface-variant: #e6d9b0;
+  --md-sys-color-surface-container-high: #3b2417;
+  --md-sys-color-secondary-container: #ece5c6;
+  --md-sys-color-on-secondary-container: #35200f;
+  --md-sys-color-error: #ffb68f;
+  align-items: stretch;
+  gap: 8px;
+  margin: 16px 0 0 34px;
+  padding: 14px 12px;
+  border-radius: 12px;
+  background: var(--abyss-mount);
+}
+:root[data-look="abyss"] .rail__item {
+  position: relative;
+  flex-direction: row;
+  gap: 10px;
+  width: auto;
+  height: 46px;
+  min-height: 0;
+  padding: 0 12px;
+  border-radius: 2px;
+  background: var(--abyss-plate);
+  color: var(--abyss-red);
+}
+:root[data-look="abyss"] .rail__item:hover { background: #f8f3dc; }
+:root[data-look="abyss"] .rail__item:active { background: var(--abyss-lit); }
+:root[data-look="abyss"] .rail__item:is(:focus-visible, .pad-focus) { outline-offset: 2px; }
+:root[data-look="abyss"] .rail__indicator { width: 22px; height: 22px; overflow: visible; background: none; border-radius: 0; }
+:root[data-look="abyss"] .rail__indicator::before { display: none; }
+:root[data-look="abyss"] .rail__indicator .icon { width: 22px; height: 22px; }
+:root[data-look="abyss"] .rail__label { font: 600 21px/24px var(--md-ref-typeface-brand); letter-spacing: 0.01em; }
+:root[data-look="abyss"] .rail__item[aria-current="page"] { background: var(--abyss-lit); color: var(--abyss-red); }
+:root[data-look="abyss"] .rail__item[aria-current="page"] .rail__indicator { color: inherit; clip-path: none; }
+:root[data-look="abyss"] .rail__item[aria-current="page"] .rail__label { font-weight: 700; }
+/* the pen nib on the open page */
+:root[data-look="abyss"] .rail__item[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: -40px;
+  top: 50%;
+  width: 48px;
+  height: 26px;
+  margin-top: -7px;
+  transform: rotate(-14deg);
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 44 24'%3E%3Cpath d='M43 12C34 9.5 29 6 24 2.5L15 5V19L24 21.5C29 18 34 14.5 43 12Z' fill='%23f6efcf' stroke='%232c1a10' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M42 12H26' stroke='%232c1a10' stroke-width='1.3'/%3E%3Ccircle cx='24.5' cy='12' r='2.1' fill='%232c1a10'/%3E%3Cpath d='M1 7.5h14v9H1z' fill='%239a7424' stroke='%232c1a10' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M5.5 7.5v9M10 7.5v9' stroke='%232c1a10' stroke-width='1.2'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+:root[data-look="abyss"] .rail-update { width: auto; border-radius: 2px; }
+:root[data-look="abyss"] .rail-update--strong { background: var(--md-sys-color-tertiary); color: var(--md-sys-color-on-tertiary); }
+:root[data-look="abyss"] .rail-update--error { background: var(--md-sys-color-surface-container-high); }
+:root[data-look="abyss"] .rail__status { flex-direction: row; justify-content: center; font: 600 15px/20px var(--md-ref-typeface-plain); }
+
+/* ---- The page: paper panels with a gold bar over each heading ------------------------------------------------ */
+
+:root[data-look="abyss"] .pane { margin: 0; border-radius: 0; background: transparent; }
+:root[data-look="abyss"] .page { padding: 16px 20px 24px; }
+:root[data-look="abyss"] :is(.card, .hero, .banner, .art) { box-shadow: inset 0 0 0 1px var(--abyss-rule); }
+:root[data-look="abyss"] .card--high { background: var(--md-sys-color-surface-container); }
+
+:root[data-look="abyss"] :is(.hero, .banner) { row-gap: 0; padding: 0 var(--abyss-inset) 24px; align-items: start; }
+:root[data-look="abyss"] .hero { min-height: 0; }
+:root[data-look="abyss"] .hero.is-running { background: var(--md-sys-color-surface-container); }
+:root[data-look="abyss"] :is(.hero__text, .banner__text) { display: contents; }
+:root[data-look="abyss"] :is(.hero__text, .banner__text) > * { grid-column: 1; justify-self: start; }
+:root[data-look="abyss"] :is(.hero__overline, .banner__overline) {
+  grid-column: 1 / -1;
+  justify-self: stretch;
+  min-height: 40px;
+  margin: 0 calc(-1 * var(--abyss-inset)) 20px;
+  padding: 7px 20px;
+  background: var(--abyss-bar);
+  color: var(--abyss-on-bar);
+  font: 500 16px/20px var(--md-ref-typeface-plain);
+  letter-spacing: 0;
+}
+:root[data-look="abyss"] .banner__overline--status { align-items: center; }
+:root[data-look="abyss"] .banner__overline-text { padding: 0; }
+:root[data-look="abyss"] .banner__overline .chip { color: inherit; box-shadow: inset 0 0 0 1px currentColor; }
+:root[data-look="abyss"] .serial { height: 26px; color: inherit; box-shadow: inset 0 0 0 1px currentColor; }
+:root[data-look="abyss"] .hero h1 { margin: 4px 0 26px; max-width: none; letter-spacing: -0.005em; }
+:root[data-look="abyss"] .banner__text > .button--text { margin-left: -10px; } /* its sign stands under the text */
+:root[data-look="abyss"] .banner h1 { margin: 0; letter-spacing: 0; }
+:root[data-look="abyss"] .hero .disc { --disc: clamp(150px, 25cqw, 300px); grid-column: 2; grid-row: 2 / span 3; margin-right: 8px; }
+:root[data-look="abyss"] :is(.preview, .banner__corner, .meters) { grid-column: 2; grid-row: 2 / span 5; }
+:root[data-look="abyss"] .padmap { grid-column: 1 / -1; margin-top: 22px; }
+@media (max-width: 860px) {
+  :root[data-look="abyss"] .banner:not(.banner--pad, .banner--saves) :is(.preview, .banner__corner) { grid-column: 1; grid-row: auto; margin-top: 16px; }
+}
+
+/* Play: a lit plate in its own mount */
+:root[data-look="abyss"] .hero__go { margin: 8px 0 0 8px; gap: 12px 28px; }
+:root[data-look="abyss"] .button--hero {
+  --toa-cut: 0px;
+  --toa-cut-fill: transparent;
+  height: 68px;
+  border-radius: 2px;
+  background: var(--abyss-lit);
+  color: var(--abyss-red);
+  box-shadow: 0 0 0 8px var(--abyss-mount);
+  font: 700 32px/36px var(--md-ref-typeface-brand);
+  letter-spacing: 0.01em;
+}
+:root[data-look="abyss"] .button--hero:not(:disabled):is(:hover, :active) { --toa-cut: 0px; border-radius: 2px; }
+:root[data-look="abyss"] .button--hero:is(:focus-visible, .pad-focus) { outline-offset: 10px; }
+:root[data-look="abyss"] .button--hero:disabled { background: var(--md-sys-color-surface-container-highest); color: #6b543f; box-shadow: 0 0 0 8px var(--md-sys-color-outline-variant); }
+:root[data-look="abyss"] .hero .summary { margin: 26px 0 0; }
+:root[data-look="abyss"] .summary .chip { background: var(--md-sys-color-surface-container-high); font: 500 15px/20px var(--md-ref-typeface-plain); }
+:root[data-look="abyss"] .summary .chip:hover { background: var(--abyss-lit); }
+
+:root[data-look="abyss"] .disc {
+  background: repeating-radial-gradient(circle, #cdb878 0 7px, #a88e4a 7px 8px);
+  box-shadow: inset 0 0 0 2px #69500e, inset 0 0 0 12px #bfa65c;
+}
+:root[data-look="abyss"] .disc__label { background: radial-gradient(circle, #efead2 0 14%, #2e1b10 14% 17%, var(--abyss-mount) 17%); }
+:root[data-look="abyss"] .disc__label::after { background: var(--abyss-lit); border-radius: 0; }
+:root[data-look="abyss"] .disc.is-missing { background: transparent; box-shadow: none; }
+:root[data-look="abyss"] .disc.is-missing .disc__label { background: none; box-shadow: inset 0 0 0 2px var(--md-sys-color-outline-variant); }
+
+/* A gold bar and the panel under it are one piece */
+:root[data-look="abyss"] .card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 16px;
+  margin: 20px 0 0;
+  padding: 7px 20px;
+  background: var(--abyss-bar);
+  color: var(--abyss-on-bar);
+}
+:root[data-look="abyss"] .card-header > .subheader { color: inherit; }
+:root[data-look="abyss"] .card-header__line { margin: 0; color: inherit; }
+:root[data-look="abyss"] :is(.bindings__head, .log-card__head, .table-card__head) { background: var(--abyss-bar); color: var(--abyss-on-bar); }
+:root[data-look="abyss"] .table-card__head { flex-wrap: wrap; padding: 6px 12px 6px 20px; min-height: 44px; }
+:root[data-look="abyss"] :is(.log-card__title, .table-card__title) { font: 600 20px/24px var(--md-ref-typeface-brand); }
+:root[data-look="abyss"] :is(.log-card__head, .table-card__head) :is(.log-card__count, .button, .icon-button, .muted) { color: var(--abyss-on-bar); }
+:root[data-look="abyss"] :is(.log-card__head, .table-card__head) .button:not(.button--text) { background: transparent; box-shadow: inset 0 0 0 1px currentColor; }
+:root[data-look="abyss"] :is(.log-card__head, .table-card__head) :is(.button, .icon-button):disabled { color: color-mix(in srgb, var(--abyss-on-bar) 55%, transparent); }
+:root[data-look="abyss"] .bindings__head { font: 600 15px/20px var(--md-ref-typeface-plain); }
+:root[data-look="abyss"] .bindings__group { border-top: none; font: 600 19px/24px var(--md-ref-typeface-brand); }
+:root[data-look="abyss"] .disc-card { padding: 0 var(--abyss-inset) 20px; }
+:root[data-look="abyss"] .disc-card__info > .small:first-child {
+  margin: 0 calc(-1 * var(--abyss-inset)) 6px;
+  padding: 7px 20px;
+  background: var(--abyss-bar);
+  color: var(--abyss-on-bar);
+  font: 600 20px/24px var(--md-ref-typeface-brand);
+}
+:root[data-look="abyss"] .binding + .binding { border-top: 1px solid; }
+:root[data-look="abyss"] :is(.list > *, .binding, .item, .save-item, .ai-panel > *) {
+  border-image: linear-gradient(to right, transparent 20px, var(--abyss-rule) 20px calc(100% - 20px), transparent calc(100% - 20px)) 1;
+}
+:root[data-look="abyss"] :is(.save-item, .import-list .item) { border-image: linear-gradient(var(--abyss-rule), var(--abyss-rule)) 1; }
+:root[data-look="abyss"] .table-card__head + .item { border-top: none; }
+
+/* ---- Controls of a row --------------------------------------------------------------------------------------- */
+
+:root[data-look="abyss"] .group { gap: 4px; padding: 5px; border-radius: 4px; background: var(--abyss-mount); }
+:root[data-look="abyss"] .group__item,
+:root[data-look="abyss"] .group__item:first-child,
+:root[data-look="abyss"] .group__item:last-child { height: 34px; border-radius: 1px; background: var(--abyss-plate); color: var(--md-sys-color-on-surface-variant); }
+:root[data-look="abyss"] .group__item[aria-checked="true"] { --toa-cut: 0px; --toa-cut-fill: transparent; background: var(--abyss-lit); color: var(--abyss-red); }
+:root[data-look="abyss"] .group__item:is(:focus-visible, .pad-focus) { outline: 3px solid var(--abyss-red); outline-offset: -3px; } /* inside the plate: the lit yellow would be lost beside it */
+:root[data-look="abyss"] .group:has(:disabled) { background: var(--md-sys-color-outline-variant); }
+:root[data-look="abyss"] .group__item:disabled { background: var(--md-sys-color-surface-container-high); color: color-mix(in srgb, var(--md-sys-color-on-surface) 45%, transparent); }
+:root[data-look="abyss"] .group__item[aria-checked="true"]:disabled { background: var(--md-sys-color-surface-container-lowest); }
+:root[data-look="abyss"] .switch::after { border-radius: 2px; }
+/* a gauge like the bars beside a party member: a bar on a dark foot line */
+:root[data-look="abyss"] .slider::-webkit-slider-runnable-track {
+  height: 14px;
+  border-radius: 0;
+  background: linear-gradient(to right, var(--md-sys-color-primary) 0 var(--fill), #c9b272 var(--fill) 100%);
+  box-shadow: 0 2px 0 var(--abyss-mount);
+}
+:root[data-look="abyss"] .slider::-webkit-slider-thumb { width: 10px; height: 30px; margin-top: -7px; border-radius: 1px; background: var(--abyss-mount); box-shadow: 0 0 0 3px var(--md-sys-color-surface-container); }
+:root[data-look="abyss"] :is(.progress, .space) { background: #c9b272; border-radius: 0; }
+:root[data-look="abyss"] :is(.progress::after, .space__used) { border-radius: 0; }
+:root[data-look="abyss"] .button--tonal:not(:disabled) { background: var(--abyss-mount); color: var(--abyss-on-bar); }
+:root[data-look="abyss"] .button--outlined:not(:disabled) { box-shadow: inset 0 0 0 1px var(--md-sys-color-outline); color: var(--md-sys-color-on-surface); }
+:root[data-look="abyss"] .chip-tonal { background: var(--md-sys-color-surface-container-highest); color: var(--md-sys-color-on-surface); }
+:root[data-look="abyss"] .chip-tonal__level { opacity: 1; }
+:root[data-look="abyss"] .mc__slot { color: var(--md-sys-color-on-surface); mix-blend-mode: normal; padding: 2px 8px; background: var(--abyss-plate); }
+
+:root[data-look="abyss"] .bind__none { color: var(--md-sys-color-on-surface-variant); }
+:root[data-look="abyss"] .padmap__body { background: var(--abyss-mount); }
+:root[data-look="abyss"] .padmap__body .key { background: var(--abyss-plate); }
+:root[data-look="abyss"] .padmap__body .key:hover { background: #f8f3dc; }
+:root[data-look="abyss"] .padmap__body .key.is-unbound { background: transparent; box-shadow: inset 0 0 0 1px var(--abyss-rule); color: #d9c78c; }
+:root[data-look="abyss"] :is(.padmap__body, .padmap__top) .key.is-live { background: var(--abyss-lit); color: var(--abyss-red); }
+:root[data-look="abyss"] .key--bumper { background: var(--abyss-mount); color: var(--abyss-on-bar); }
+:root[data-look="abyss"] .key--bumper:hover { background: #6a4835; }
+:root[data-look="abyss"] .key--stick { box-shadow: inset 0 0 0 2px var(--abyss-rule); }
+:root[data-look="abyss"] .key--stick:is(:focus-visible, .pad-focus) { outline-color: var(--abyss-mount); outline-offset: -5px; } /* its neighbours touch it */
+:root[data-look="abyss"] .key.is-selected { box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
+:root[data-look="abyss"] .padmap__stick-label { color: var(--abyss-on-bar); }
+:root[data-look="abyss"] .swatch--live { background: var(--abyss-lit); box-shadow: inset 0 0 0 1px var(--md-sys-color-outline); }
+
+:root[data-look="abyss"] .log:is(:focus-visible, .pad-focus) { outline-offset: -3px; }
+
+/* ---- Dialogs and messages -------------------------------------------------------------------------------------- */
+
+:root[data-look="abyss"] .dialog { padding: 0 24px 20px; background: var(--md-sys-color-surface-container); box-shadow: 0 0 0 8px var(--abyss-mount); }
+:root[data-look="abyss"] .dialog__title { margin: 0 -24px 18px; padding: 8px 20px; background: var(--abyss-bar); color: var(--abyss-on-bar); text-align: start; }
+:root[data-look="abyss"] .dialog__icon { position: absolute; left: 20px; top: 10px; margin: 0; color: var(--abyss-on-bar); }
+:root[data-look="abyss"] .dialog__icon + .dialog__title { padding-left: 56px; text-align: start; }
+:root[data-look="abyss"] .drop-hint { background: var(--abyss-lit); }
+
+/* ---- The foot: a staff between two bar lines, where help stands ------------------------------------------------ */
+
+.help-line[hidden] { display: none; }
+:root[data-look="abyss"] .help-line {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  height: 29px;
+  margin: 14px 20px 16px;
+  overflow: hidden;
+  border: solid var(--abyss-mount);
+  border-width: 0 4px;
+  background: repeating-linear-gradient(to bottom, #8a7030 0 1px, transparent 1px 7px);
+  color: #35200f;
+  font: 500 16px/20px var(--md-ref-typeface-plain);
+  white-space: nowrap;
+}
+:root[data-look="abyss"] .help-line[hidden] { display: none; }
+.help-line > span { flex: none; display: inline-flex; align-items: center; gap: 8px; height: 29px; padding: 0 12px; background: var(--md-sys-color-surface); }
+.help-line > span:first-child { margin-left: 14px; }
+.help-line > .help-line__text { flex: 0 1 auto; min-width: 0; margin: 0 14px 0 auto; }
+.help-line kbd { min-width: 26px; padding: 0 8px; border-radius: 3px; background: var(--abyss-mount); color: var(--abyss-on-bar); font: 600 13px/22px var(--md-ref-typeface-plain); text-align: center; }
+
+/* ---- Window sizes ----------------------------------------------------------------------------------------------- */
+
+@media (max-width: 1060px) { /* icon over name, as in the plain launcher */
+  :root[data-look="abyss"] { --abyss-inset: 16px; }
+  :root[data-look="abyss"] .app { grid-template-columns: 138px minmax(0, 1fr); }
+  :root[data-look="abyss"] .rail { padding: 12px 6px; }
+  :root[data-look="abyss"] .rail__item { flex-direction: column; justify-content: center; gap: 0; height: 52px; padding: 0; }
+  :root[data-look="abyss"] .rail__label { font-size: 17px; line-height: 19px; }
+  :root[data-look="abyss"] .rail__item[data-page="achievements"] .rail__label { font-size: 13px; }
+  :root[data-look="abyss"] :is(.rail__indicator, .rail__indicator .icon) { width: 19px; height: 19px; }
+  :root[data-look="abyss"] .rail__item[aria-current="page"]::before { left: -38px; }
+  :root[data-look="abyss"] .rail__item[data-page="achievements"][aria-current="page"]::before { left: -43px; }
+  :root[data-look="abyss"] .rail__status { font-size: 13px; }
+  :root[data-look="abyss"] .hero h1 { font-size: 54px; line-height: 52px; }
+  :root[data-look="abyss"] .padmap__top { padding: 0 24px; }
+  :root[data-look="abyss"] .padmap__body { gap: 14px 6px; padding: 22px 10px 26px; }
+}
+@media (max-height: 660px) {
+  :root[data-look="abyss"] .rail { gap: 6px; padding-block: 8px; overflow: visible; }
+  :root[data-look="abyss"] .rail__item { height: 40px; min-height: 0; }
+  :root[data-look="abyss"] .help-line { margin-block: 10px; }
+}
+/* the sections of Settings are a second small menu: a row over the card, a column beside it in wide windows */
+:root[data-look="abyss"] #page-settings > .side-tabs { margin: 16px 0 12px; gap: 5px; padding: 8px; border-radius: 8px; background: var(--abyss-mount); }
+:root[data-look="abyss"] .side-tabs__item { height: 36px; padding: 0 14px; border-radius: 1px; background: var(--abyss-plate); color: var(--abyss-red); font: 600 18px/22px var(--md-ref-typeface-brand); }
+:root[data-look="abyss"] .side-tabs__item:hover { background: #f8f3dc; }
+:root[data-look="abyss"] .side-tabs__item[aria-current] { background: var(--abyss-lit); color: var(--abyss-red); }
+:root[data-look="abyss"] .side-tabs__item:is(:focus-visible, .pad-focus) { outline-color: var(--abyss-lit); }
+:root[data-look="abyss"] #page-settings > .side-tabs ~ .card-header { margin-top: 0; }
+@media (min-width: 1200px) {
+  :root[data-look="abyss"] #page-settings:not([hidden]) { grid-template-columns: 184px minmax(0, 1fr); column-gap: 20px; }
+  :root[data-look="abyss"] #page-settings > .side-tabs { margin: 0 0 20px; padding: 10px; }
+  :root[data-look="abyss"] .side-tabs__item { height: 38px; padding: 0 12px; }
+}
+
+@media (min-width: 1060.02px) { :root[data-look="abyss"] .rail__item[data-page="achievements"] .rail__label { font-size: 17px; } }

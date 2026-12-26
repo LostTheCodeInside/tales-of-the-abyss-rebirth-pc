@@ -1,5 +1,6 @@
 #include "port_overlay.h"
 
+#include "panel_binds.h"
 #include "panel_live.h"
 #include "panel_raster.h"
 #include "ps2_save_icon.h"
@@ -7,9 +8,11 @@
 #include "../../launcher/config.h"
 #include "../autosave.h"
 #include "../autosave_card.h"
+#include "../battle_subs.h"
 #include "../cutscene_skip.h"
 #include "../l2_switch.h"
 #include "../title_menu.h"
+#include "../achievements_card.h"
 #include "../side_quests.h"
 #include "../sq_map_marks.h"
 #include "../render/live_knobs.h"
@@ -21,6 +24,7 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ps2_button_icons.h"
 #include "runtime/ps2_hold.h"
+#include "runtime/ps2_input_options.h"
 #include "ps2x/iop/audio_volume.h"
 
 #include <algorithm>
@@ -30,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -42,9 +47,9 @@ namespace toa::overlay
         using ps2x::hold::PanelResult;
         namespace hb = ps2x::hold;
 
-        constexpr auto kComboHold = std::chrono::milliseconds(1000); // SELECT + START held this long opens the panel
         constexpr auto kRepeatDelay = std::chrono::milliseconds(400);
         constexpr auto kRepeatEvery = std::chrono::milliseconds(80);
+        constexpr auto kNoticeIconEvery = std::chrono::milliseconds(10); // the notice's save icon: on every host frame (60 a second), as in the game
         constexpr auto kRepresentEvery = std::chrono::milliseconds(33); // while held: the last picture again, ~30 Hz
         constexpr auto kNoPresentGiveUp = std::chrono::milliseconds(1500);
         // the notice's OK counts only for a press that starts this long after the card's first non-empty picture (a submit
@@ -60,6 +65,7 @@ namespace toa::overlay
         constexpr uint64_t kQuestId = (uint64_t(1) << 63) | 0x50414E04u;  // the side-quest card (sq-markers-070)
         constexpr uint32_t kCoverColor = 0xFF000000u; // the screen while a cutscene skip runs: black (alpha top byte)
         constexpr uint32_t kDimColor = 0x73000000u; // black at 45 % (alpha in the top byte)
+        constexpr auto kBindWait = std::chrono::seconds(8);          // the Controls tab: an awaited press that does not come
 
         enum Row : int
         {
@@ -78,7 +84,8 @@ namespace toa::overlay
             TabDisplay = 0,
             TabAudio,
             TabGame,
-            TabQuests
+            TabQuests, // only with g.questTab
+            TabControls
         };
 
         struct Choice
@@ -93,16 +100,38 @@ namespace toa::overlay
             bool pcsx2 = false;  // PCSX2 GS presents it (pcsx2gs_set_panel; the library is checked at open)
             bool open = false;
             int selected = 0; // -1: the tab strip
-            int tab = 0;      // TabDisplay, TabAudio, TabGame, TabQuests (with the Side quests tab only)
+            int tab = 0;      // a Tab (TabQuests with the Side quests tab only)
             // the Audio tab: in force (ps2x::audio_volume) and as at open; the Game tab: as shown and as at open
-            int audio[panel_live::kAudioCount] = {100, 100, 100}, audioLoaded[panel_live::kAudioCount] = {100, 100, 100};
-            bool game[panel_live::kGameCount] = {}, gameLoaded[panel_live::kGameCount] = {};
+            int audio[panel_live::kAudioCount] = {100, 100, 100, 100}, audioLoaded[panel_live::kAudioCount] = {100, 100, 100, 100};
+            int game[panel_live::kGameCount] = {}, gameLoaded[panel_live::kGameCount] = {}; // the chosen option of each row
             bool gameKnown = false; // the live switches' values were read (at the first open; the panel's own after)
             bool questTab = false; // the Side quests tab is there (side_quests installed)
             int questMode = 1, questLoaded = 1; // Off / Missable only / All, as shown and as at open
             bool storyOn = true, storyLoaded = true; // the Story row: the main quest's star on the world map
             int questView = 0; // the List row: Open / Waiting / Done, Open each time the panel opens
             int questScroll = 0; // the Side quests tab: the first list entry shown (selected questHead().. = the list's entries)
+            // The Controls tab (controls-panel-1226): player 1's bindings, live and in toa.ini at each change.
+            struct Binds
+            {
+                bool known = false;             // `now` is what the game runs with
+                panel_binds::Bindings now;
+                panel_binds::Settings settings; // the pad's other [Pad1] keys
+                std::optional<panel_binds::Settings> file; // [Pad1] as last read or written (empty = it could not be read)
+                int route = -1; // the gamepad that plays the bindings of one that is not there; toa.ini keeps the numbers
+                std::vector<panel_binds::Bindings> undo;
+                int cell = panel_binds::Pad, chip = 0, scroll = 0;
+                std::string text; // the line under the list after a change ("" = the usual one)
+                bool saved = false, confirmReset = false, noPad = false;
+                bool sony = false;
+                // the awaited press
+                bool waiting = false, focused = false;
+                size_t action = 0;
+                std::vector<int> devices;                  // the pads listened to
+                std::vector<std::string> keysBefore, padBefore; // down since before the waiting began
+                std::string modifier;                           // Shift, Ctrl or Alt, down: taken when it is let go
+                Clock::time_point until{};
+                int seconds = 0;
+            } binds;
             // the ini's values as the panel shows them (loaded at open), and what the file had then
             config::Sections ini;
             std::vector<Choice> choices[RowCount];
@@ -113,8 +142,6 @@ namespace toa::overlay
             std::string status;
             bool saveFailed = false;
             // input
-            Clock::time_point comboSince{};
-            bool comboLatched = false; // opened by the combo: not again until SELECT / START are let go
             uint32_t repeatBit = 0u;
             Clock::time_point repeatAt{};
             // drawing
@@ -134,8 +161,11 @@ namespace toa::overlay
             bool noticePending = false;   // still to show at this boot
             int noticeTries = 0;
             Clock::time_point noticeAt{}; // not before (first: a few seconds after start, so the game presents)
-            Clock::time_point ringAt{};
-            Clock::time_point ringClock{};
+            Clock::time_point iconAt{};
+            Clock::time_point iconClock{};
+            PanelImage noticeCard; // drawn once per area; only the icon moves
+            NoticeIcon noticeIcon{};
+            uint32_t cardW = 0, cardH = 0;
             bool panelOff = false; // PS2X_PORT_PANEL=0: only the cutscene skip's pill
             // the cutscene skip's pill (cutscene-skip-1214), shown while the panel is closed
             struct Skip
@@ -153,6 +183,8 @@ namespace toa::overlay
                 uint32_t serial = 0; // the message drawn (0: none)
                 uint32_t w = 0, h = 0;
             } quest;
+            achievements::Cards earned; // what was earned, waiting for its card
+            Clock::time_point earnedAt{};
         };
         State g;
         void questHide();
@@ -400,9 +432,495 @@ namespace toa::overlay
             std::vector<std::string> t = {"Display", "Audio", "Game"};
             if (g.questTab)
                 t.push_back("Side quests");
+            t.push_back("Controls");
             return t;
         }
-        int tabCount() { return g.questTab ? 4 : 3; }
+        int tabCount() { return g.questTab ? 5 : 4; }
+        int tabIndex(int tab) { return tab == TabControls ? tabCount() - 1 : tab; } // its place on the strip
+        int tabAt(int index) { return index == tabCount() - 1 ? static_cast<int>(TabControls) : index; }
+
+        namespace input = ps2_host_input;
+
+        // Pads: PlayStation shapes or letters by the pad the bindings are for (the first one there).
+        void bindsPads()
+        {
+            bool sony = false;
+            const std::vector<input::ConnectedPad> pads = input::connectedPads();
+            if (!pads.empty())
+            {
+                const input::ConnectedPad *pad = &pads.front();
+                for (const input::ConnectedPad &p : pads)
+                    if (std::any_of(g.binds.now.begin(), g.binds.now.end(),
+                                    [&](const panel_binds::Binding &b) { return !b.pad.empty() && b.device == p.device; }))
+                    {
+                        pad = &p;
+                        break;
+                    }
+                sony = panel_binds::sonyPad(pad->name);
+            }
+            if (sony != g.binds.sony)
+            {
+                g.binds.sony = sony;
+                g.dirty = true;
+            }
+        }
+
+        bool isPadButton(const std::string &key)
+        { return std::find(config::padButtons().begin(), config::padButtons().end(), key) != config::padButtons().end(); }
+
+        // The whole [Pad1] section as the launcher writes it: the buttons in their order, then the pad's other keys.
+        std::vector<std::pair<std::string, std::string>> bindsSection()
+        {
+            std::vector<std::pair<std::string, std::string>> out;
+            for (const std::string &key : config::padButtons())
+                for (size_t i = 0; i < panel_binds::kActions.size(); ++i)
+                    if (key == panel_binds::kActions[i].key)
+                        out.emplace_back(key, panel_binds::format(g.binds.now[i]));
+            for (const auto &[key, fallback] : config::padDefaults())
+                if (std::none_of(out.begin(), out.end(), [&](const auto &have) { return have.first == key; }))
+                {
+                    const auto own = g.binds.settings.find(key);
+                    out.emplace_back(key, own != g.binds.settings.end() ? own->second : fallback);
+                }
+            return out;
+        }
+
+        panel_binds::Bindings bindsDefault()
+        {
+            const auto &all = config::padDefaults();
+            return panel_binds::load(panel_binds::Settings(all.begin(), all.end()));
+        }
+
+        // The parts of a binding the game knows: one bad part of a hand-written line does not take the good ones with it.
+        std::string validParts(const std::string &value)
+        {
+            std::string out;
+            for (size_t at = 0; at <= value.size();)
+            {
+                const size_t end = std::min(value.find(';', at), value.size());
+                const std::string part = value.substr(at, end - at);
+                at = end + 1u;
+                if (!part.empty() && config::validBinding(part))
+                    out += (out.empty() ? "" : ";") + part;
+            }
+            return out;
+        }
+
+        // [Pad1] of toa.ini, empty without the section; nullopt: the file could not be read.
+        std::optional<panel_binds::Settings> readPad()
+        {
+            const config::Loaded loaded = config::load(g.start.ini);
+            if (!loaded.error.empty())
+                return std::nullopt;
+            panel_binds::Settings file;
+            if (const auto section = loaded.values.find("Pad1"); section != loaded.values.end())
+                file = section->second;
+            for (const std::string &line : loaded.rejected)
+                if (const size_t eq = line.find('='); line.rfind("Pad1.", 0) == 0 && eq != std::string::npos)
+                {
+                    const std::string key = line.substr(5, eq - 5);
+                    file[key] = isPadButton(key) ? validParts(line.substr(eq + 1)) : line.substr(eq + 1);
+                }
+            return file;
+        }
+
+        void takeOthers(const panel_binds::Settings &from)
+        {
+            g.binds.settings.clear();
+            for (const auto &[key, value] : from)
+                if (!isPadButton(key))
+                    g.binds.settings[key] = value;
+        }
+
+        // What this run started with: main.cpp put the section into the environment.
+        void knowBinds()
+        {
+            auto &b = g.binds;
+            if (b.known)
+                return;
+            b.known = true;
+            b.now = bindsDefault();
+            const char *own = std::getenv("PS2X_PAD1");
+            if (own && *own)
+            {
+                panel_binds::Settings started;
+                for (const auto &[key, fallback] : config::padDefaults())
+                {
+                    std::string name = "PS2X_PAD1_" + key;
+                    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+                    const char *value = std::getenv(name.c_str());
+                    if (isPadButton(key))
+                        started[key] = value ? validParts(value) : std::string();
+                    else if (value || key == "LargeMotor" || key == "SmallMotor") // empty = no rumble, main.cpp passes no empty value on
+                        started[key] = value ? value : "";
+                }
+                b.now = panel_binds::load(started);
+                takeOthers(started);
+            }
+            if (b.file)
+                takeOthers(*b.file);
+        }
+
+        // One of the gamepads the bindings name is there.
+        bool boundPadThere()
+        {
+            const std::vector<input::ConnectedPad> pads = input::connectedPads();
+            return std::any_of(pads.begin(), pads.end(), [&](const input::ConnectedPad &pad) {
+                return std::any_of(g.binds.now.begin(), g.binds.now.end(),
+                                   [&](const panel_binds::Binding &x) { return !x.pad.empty() && x.device == pad.device; });
+            });
+        }
+
+        // The gamepad that had every button of player 1, if it is there; else -1. (One button on another player's pad does not count.)
+        int onlyPad(const panel_binds::Bindings &bindings)
+        {
+            int device = -1;
+            for (const panel_binds::Binding &x : bindings)
+                if (!x.pad.empty())
+                {
+                    if (device >= 0 && x.device != device)
+                        return -1;
+                    device = x.device;
+                }
+            for (const input::ConnectedPad &pad : input::connectedPads())
+                if (pad.device == device)
+                    return device;
+            return -1;
+        }
+
+        // The game gets the bindings as they are now.
+        void playBinds()
+        {
+            auto section = bindsSection();
+            if (g.binds.route >= 0)
+                for (auto &[key, value] : section)
+                    value = panel_binds::onPad(value, g.binds.route);
+            input::setPlayerOneSettings(section);
+        }
+
+        // Every tick while a stand-in plays (cheap: nothing to do without one): it ends when a gamepad of the bindings is back.
+        // Unplugged itself it stays the stand-in; no other gamepad takes over, that one may be another player's.
+        void followPads()
+        {
+            auto &b = g.binds;
+            if (b.route < 0 || !boundPadThere())
+                return;
+            b.route = -1;
+            playBinds();
+        }
+
+        // toa.ini when it was changed from outside (the launcher, by hand) since it was last read or written: the game follows.
+        void followFile()
+        {
+            auto &b = g.binds;
+            if (g.start.envPad)
+                return; // shown as they are, never changed
+            const std::optional<panel_binds::Settings> file = readPad();
+            if (!file || (b.file && *file == *b.file))
+                return;
+            const bool changed = b.file.has_value(); // not read before: only remembered
+            b.file = file;
+            takeOthers(*file);
+            if (!changed)
+                return;
+            const panel_binds::Bindings now = file->empty() ? bindsDefault() : panel_binds::load(*file);
+            if (now != b.now)
+                b.undo.clear();
+            b.now = now;
+            playBinds();
+            g.dirty = true;
+            std::fprintf(stderr, "[panel] controls: taken from toa.ini again\n");
+        }
+
+        void loadBinds() // at open
+        {
+            auto &b = g.binds;
+            b.waiting = b.confirmReset = b.noPad = b.saved = false;
+            b.text.clear();
+            b.cell = panel_binds::Pad;
+            b.chip = b.scroll = 0;
+            knowBinds();
+            followFile();
+        }
+
+        // A change: the game has it at once, toa.ini too. `pad` = a gamepad player 1 has just used (-1: none):
+        // it stands in while none that the bindings name is there. Never just any that is there.
+        void applyBinds(const std::string &text, int pad = -1)
+        {
+            auto &b = g.binds;
+            if (boundPadThere())
+                b.route = -1;
+            else if (pad >= 0)
+                b.route = pad;
+            playBinds();
+            std::vector<config::Update> updates;
+            for (const auto &[key, value] : bindsSection())
+                if (isPadButton(key) || config::validSetting("Pad1", key, value)) // a line of the player's own that only the game takes stays
+                    updates.push_back({"Pad1", key, value});
+            std::string error;
+            b.saved = config::save(g.start.ini, updates, error);
+            if (b.saved)
+                b.file = readPad();
+            b.text = b.saved ? text : "toa.ini could not be written: this change ends with the game.";
+            std::fprintf(stderr, "[panel] controls changed, %s%s\n", b.saved ? "saved to toa.ini" : "not saved: ", error.c_str());
+            b.confirmReset = b.noPad = false;
+            g.dirty = true;
+        }
+        void changeBinds(const panel_binds::Bindings &next, const std::string &text, int pad = -1)
+        {
+            auto &b = g.binds;
+            if (b.undo.size() >= 100u)
+                b.undo.erase(b.undo.begin());
+            b.undo.push_back(b.now);
+            if (pad < 0)
+                pad = onlyPad(b.now); // Reset may name another one
+            b.now = next;
+            applyBinds(text, pad);
+        }
+
+        std::vector<std::string> bindsPadHeld()
+        {
+            std::vector<std::string> held;
+            for (const int device : g.binds.devices)
+                for (const std::string &element : input::heldPadElements(device))
+                    held.push_back(std::to_string(device) + "/" + element);
+            return held;
+        }
+
+        void startWait(size_t action, Clock::time_point now)
+        {
+            auto &b = g.binds;
+            b.text.clear();
+            b.noPad = b.confirmReset = false;
+            g.dirty = true;
+            b.devices.clear();
+            if (b.cell == panel_binds::Pad)
+            {
+                std::vector<int> all;
+                for (const input::ConnectedPad &pad : input::connectedPads())
+                {
+                    all.push_back(pad.device);
+                    if (std::any_of(b.now.begin(), b.now.end(),
+                                    [&](const panel_binds::Binding &x) { return !x.pad.empty() && x.device == pad.device; }))
+                        b.devices.push_back(pad.device);
+                }
+                if (b.devices.empty())
+                    b.devices = all;
+                if (b.devices.empty())
+                {
+                    b.noPad = true;
+                    return;
+                }
+            }
+            b.waiting = true;
+            b.action = action;
+            b.focused = input::windowFocused();
+            b.keysBefore = input::heldKeys();
+            b.modifier.clear();
+            b.padBefore = bindsPadHeld();
+            b.until = now + kBindWait;
+            b.seconds = 8;
+        }
+
+        void endWait(const std::string &text = {})
+        {
+            auto &b = g.binds;
+            b.waiting = false;
+            b.text = text;
+            g.repeatBit = 0u;
+            g.dirty = true;
+        }
+
+        // One tick while a press is awaited; true: the panel closes too.
+        bool waitTick(const PanelInput &in, Clock::time_point now)
+        {
+            namespace pb = panel_binds;
+            auto &b = g.binds;
+            const bool pad = b.cell == pb::Pad;
+            const std::vector<std::string> keys = input::heldKeys();
+            const std::string key = pad ? pb::fresh(keys, b.keysBefore) : pb::chosenKey(keys, b.keysBefore, b.modifier);
+            if (key == "Escape" || (!pad && (in.pressed & hb::kBack)) || (b.focused && !input::windowFocused()))
+            {
+                endWait();
+                return false;
+            }
+            if (in.combo || (pad && (in.pressed & hb::kKey)))
+            {
+                endWait();
+                return true;
+            }
+            if (pad)
+            {
+                const std::vector<input::ConnectedPad> pads = input::connectedPads();
+                for (const int device : b.devices)
+                    if (std::none_of(pads.begin(), pads.end(), [&](const input::ConnectedPad &p) { return p.device == device; }))
+                    {
+                        endWait("The gamepad was disconnected. Nothing has changed.");
+                        return false;
+                    }
+                if (const std::string got = pb::fresh(bindsPadHeld(), b.padBefore); !got.empty())
+                {
+                    const size_t slash = got.find('/');
+                    const std::string element = got.substr(slash + 1);
+                    const int from = std::atoi(got.c_str());
+                    // Only another gamepad is there: the row gets the number the others have (the next start may count anew).
+                    int device = from;
+                    if (!boundPadThere())
+                        for (const pb::Binding &x : b.now)
+                            if (!x.pad.empty())
+                            {
+                                device = x.device;
+                                break;
+                            }
+                    pb::Bindings next = b.now;
+                    const std::vector<size_t> moved = pb::assign(next, b.action, pb::Pad, element, device);
+                    endWait();
+                    changeBinds(next, pb::changeText(next, b.action, pb::Pad, pb::padLabel(element, b.sony), moved, false), from);
+                    return false;
+                }
+            }
+            else if (!key.empty())
+            {
+                if (const char *why = pb::reserved(key); *why)
+                {
+                    b.text = std::string(why) + "; choose another key.";
+                    b.keysBefore = input::heldKeys();
+                    b.until = now + kBindWait;
+                    g.dirty = true;
+                }
+                else
+                {
+                    pb::Bindings next = b.now;
+                    const std::vector<size_t> moved = pb::assign(next, b.action, pb::Keyboard, key, 0);
+                    endWait();
+                    changeBinds(next, pb::changeText(next, b.action, pb::Keyboard, pb::keyLabel(key), moved,
+                                                     pb::same(key, input::fastForwardKeyName())));
+                    return false;
+                }
+            }
+            if (now >= b.until)
+            {
+                endWait();
+                return false;
+            }
+            const int left = static_cast<int>(std::chrono::ceil<std::chrono::seconds>(b.until - now).count());
+            if (left != b.seconds)
+            {
+                b.seconds = left;
+                g.dirty = true;
+            }
+            return false;
+        }
+
+        // Enter / A, left and right on the Controls tab's rows (0 = Undo and Reset to default, then the actions).
+        bool bindsStep(const PanelInput &in, int delta, Clock::time_point now)
+        {
+            auto &b = g.binds;
+            const bool accept = (in.pressed & hb::kAccept) != 0u;
+            int &at = g.selected == 0 ? b.chip : b.cell;
+            const int before = at;
+            at = std::clamp(at + delta, 0, 1);
+            bool changed = at != before;
+            if (changed)
+            {
+                b.text.clear();
+                b.confirmReset = b.noPad = b.saved = false;
+            }
+            if (!accept || g.start.envPad)
+                return changed;
+            followFile(); // changed in the launcher while the panel is open: not written over
+            if (g.selected > 0)
+                startWait(static_cast<size_t>(g.selected - 1), now);
+            else if (b.chip == 0)
+            {
+                if (b.undo.empty())
+                    return changed;
+                const int pad = onlyPad(b.now);
+                b.now = b.undo.back();
+                b.undo.pop_back();
+                applyBinds("The last change is undone.", pad);
+            }
+            else if (!b.confirmReset)
+            {
+                b.confirmReset = true;
+                b.saved = false;
+                b.text = "All 24 buttons back to the default? Press again to do it.";
+            }
+            else
+                changeBinds(bindsDefault(), "All buttons are back to the default. Undo takes it back.");
+            return true;
+        }
+
+        PanelModel bindsModel(float bottom)
+        {
+            namespace pb = panel_binds;
+            const auto &b = g.binds;
+            PanelModel m;
+            m.tabs = tabNames();
+            m.tab = tabIndex(TabControls);
+            PanelRow head;
+            head.look = PanelRow::Look::BindHead;
+            head.options = {"Undo", "Reset to default"};
+            head.value = b.chip;
+            head.unset = g.start.envPad ? 3 : b.undo.empty() ? 1 : 0;
+            m.rows.push_back(head);
+            m.info = g.start.envPad ? "Set by the environment for this run."
+                                    : "Enter or A, then press the new button. A change counts at once and shows in the launcher too.";
+            const int total = static_cast<int>(pb::kActions.size());
+            const int shown = std::clamp(panelListRowsFit(m, bottom), 3, total);
+            const int sel = std::clamp(g.selected, -1, total), entry = sel - 1;
+            if (entry >= 0)
+                g.binds.scroll = std::clamp(b.scroll, entry + 1 - shown, entry);
+            else
+                g.binds.scroll = 0;
+            g.binds.scroll = std::clamp(b.scroll, 0, total - shown);
+            m.list.listFirst = 1;
+            m.list.offset = b.scroll;
+            m.list.total = total;
+            static const pb::Bindings standard = bindsDefault();
+            for (int i = 0; i < shown; ++i)
+            {
+                const size_t at = static_cast<size_t>(b.scroll + i);
+                PanelRow row;
+                row.look = PanelRow::Look::Bind;
+                row.label = pb::kActions[at].label;
+                row.stripe = (at & 1u) != 0u;
+                row.value = b.cell;
+                row.dim = g.start.envPad || (b.waiting && at != b.action);
+                row.options = {pb::cellText(b.now[at], pb::Pad, b.sony), pb::cellText(b.now[at], pb::Keyboard, b.sony)};
+                for (const pb::Cell cell : {pb::Pad, pb::Keyboard})
+                    if (pb::cellEmpty(b.now[at], cell))
+                        row.unset |= 1 << (pb::cellEmpty(standard[at], cell) ? cell + 4 : cell);
+                if (b.waiting && at == b.action)
+                {
+                    row.waiting = true;
+                    row.options[static_cast<size_t>(b.cell)] =
+                        std::string(b.cell == pb::Pad ? "Press a button" : "Press a key") + "   " + std::to_string(b.seconds);
+                }
+                else if (b.noPad && static_cast<int>(at) == entry)
+                {
+                    row.options[pb::Pad] = "No gamepad";
+                    row.unset |= 1;
+                }
+                m.rows.push_back(std::move(row));
+            }
+            if (b.waiting)
+            {
+                m.noKeys = true;
+                m.alert = true;
+                m.info = !b.text.empty() ? b.text
+                                         : std::string("Press the ") + (b.cell == pb::Pad ? "gamepad button" : "key") + " for " +
+                                               pb::kActions[b.action].name + ". Esc or waiting changes nothing.";
+            }
+            else if (!b.text.empty())
+            {
+                m.alert = true;
+                m.info = b.text;
+            }
+            m.selected = entry < 0 ? sel : sel - b.scroll;
+            m.status = b.waiting ? std::string() : g.status;
+            return m;
+        }
 
         // Why a Game row cannot change in this run ("" = it can).
         const char *gameBlocked(int item)
@@ -412,10 +930,12 @@ namespace toa::overlay
                 return "Not available in this run";
             if (item == L2Switch && !l2_switch::available())
                 return "Not available in this run";
+            if (item == BattleSubs && !battle_subs::available())
+                return "Not available in this build";
             return "";
         }
 
-        // The Audio tab (sq-markers-070 mockup A): three sliders, live (ps2x::audio_volume), saved on close.
+        // The Audio tab (sq-markers-070 mockup A): four sliders, live (ps2x::audio_volume), saved on close.
         PanelModel audioModel()
         {
             PanelModel m;
@@ -452,9 +972,10 @@ namespace toa::overlay
                 PanelRow row;
                 row.look = PanelRow::Look::Chips;
                 row.label = item.label;
-                row.hint = item.hint;
-                row.options = {"Off", "On"};
-                row.value = g.game[i] ? 1 : 0;
+                row.hint = panel_live::gameHint(i, g.game[i]);
+                for (int choice = 0; choice < panel_live::gameChoices(i); ++choice)
+                    row.options.push_back(panel_live::gameChoiceLabel(i, choice));
+                row.value = g.game[i];
                 row.stripe = (r & 1) != 0;
                 if (const char *why = gameBlocked(i); *why)
                 {
@@ -483,8 +1004,15 @@ namespace toa::overlay
                 quests = questModel(bottom);
                 bottom = std::max(bottom, panelRowsBottom(quests));
             }
-            PanelModel &m = g.tab == TabAudio ? audio : g.tab == TabGame ? game : g.tab == TabQuests && g.questTab ? quests : settings;
+            PanelModel binds = bindsModel(bottom);
+            bottom = std::max(bottom, panelRowsBottom(binds));
+            PanelModel &m = g.tab == TabAudio                  ? audio
+                            : g.tab == TabGame                 ? game
+                            : g.tab == TabQuests && g.questTab ? quests
+                            : g.tab == TabControls             ? binds
+                                                               : settings;
             m.minRowsBottom = bottom;
+            m.look = g.start.theme == "abyss" ? PanelLook::Abyss : g.start.theme == "score" ? PanelLook::Score : PanelLook::Plain;
             return std::move(m);
         }
 
@@ -555,6 +1083,8 @@ namespace toa::overlay
 
         constexpr const char *kNoticeBody =
             "This game uses an autosave function. Please do not close the game while the save icon is displayed.";
+        constexpr const char *kNoIconBody =
+            "This game uses an autosave function. The autosave icon is turned off, so nothing on the screen shows when it saves.";
         constexpr const char *kTakenBody =
             "Save No. 50 is one of your own saves, and autosave never overwrites it. To use autosave, load that save, save it to "
             "another slot, then delete save-049.toasave in the savedata folder.";
@@ -568,10 +1098,16 @@ namespace toa::overlay
                 NoticeModel m;
                 if (g.start.autosaveSlotTaken)
                     m.title = "Autosave is off";
-                m.body = g.start.autosaveSlotTaken ? kTakenBody : kNoticeBody;
-                m.ring = !g.start.autosaveSlotTaken;
-                const double seconds = std::chrono::duration<double>(Clock::now() - g.ringClock).count();
-                return show(renderNotice(m, areaW, areaH, seconds), areaW, areaH);
+                m.body = g.start.autosaveSlotTaken ? kTakenBody : g.start.autosaveIcon ? kNoticeBody : kNoIconBody;
+                m.icon = !g.start.autosaveSlotTaken && g.start.autosaveIcon;
+                const double seconds = std::chrono::duration<double>(Clock::now() - g.iconClock).count();
+                if (areaW != g.cardW || areaH != g.cardH)
+                {
+                    g.noticeCard = renderNotice(m, areaW, areaH, g.noticeIcon);
+                    g.cardW = areaW;
+                    g.cardH = areaH;
+                }
+                return show(drawNoticeIcon(g.noticeCard, g.noticeIcon, seconds), areaW, areaH);
             }
             return show(renderPanel(model(), areaW, areaH), areaW, areaH);
         }
@@ -692,8 +1228,9 @@ namespace toa::overlay
             g.noticeShownBase = ~uint64_t(0);
             g.sawArea = false;
             g.openedAt = Clock::now();
-            g.ringClock = g.openedAt;
-            g.ringAt = {};
+            g.iconClock = g.openedAt;
+            g.iconAt = {};
+            g.cardW = g.cardH = 0;
             g.representAt = {};
             if (!g.pcsx2)
                 render::panelSet(true);
@@ -734,6 +1271,8 @@ namespace toa::overlay
             hb::request(false);
             g.open = false;
             g.notice = false;
+            g.noticeCard = {};
+            g.cardW = g.cardH = 0;
         }
 
         // At open: the volumes in force; the live Game switches as this run runs them (the environment main.cpp filled
@@ -743,13 +1282,13 @@ namespace toa::overlay
             namespace pl = panel_live;
             for (int i = 0; i < pl::kAudioCount; ++i)
                 g.audio[i] = g.audioLoaded[i] =
-                    ps2x::audio_volume::g_percent[i].load(std::memory_order_relaxed); // Music 0, Effects 1, Voice 2
+                    ps2x::audio_volume::g_percent[i].load(std::memory_order_relaxed); // as audio_volume.h Class
             for (int i = 0; i < pl::kGameCount; ++i)
             {
                 if (pl::kGame[i].live && g.gameKnown)
                     continue; // the panel's own value this run
-                g.game[i] = pl::kGame[i].live ? pl::gameOn(i, std::getenv(pl::kGame[i].env))
-                                              : pl::gameOn(i, valueOr(g.ini, "Game", pl::kGame[i].key, ""));
+                g.game[i] = pl::kGame[i].live ? pl::gameChoice(i, std::getenv(pl::kGame[i].env))
+                                              : pl::gameChoice(i, valueOr(g.ini, "Game", pl::kGame[i].key, ""));
             }
             g.gameKnown = true;
             std::copy(std::begin(g.game), std::end(g.game), std::begin(g.gameLoaded));
@@ -764,17 +1303,24 @@ namespace toa::overlay
         void applyGame(int i)
         {
             namespace pl = panel_live;
-            const bool on = g.game[i];
+            const bool on = g.game[i] != 0;
             switch (i)
             {
             case pl::Autosave:
                 autosave::setLive(on);
                 break;
             case pl::L2Switch:
-                l2_switch::setLive(on);
+                l2_switch::setLive(g.game[i]);
                 break;
             case pl::TitleMenu:
                 title_menu::setLive(on);
+                break;
+            case pl::BattleSubs:
+                battle_subs::setLive(g.game[i]);
+                break;
+            case pl::AutosaveIcon:
+                autosave::setIcon(on);
+                g.start.autosaveIcon = on; // the notice's text, should it still come
                 break;
             default:
                 std::fprintf(stderr, "[panel] %s %s: applies on next start\n", pl::kGame[i].key, on ? "on" : "off");
@@ -800,6 +1346,7 @@ namespace toa::overlay
             g.saveFailed = false;
             loadIni();
             loadAudioGame();
+            loadBinds();
             g.dirty = true;
             g.drawnW = g.drawnH = 0;
             g.sawArea = false;
@@ -813,6 +1360,7 @@ namespace toa::overlay
 
         void closePanel()
         {
+            g.binds.waiting = false;
             // texture upscaling: on the GS thread while the EE is still held (nothing of the game's runs meanwhile)
             // Texture upscaling: on the GS thread in front of the game's next GS work (the EE may not be parked yet when
             // the panel closes during "Pausing...", so nothing here waits for the GS thread).
@@ -905,7 +1453,10 @@ namespace toa::overlay
         PanelResult finishTick(PanelResult result, Clock::time_point now)
         {
             // what the footer says
-            const std::string status = hb::held() ? std::string("saved to toa.ini on close") : std::string("Pausing\xE2\x80\xA6");
+            const std::string status = !hb::held()                             ? std::string("Pausing\xE2\x80\xA6")
+                                       : g.tab != TabControls || g.notice     ? std::string("saved to toa.ini on close")
+                                       : g.binds.saved && !g.binds.text.empty() ? std::string("saved to toa.ini")
+                                                                              : std::string();
             if (status != g.status)
             {
                 g.status = status;
@@ -955,6 +1506,7 @@ namespace toa::overlay
                 g.representAt = now + kRepresentEvery;
             }
             result.open = true;
+            result.moves = (g.notice && g.noticeIcon.size > 0.0f) || g.binds.waiting; // an awaited press: a short tap counts too
             return result;
         }
 
@@ -1078,22 +1630,34 @@ namespace toa::overlay
             g.quest = {};
         }
 
-        // The side-quest card (main thread, panel closed, no skip pill): drawn again only when the message or the area
-        // changes; the reader decides when one shows (free control, never in battle, cutscene or menu).
+        // The side-quest card, or the one of an achievement (main thread, panel closed, no skip pill): drawn again only when
+        // the message or the area changes; it shows only while the player walks freely, never in battle, cutscene or menu.
         void questFrame()
         {
-            if (side_quests::mode() == side_quests::Mode::Off)
-            {
-                questHide();
-                return;
-            }
-            side_quests::frame();
+            const bool quests = g.questTab && side_quests::mode() != side_quests::Mode::Off;
+            if (quests)
+                side_quests::frame();
             if (g.skip.show != cutscene_skip::Show::None || g.skip.on)
             {
                 g.quest = {}; // the pill owns the overlay (it was cleared when the pill came up)
                 return;
             }
-            const side_quests::Message msg = side_quests::message();
+            side_quests::Message msg = quests ? side_quests::message() : side_quests::Message{};
+            const Clock::time_point now = Clock::now();
+            const double seconds = std::min(0.25, std::chrono::duration<double>(now - std::exchange(g.earnedAt, now)).count());
+            g.earned.add(achievements::takeNews());
+            bool seal = false;
+            if (g.earned.waiting())
+            {
+                g.earned.step(side_quests::walking(), msg.serial != 0u, seconds);
+                if (achievements::Cards::Card card = g.earned.card(); card.serial != 0u)
+                {
+                    msg.title = std::move(card.title);
+                    msg.body = std::move(card.body);
+                    msg.serial = card.serial | 0x80000000u; // apart from the side quests' own
+                    seal = true;
+                }
+            }
             if (msg.serial == 0u)
             {
                 questHide();
@@ -1111,10 +1675,12 @@ namespace toa::overlay
                 return;
             if (msg.serial == g.quest.serial && w == g.quest.w && h == g.quest.h)
                 return;
+            if (seal && msg.serial != g.quest.serial)
+                std::fprintf(stderr, "[achievements] card: %s - %s\n", msg.title.c_str(), msg.body.c_str());
             g.quest.serial = msg.serial;
             g.quest.w = w;
             g.quest.h = h;
-            const PanelImage image = renderQuestCard(msg.note ? QuestCard::Note : msg.lastChance ? QuestCard::LastChance : QuestCard::Available,
+            const PanelImage image = renderQuestCard(seal ? QuestCard::Achievement : msg.note ? QuestCard::Note : msg.lastChance ? QuestCard::LastChance : QuestCard::Available,
                                                      msg.title, msg.body, w, h);
             if (g.pcsx2)
             {
@@ -1156,14 +1722,15 @@ namespace toa::overlay
             render::panelSubmit(std::move(list));
         }
 
-        // Panel closed: the skip pill first, then the side-quest card.
+        // Panel closed: the skip pill first, then the side-quest or achievement card.
         void closedFrame()
         {
+            achievements::frame();
             const bool pillBefore = g.skip.show != cutscene_skip::Show::None || g.skip.on;
             if (!pillBefore && cutscene_skip::ui().show != cutscene_skip::Show::None)
                 questHide(); // the pill takes the overlay
             skipFrame();
-            if (g.questTab)
+            if (g.questTab || achievements::enabled())
                 questFrame();
         }
 
@@ -1178,6 +1745,7 @@ namespace toa::overlay
             PanelResult result;
             const Clock::time_point now = Clock::now();
             g.fps = fpsVisible;
+            followPads();
             if (!g.open)
                 g.questTab = side_quests::available(); // installed after the panel
             if (g.noticePending && g_noticeDropped.load(std::memory_order_acquire))
@@ -1221,25 +1789,15 @@ namespace toa::overlay
                     closeNotice(true, true);
                     return result;
                 }
-                if (now >= g.ringAt)
+                if (now >= g.iconAt && g.cardW != 0u && g.noticeIcon.size > 0.0f)
                 {
-                    g.dirty = true; // the ring turns
-                    g.ringAt = now + std::chrono::milliseconds(80);
+                    g.dirty = true; // the save icon moves
+                    g.iconAt = now + kNoticeIconEvery;
                 }
             }
             else if (!g.open)
             {
-                // SELECT + START, nothing else, held for kComboHold (normal play never holds both that long)
-                constexpr uint32_t both = hb::kSelect | hb::kStart;
-                const bool combo = (in.down & both) == both && (in.down & ~both) == 0u;
-                if (!(in.down & both))
-                    g.comboLatched = false;
-                if (!combo)
-                    g.comboSince = {};
-                else if (g.comboSince == Clock::time_point{})
-                    g.comboSince = now;
-                const bool comboDue = combo && !g.comboLatched && now - g.comboSince >= kComboHold;
-                if (!(in.pressed & hb::kKey) && !comboDue)
+                if (!(in.pressed & hb::kKey) && !in.combo)
                 {
                     closedFrame();
                     return result;
@@ -1253,12 +1811,20 @@ namespace toa::overlay
                     said = true;
                     return result;
                 }
-                g.comboLatched = comboDue;
-                g.comboSince = {};
-                openPanel(comboDue && !(in.pressed & hb::kKey) ? "SELECT + START" : "F1");
+                openPanel(in.pressed & hb::kKey ? "F1" : "SELECT + START");
+            }
+            else if (g.binds.waiting)
+            {
+                if (waitTick(in, now)) // the panel's own keys do nothing here
+                {
+                    closePanel();
+                    return result;
+                }
             }
             else
             {
+                if (g.tab == TabControls)
+                    bindsPads();
                 if ((in.pressed & (hb::kBack | hb::kKey)) != 0u)
                 {
                     closePanel();
@@ -1270,6 +1836,7 @@ namespace toa::overlay
                 const int rows = g.tab == TabAudio  ? panel_live::kAudioCount
                                  : g.tab == TabGame ? panel_live::kGameShownCount
                                  : g.tab == TabQuests ? questRows()
+                                 : g.tab == TabControls ? 1 + static_cast<int>(panel_binds::kActions.size())
                                                       : RowCount;
                 const int first = -1, span = rows - first;
                 if (step(in, hb::kUp, now))
@@ -1282,6 +1849,11 @@ namespace toa::overlay
                     g.selected = (g.selected - first + 1) % span + first;
                     changed = true;
                 }
+                if (changed && g.tab == TabControls)
+                {
+                    g.binds.text.clear();
+                    g.binds.confirmReset = g.binds.noPad = g.binds.saved = false;
+                }
                 int delta = 0;
                 if (step(in, hb::kLeft, now))
                     delta = -1;
@@ -1291,7 +1863,7 @@ namespace toa::overlay
                 {
                     if (g.selected < 0)
                     {
-                        const int next = std::clamp(g.tab + delta, 0, tabCount() - 1);
+                        const int next = tabAt(std::clamp(tabIndex(g.tab) + delta, 0, tabCount() - 1));
                         if (next != g.tab)
                         {
                             g.tab = next;
@@ -1299,6 +1871,8 @@ namespace toa::overlay
                             changed = true;
                         }
                     }
+                    else if (g.tab == TabControls)
+                        changed = bindsStep(in, delta, now) || changed;
                     else if (g.tab == TabAudio)
                     {
                         const int i = g.selected;
@@ -1313,7 +1887,10 @@ namespace toa::overlay
                     else if (g.tab == TabGame && panel_live::gameItemOfRow(g.selected) >= 0)
                     {
                         const int i = panel_live::gameItemOfRow(g.selected);
-                        const bool next = delta > 0 ? true : delta < 0 ? false : (in.pressed & hb::kAccept) ? !g.game[i] : g.game[i];
+                        const int count = panel_live::gameChoices(i);
+                        const int next = delta ? std::clamp(g.game[i] + delta, 0, count - 1)
+                                         : (in.pressed & hb::kAccept) ? (g.game[i] + 1) % count
+                                                                      : g.game[i];
                         if (next != g.game[i] && !*gameBlocked(i))
                         {
                             g.game[i] = next;
@@ -1401,9 +1978,12 @@ namespace toa::overlay
             g.panelOff = true; // the tick still draws the cutscene skip's pill
             return;
         }
+        if (!start.envPad)
+            g.binds.file = readPad(); // what this run started with
         std::fprintf(stderr, "[panel] ready (F1 / SELECT + START held 1 s): renderer %s, frame rate %u (auto %u), sharp %s, "
-                             "texture upscaling %s\n",
+                             "texture upscaling %s, look %s\n",
                      start.renderer.c_str(), start.frameRate, start.autoFrameRate, start.sharp ? "on" : "off",
-                     start.texUpscale.empty() ? "off" : start.texUpscale.c_str());
+                     start.texUpscale.empty() ? "off" : start.texUpscale.c_str(),
+                     start.theme == "abyss" || start.theme == "score" ? start.theme.c_str() : "plain");
     }
 }

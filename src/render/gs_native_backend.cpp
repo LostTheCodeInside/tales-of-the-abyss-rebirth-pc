@@ -15,6 +15,7 @@
 #include "render_device.h"
 #include "movie_upscale.h" // PS2X_MOVIE_UPSCALE (anime4k-build-1219)
 #include "render_thread.h"
+#include "submit_adapt.h"
 #include "thread_cpu.h"
 
 #include "runtime/gs/gs_backend_state.h"
@@ -43,6 +44,27 @@
 #include <system_error>
 #include <thread>
 #include <vector>
+
+// The C++ build of level B's camera cut (vu1/vu1_clip.hlsli), for PS2X_LEVELB_GPU_CHECK (gs_native_levelb_check.inc): one VU memory, window 0.
+#include <bit>
+namespace toa_vuclip
+{
+    struct uint4;
+    inline thread_local const uint8_t *t_mem = nullptr;
+    uint4 load(uint32_t qword);
+}
+#define VP_LOAD(address) load(address)
+namespace toa_vuclip
+{
+#include "vu1/vu1_clip.hlsli"
+    inline uint4 load(uint32_t qword)
+    {
+        uint32_t v[4];
+        std::memcpy(v, t_mem + (qword & 0x3FFu) * 16u, 16);
+        return uint4(v[0], v[1], v[2], v[3]);
+    }
+}
+#undef VP_LOAD
 
 namespace
 {
@@ -271,6 +293,8 @@ namespace toa::render
                     return v ? *v != '0' : uploadKnobsDefault;
                 };
                 m_renderer->setFastUpload(uploadKnob("PS2X_NATIVE_FAST_UPLOAD"));
+                if (const char *blocks = std::getenv("PS2X_NATIVE_UPLOAD_BLOCKS")) // upload-1224: on; =0 a pixel at a time, as before
+                    m_renderer->setUploadBlocks(*blocks != '0');
                 m_renderer->setUploadSpan(uploadKnob("PS2X_NATIVE_UPLOAD_SPAN"));
                 m_renderer->setClutPages(uploadKnob("PS2X_NATIVE_CLUT_PAGES"));
                 m_renderer->setPaletteCache(uploadKnob("PS2X_NATIVE_PALETTE_CACHE"));
@@ -298,8 +322,27 @@ namespace toa::render
                     m_renderer->setFeedbackRuns(*runs != '0');
                 // n4-b: PS2X_NATIVE_SCOPE_DEFER=0 records every draw at once and ends the render scope before every
                 // device op, as before (A/B).
-                if (const char *defer = environment("PS2X_NATIVE_SCOPE_DEFER"))
+                const char *defer = environment("PS2X_NATIVE_SCOPE_DEFER");
+                if (defer)
                     m_renderer->setScopeDefer(*defer != '0');
+                const char *pieces = environment("PS2X_NATIVE_SUBMIT_CHUNK_MS"), *adapt = environment("PS2X_NATIVE_SUBMIT_ADAPT");
+                const SubmitAdaptKnob adaptKnob = submitAdaptKnob(adapt);
+                m_adaptOn = adaptKnob.on && defer && *defer == '0' && pieces && std::atof(pieces) > 0.0 && !environment("PS2X_NATIVE_DRAW_TRACE");
+                m_adaptFlip = adaptKnob.flip;
+                m_adapt.setFull(adaptKnob.full);
+                m_device->setSubmitChunks(true);
+                if (m_adaptOn)
+                {
+                    const char *size = environment("PS2X_NATIVE_SUBMIT_ADAPT_MB"); // tests: a buffer's size
+                    const uint32_t mb = size ? static_cast<uint32_t>(std::clamp(std::atol(size), 1l, 4095l)) : kSubmitAdaptMb;
+                    const auto from = std::chrono::steady_clock::now();
+                    m_adaptOn = m_device->warmVertexBuffers(mb << 20u);
+                    std::fprintf(stderr, "[gs] native submit adapt: vertex buffers: 3 of %u MB in RAM %s, %.1f ms\n", mb,
+                                 m_adaptOn ? "ready" : "not to be had: fields go out in pieces only", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
+                }
+                if (adapt)
+                    std::fprintf(stderr, "[gs] native submit adapt: %s (PS2X_NATIVE_SUBMIT_ADAPT=%s)\n",
+                                 !m_adaptOn ? "off" : m_adaptFlip ? "changes every few fields (test)" : "on, whole fields while the GS thread is nearly full in a town at 60 ticks", adapt);
                 // decode ahead (stable60-1215): on by default, PS2X_NATIVE_DECODE_AHEAD=0 turns it off. It does nothing with scope
                 // defer on. PC, Scale 3, 144, field60: GPU 1.6 to 1.8 ms less per real frame in towns, the same picture.
                 const char *ahead = environment("PS2X_NATIVE_DECODE_AHEAD");
@@ -351,6 +394,13 @@ namespace toa::render
                 // the latest compared field every 10 (last_native.ppm, last_gs.ppm; a test tool kills the game).
                 if (const char *hints = environment("PS2X_NATIVE_HEIGHT_HINTS")) // A/B: 0 = targets start as tall as their draw
                     m_renderer->setHeightHints(*hints != '0');
+                const char *addEarly = environment("PS2X_NATIVE_ADD_EARLY"); // addearly-1225; 0 = as before
+                m_renderer->setAddEarly(!addEarly || *addEarly != '0');
+                std::fprintf(stderr, "[gs] native add early: %s (PS2X_NATIVE_ADD_EARLY)\n", addEarly && *addEarly == '0' ? "off" : "on");
+                const char *addBox = environment("PS2X_NATIVE_ADD_BOX"); // addbox-1225; 0 = as before
+                const bool boxed = !(addEarly && *addEarly == '0') && !(addBox && *addBox == '0');
+                m_renderer->setAddBox(boxed);
+                std::fprintf(stderr, "[gs] native add box: %s (PS2X_NATIVE_ADD_BOX)\n", boxed ? "on" : "off");
                 const char *lineMode = environment("PS2X_NATIVE_LINES"); // lines-1222; 0 = left out, as before; log = drawn, and each new kind of them logged
                 m_renderer->setLines(!lineMode || *lineMode != '0', lineMode && std::strcmp(lineMode, "log") == 0);
                 std::fprintf(stderr, "[gs] native lines and points: %s (PS2X_NATIVE_LINES)\n", lineMode && *lineMode == '0' ? "left out" : "drawn");
@@ -737,6 +787,7 @@ namespace toa::render
                     m_lbKnown = true;
                     const toa_lbgpu::Run &r = toa_lbgpu::g_runs[m_lbOpen % toa_lbgpu::kRuns];
                     m_lbKind = r.kind;
+                    m_lbCut = r.cut;
                     if (r.seq.load(std::memory_order_acquire) != m_lbOpen)
                     {
                         ++g.overrun;
@@ -744,21 +795,21 @@ namespace toa::render
                     }
                     else if (lbCheckKnob())
                         lbCheckBegin(r, m_lbOpen);
-                    // PS2X_LEVELB_GPU_KINDS=<mask> (debug, default 0xF): only these vs_vu1 kinds drawn by level B, the
+                    // PS2X_LEVELB_GPU_KINDS=<mask> (debug, default 0x1F): only these vs_vu1 kinds drawn by level B, the
                     // others as level A (counted as fallback)
-                    static const uint32_t kinds = [] { const char *v = std::getenv("PS2X_LEVELB_GPU_KINDS"); return v && *v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0xFu; }();
+                    static const uint32_t kinds = [] { const char *v = std::getenv("PS2X_LEVELB_GPU_KINDS"); return v && *v ? static_cast<uint32_t>(std::strtoul(v, nullptr, 0)) : 0x1Fu; }();
                     if (!(kinds & (1u << m_lbKind)))
                         m_lbFallback = true;
                 }
                 if (lbCheckKnob())
-                    lbCheckTri(b, m_lbKind == 2u && b.state.prim.ctxt);
+                    lbCheckTri(b, toa_lbgpu::twoPass(m_lbKind) && b.state.prim.ctxt);
                 if (m_lbFallback)
                 {
                     ++g.fallbackBatches;
                     lbTouch();
                     return false;
                 }
-                const uint32_t pass = m_lbKind == 2u && b.state.prim.ctxt ? 1u : 0u;
+                const uint32_t pass = toa_lbgpu::twoPass(m_lbKind) && b.state.prim.ctxt ? 1u : 0u;
                 {
                     const int diff = (m_lbPasses & (1u << pass)) ? lbDiff(b.state, m_lbState[pass]) : -1;
                     lbTrace(diff < 0 ? " s" : " s@%d", diff);
@@ -782,12 +833,12 @@ namespace toa::render
                     return false;
                 }
                 ++g.dropped;
-                if (m_lbMode == 3 && m_lbKind != 2u)
+                if (m_lbMode == 3 && !toa_lbgpu::twoPass(m_lbKind))
                 {
                     if (!m_lbGroup.empty())
                     {
                         const int diff = lbDiff(b.state, m_lbGroupBatch.state);
-                        if (m_lbGroupKind != m_lbKind)
+                        if (m_lbGroupKind != m_lbKind || m_lbGroupCut != m_lbCut)
                             lbTouch(-1); // break reasons (the [lbgpu] line): -1 kind, -2 size, -1000 - byte: state
                         else if (m_lbGroup.size() >= 128u)
                             lbTouch(-2);
@@ -798,6 +849,7 @@ namespace toa::render
                     {
                         m_lbGroupBatch = b;
                         m_lbGroupKind = m_lbKind;
+                        m_lbGroupCut = m_lbCut;
                     }
                     m_lbGroup.push_back(m_lbOpen);
                     return true;
@@ -810,8 +862,8 @@ namespace toa::render
             }
 
             // Mode 4 (PS2X_LEVELB=1): the VU side did not run these programs. A run is drawn from the
-            // ring at its begin marker (kinds 0, 1, 3 through the merged group; kind 2's first pass at once) and at its pass
-            // marker (kind 2's second pass), with the GS state the front end has at the marker (tpl). What cannot be drawn
+            // ring at its begin marker (kinds 0, 1, 3 through the merged group; the first pass of kinds 2 and 4 at once) and at its pass
+            // marker (their second pass), with the GS state the front end has at the marker (tpl). What cannot be drawn
             // (a gap in the seq, a ring entry written again, a draw the renderer refused) is counted as lost.
             // True: the marker stood for a draw (the front end then treats it as one for its display source).
             bool lbReal(uint64_t value, const GSPrimitiveBatch *tpl)
@@ -837,7 +889,7 @@ namespace toa::render
                 }
                 if (type == toa_lbgpu::kRealPass)
                 {
-                    if (seq != m_lbOpen || m_lbKind != 2u)
+                    if (seq != m_lbOpen || !toa_lbgpu::twoPass(m_lbKind))
                     {
                         ++g.mismatch;
                         return false;
@@ -856,6 +908,7 @@ namespace toa::render
                 m_lbOpen = seq;
                 const toa_lbgpu::Run &r = toa_lbgpu::g_runs[seq % toa_lbgpu::kRuns];
                 m_lbKind = r.kind;
+                m_lbCut = r.cut;
                 if (r.seq.load(std::memory_order_acquire) != seq || !tpl || !m_renderer)
                 {
                     ++g.overrun;
@@ -864,7 +917,7 @@ namespace toa::render
                 }
                 else if (dropForSkip())
                     lbTouch(); // a cutscene skip: taken, not drawn
-                else if (m_lbKind == 2u)
+                else if (toa_lbgpu::twoPass(m_lbKind))
                 {
                     lbTouch();
                     lbRealDraw(seq, tpl, false);
@@ -874,7 +927,7 @@ namespace toa::render
                     if (!m_lbGroup.empty())
                     {
                         const int diff = lbDiff(tpl->state, m_lbGroupBatch.state);
-                        if (m_lbGroupKind != m_lbKind)
+                        if (m_lbGroupKind != m_lbKind || m_lbGroupCut != m_lbCut)
                             lbTouch(-1); // break reasons (the [lbgpu] line): -1 kind, -2 size, -1000 - byte: state
                         else if (m_lbGroup.size() >= 128u)
                             lbTouch(-2);
@@ -885,6 +938,7 @@ namespace toa::render
                     {
                         m_lbGroupBatch = *tpl;
                         m_lbGroupKind = m_lbKind;
+                        m_lbGroupCut = m_lbCut;
                     }
                     m_lbGroup.push_back(seq);
                 }
@@ -896,7 +950,7 @@ namespace toa::render
             void lbRealDraw(uint32_t seq, const GSPrimitiveBatch *tpl, bool second)
             {
                 toa_lbgpu::GsCounters &g = toa_lbgpu::g_gs;
-                const uint32_t drawn = tpl && m_renderer ? m_renderer->lbgpuDraw(&seq, 1u, 2u, *tpl, second) : 0u;
+                const uint32_t drawn = tpl && m_renderer ? m_renderer->lbgpuDraw(&seq, 1u, m_lbKind, *tpl, second) : 0u;
                 g.runsDrawn += drawn;
                 ++g.draws;
                 if (!drawn)
@@ -1430,6 +1484,7 @@ namespace toa::render
                     return;
                 }
                 m_renderer->trim();
+                adaptSubmits(request.vsyncTick);
                 report();
                 if (m_fields == m_failAt)
                     m_renderer->fail("PS2X_NATIVE_FAIL_AT=" + std::to_string(m_failAt));
@@ -1551,9 +1606,25 @@ namespace toa::render
                 const bool compareIt = m_compareGpu && m_compare && !m_authoritative && !between; // else the CPU GS is not fed (tee())
                 if (compareIt || (shot && !between))
                     merge.readback = &merged; // n3 S5a: the screenshot is the merged picture too
-                // PS2X_NATIVE_FXAA=1 (default off): the picture that is shown; a compared one stays as the CPU merge makes it.
+                // PS2X_NATIVE_FXAA=1 (toa sets it; =0 for tests): the picture that is shown; a compared one stays as the CPU merge makes it.
                 static const bool fxaa = [] { const char *v = environment("PS2X_NATIVE_FXAA"); return v && *v != '0'; }();
                 merge.fxaa = fxaa && !compareIt && !upscale;
+                if (fxaa)
+                {
+                    if (m_uiFrom != m_renderer.get())
+                    {
+                        m_uiFrom = m_renderer.get();
+                        m_renderer->keepUiCells();
+                    }
+                    for (const Circuit &c : circuits)
+                        if (c.enabled)
+                            if (const std::array<uint32_t, 28> *cells = m_renderer->takeUiCells(c.fbp))
+                            {
+                                merge.fxaaKeepUi = true;
+                                for (size_t y = 0; y < cells->size(); ++y)
+                                    merge.uiCells[y] |= (*cells)[y];
+                            }
+                }
                 if (warp == 1)
                 {
                     // nft-warp: the field goes into the device's ring (no window present); its merge geometry is kept for the shows.
@@ -1587,6 +1658,7 @@ namespace toa::render
                 m_presentMicros += static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
                 m_renderer->trim();
+                adaptSubmits(request.vsyncTick);
                 report();
                 if (m_fields == m_failAt)
                     m_renderer->fail("PS2X_NATIVE_FAIL_AT=" + std::to_string(m_failAt));
@@ -1696,6 +1768,7 @@ namespace toa::render
                     m_presentMicros += static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
                     m_renderer->trim();
+                    adaptSubmits(request.vsyncTick);
                     report();
                     if (m_fields == m_failAt)
                         m_renderer->fail("PS2X_NATIVE_FAIL_AT=" + std::to_string(m_failAt));
@@ -1968,7 +2041,19 @@ namespace toa::render
                 const auto merging = std::chrono::steady_clock::now();
                 const uint32_t width = std::min<uint32_t>(2048u, static_cast<uint32_t>((x1 - x0 + hstep - 1) / hstep));
                 const uint32_t height = std::min<uint32_t>(2048u, static_cast<uint32_t>((y1 - y0 + vstep - 1) / vstep));
-                const uint32_t S = m_renderer->scale(), W = width * S, H = height * S;
+                // No read circuit has a target (the first field of each frame buffer after a state is loaded): every sample of
+                // a GS pixel is the same value from GS memory, so the merge runs at the GS's size and each pixel is repeated
+                // below. PS2X_NATIVE_MERGE_1X=0 merges at the output size as before (test A/B only).
+                static const bool merge1x = []
+                {
+                    const char *v = environment("PS2X_NATIVE_MERGE_1X");
+                    const bool on = !v || *v != '0';
+                    std::fprintf(stderr, "[gs] native merge at the GS's size where no buffer has a target: %s\n", on ? "on" : "off (PS2X_NATIVE_MERGE_1X=0)");
+                    return on;
+                }();
+                const uint32_t scale = m_renderer->scale();
+                const uint32_t S = merge1x && !m_sources[0].target && !m_sources[1].target ? 1u : scale;
+                const uint32_t W = width * S, H = height * S;
                 result.width = W;
                 result.height = H;
                 result.pixels.assign(static_cast<size_t>(W) * H * 4u, 0u);
@@ -2065,6 +2150,31 @@ namespace toa::render
                                              (blendChannel((color >> 16) & 0xFFu, (base >> 16) & 0xFFu, factor) << 16) | 0xFF000000u;
                         std::memcpy(row + ox * 4u, &out, 4);
                     }
+                }
+                if (S != scale)
+                {
+                    const uint32_t outW = W * scale;
+                    std::vector<uint8_t> pixels;
+                    pixels.reserve(static_cast<size_t>(outW) * H * scale * 4u);
+                    m_lines[0].resize(outW);
+                    for (uint32_t y = 0; y < H; ++y)
+                    {
+                        const uint8_t *from = result.pixels.data() + static_cast<size_t>(y) * W * 4u;
+                        uint32_t *to = m_lines[0].data();
+                        for (uint32_t x = 0; x < W; ++x)
+                        {
+                            uint32_t pixel;
+                            std::memcpy(&pixel, from + x * 4u, 4);
+                            for (uint32_t k = 0; k < scale; ++k)
+                                *to++ = pixel;
+                        }
+                        const uint8_t *line = reinterpret_cast<const uint8_t *>(m_lines[0].data());
+                        for (uint32_t k = 0; k < scale; ++k)
+                            pixels.insert(pixels.end(), line, line + static_cast<size_t>(outW) * 4u);
+                    }
+                    result.pixels = std::move(pixels);
+                    result.width = outW;
+                    result.height = H * scale;
                 }
                 result.displayFbp = c1.enabled ? c1.fbp : c2.fbp;
                 result.sourceFbp = result.displayFbp;
@@ -2353,10 +2463,48 @@ namespace toa::render
             GSMemory m_memory;
             std::unique_ptr<Device> m_device;
             std::unique_ptr<GSRenderer> m_renderer;
+            // submit_adapt.h, on the GS thread only: after a field's trim() no scope is open and no draw is kept, and what was sent stays as it is, so the
+            // way changes without a wait and the pictures are the same.
+            bool m_adaptOn = false;
+            uint32_t m_adaptFlip = 0u, m_adaptLines = 0u;
+            uint64_t m_adaptChanges = 0u, m_adaptFields = 0u, m_adaptWhole = 0u;
+            int64_t m_adaptCpu = -1;
+            SubmitAdapt m_adapt;
+            void adaptSubmits(uint64_t tick)
+            {
+                if (!m_adaptOn)
+                    return;
+                bool whole = m_adapt.whole(), changed = false;
+                if (m_adaptFlip)
+                {
+                    whole = (m_adaptFields / m_adaptFlip) % 2u == 1u;
+                    changed = m_adaptFields != 0u && m_adaptFields % m_adaptFlip == 0u;
+                }
+                else
+                {
+                    const int64_t cpu = threadCpuNow();
+                    changed = m_adapt.step(tick, threadCpuMs(m_adaptCpu, cpu), fieldTicksAt60().load(std::memory_order_relaxed));
+                    whole = m_adapt.whole();
+                    m_adaptCpu = cpu;
+                }
+                ++m_adaptFields;
+                m_adaptWhole += whole;
+                m_renderer->changeScopeDefer(whole);
+                m_device->setSubmitChunks(!whole);
+                if (!changed)
+                    return;
+                ++m_adaptChanges;
+                constexpr uint32_t kLines = 200u;
+                if (m_adaptLines < kLines)
+                    std::fprintf(stderr, "[gs] native submit adapt: tick %llu, %s (GS thread %.1f ms a tick), change %llu, whole in %llu of %llu fields%s\n",
+                                 static_cast<unsigned long long>(tick), whole ? "whole fields" : "in pieces", m_adapt.mean(), static_cast<unsigned long long>(m_adaptChanges),
+                                 static_cast<unsigned long long>(m_adaptWhole), static_cast<unsigned long long>(m_adaptFields), ++m_adaptLines == kLines ? "; no more of these lines" : "");
+            }
             std::unique_ptr<NativePresenter> m_presenter; // n3 S4: made at AttachPresentWindow
             // level B state (GS thread)
             int m_lbMode = 0;
             uint32_t m_lbOpen = 0u, m_lbPasses = 0u, m_lbKind = 0u, m_lbGroupKind = 0u;
+            bool m_lbCut = false, m_lbGroupCut = false; // the open run's and the pending group's: cut at the camera (vs_vu1_cut)
             uint32_t m_lbLastSeq = 0u; // mode 4: the last begin marker's seq
             uint64_t m_lbVuLast[21] = {}; // mode 4: the VU side's counts at the last [lbgpu] line
             bool m_lbKnown = false, m_lbFallback = false, m_lbAny = false;
@@ -2748,6 +2896,7 @@ namespace toa::render
             uint32_t m_betweenIndex = 0;
             PresentMerge m_warpMerge;
             bool m_warpHave = false;
+            const GSRenderer *m_uiFrom = nullptr; // the renderer told to keep the 2D cells (edge smoothing)
             uint64_t m_heldOldRing = 0; // blink-1222: held flips while the ring's newest picture was not the one on the screen
             bool m_a4kMovie = false; // PS2X_MOVIE_UPSCALE: the last GPU merge was a movie's (start / end to the device)
             std::string m_warpDump; // PS2X_WARP_DUMP=<dir> (tests): the kept real pictures and every shown image as ppm, read back
@@ -3341,6 +3490,9 @@ namespace toa::render
             bool hdText = false, cubic = false;
             nativeTextureFilters(dx12, false, hdText, cubic);
             options.anisotropy = anisotropy != 0 || hdText || cubic; // the texture filters' shaders (GS_ANISO)
+            // Long draws that only add (the world map's haze) on the card's own blending; PS2X_NATIVE_ADD_BLEND=0: as before, n: the fewest vertices.
+            const char *addBlend = environment("PS2X_NATIVE_ADD_BLEND");
+            options.addBlend = dx12 ? 0u : addBlend ? static_cast<uint32_t>(std::strtoul(addBlend, nullptr, 10)) : 192u;
             if (swRoundingOut)
                 *swRoundingOut = swRounding;
             if (anisotropyOut)
@@ -3434,15 +3586,16 @@ namespace toa::render
             const int mode = dx12 ? 1 : toa_lbgpu::g_mode;
             native->lbStart(mode);
             // heavy-1222: at 60 the markers come as batches (gs_levelb.h kMarkBatch); above 60 the frame-rate wrapper's
-            // inner front end sees them on this thread.
+            // inner front end sees them on this thread, or they come as batches too (cook144-1224, the cooked stream).
             const bool markBatches = mode == 4 && toa_lbgpu::markBatchesAsked();
             toa_lbgpu::g_markBatches.store(markBatches, std::memory_order_release);
-            const bool ready = !markBatches || native->lbMakeBuffers(); // without them level B stays off at 60
+            const bool at60 = markBatches && toa_lbgpu::at60Asked();
+            const bool ready = !at60 || native->lbMakeBuffers(); // without them level B stays off at 60
             if (ready && mode == 4 && exact)
                 native->lbMakePipeline();
             std::fprintf(stderr, "[lbgpu] native back end: mode %d%s; %s\n", mode,
                          dx12 && toa_lbgpu::g_mode > 1 ? " (native-dx12: marks only, draws are Vulkan only)" : "",
-                         markBatches ? "acts at 60 too (PS2X_LEVELB_AT60=1: marker batches)" : "acts at PS2X_FRAME_RATE above 60 only");
+                         at60 ? "acts at 60 too (PS2X_LEVELB_AT60=1: marker batches)" : markBatches ? "acts above 60 (marker batches, the GS thread parses no GIF data)" : "acts at PS2X_FRAME_RATE above 60 only");
         }
         if (anisotropy)
         {

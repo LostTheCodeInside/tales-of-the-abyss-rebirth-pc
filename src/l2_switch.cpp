@@ -20,6 +20,12 @@ extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable_btl[];
 // shortcut: L2 held + D-pad right = next, left = previous (the routine once less than a full round). The item stays the condition; camera and HUD follow by
 // themselves, as after the menu.
 //
+// Mode 2 (l2-direct-1224) gives each character a direction: up, right, down, left = the first to the fourth member. That is the
+// actor number: the fight's start fills the order with 0, 1, 2, 3 for the places of the party (0x64F3C0), the routine moves the numbers
+// round and leaves the actors where they are, and the fight's end puts the party back as it was (0x64CBF0). So a character keeps the
+// direction for the whole fight and the next one, whatever order the status windows are in, and a save state needs nothing of ours. The
+// routine runs as often as it takes in one go; its follow-up calls and the sound come once.
+//
 // Hook: the normal battle frame 0x64D7B0, at its entry, so the order changes outside the actors' updates, as with the
 // menu. It is not done in a state where the game would not open that menu or would not take the switch there
 // (refused()). The menu itself also gives control to a member who is down; the shortcut passes over them.
@@ -27,7 +33,7 @@ extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable_btl[];
 // L2 is free run in the default button setup, and free run (0x663EA0) reads the D-pad's held bits before the left
 // stick. So with free run on L2 (role word B+0x22BE) a left / right press made while L2 is already held is hidden from
 // the battle until it is released; the left stick, up / down, and a left / right held since before L2 still steer free
-// run. With free run on another button nothing is hidden, and L2 keeps its own role from that setup.
+// run (mode 2 hides up / down as well). With free run on another button nothing is hidden, and L2 keeps its own role from that setup.
 //
 // The routine and the menu's two follow-up calls have no calls of their own, but their loops hold scheduler
 // checkpoints: a cut-off call is entered again at its resume address until it returns. The menu's sound (0x6AD320)
@@ -56,7 +62,7 @@ namespace
     constexpr uint32_t kCutIn = 0x233Cu, kMystic = 0x225Cu;
 #endif
     constexpr uint32_t kHeld = 0x38u, kPressed = 0x40u, kRepeat = 0x48u; // pad table entry 0 (controller 1)
-    constexpr uint32_t kLeft = 0x8000u, kRight = 0x2000u, kL2 = 0x1u;
+    constexpr uint32_t kUp = 0x1000u, kRight = 0x2000u, kDown = 0x4000u, kLeft = 0x8000u, kL2 = 0x1u;
 
     constexpr uint32_t kFrame = TOA_A(0x64D7B0u);
     constexpr uint32_t kRotate = TOA_A(0x67C7F0u), kRotateEnd = TOA_A(0x67CD40u);
@@ -69,9 +75,9 @@ namespace
     // The switch: wanted (the panel, any thread) and in force (EE thread). The one in force follows the wanted one only
     // at the start of a battle: the first battle frame after a field with no battle (battle pointer 0, seen by
     // fieldTick), or after a state load (sq-markers-070). A battle menu keeps the battle pointer: no change there.
-    std::atomic<bool> g_want{false};
+    std::atomic<int> g_want{0}; // 0 off, 1 previous / next, 2 one direction per character
     std::atomic<bool> g_bound{false}; // the wrapper is in the battle table
-    bool g_active = false;
+    int g_active = 0;
     bool g_outside = true;   // EE thread: a field without a battle since the last battle frame
     uint32_t g_latchLoads = 0u; // state loads seen by the last battle frame (the switch's latch)
 
@@ -80,6 +86,8 @@ namespace
     uint32_t g_loads = 0u;  // state loads seen: a loaded state starts with nothing hidden
     uint32_t g_switches = 0u;
     uint32_t g_refusedLogged = 0u;
+
+    constexpr const char *kNames[] = {"off", "on", "on, one direction per character"};
 
     bool inRam(uint32_t address, uint32_t size) { return address < PS2_RAM_SIZE && size <= PS2_RAM_SIZE - address; }
     uint32_t load32(const uint8_t *rdram, uint32_t address)
@@ -141,6 +149,21 @@ namespace
                 return step;
         }
         return 0u;
+    }
+
+    // The same for one member of the party by its number; 0 = in front already, down, not there or played on another controller.
+    uint32_t stepsToMember(const uint8_t *rdram, const Ring &r, uint32_t battle, uint32_t member)
+    {
+        for (uint32_t i = 1u; i < r.size; ++i)
+            if (r.actor[i] == battle + kActors + member * kActorSize)
+                return rdram[r.actor[i] + kAlive] > 2u ? i : 0u;
+        return 0u;
+    }
+
+    // Up, right, down, left = 0..3; -1 for more than one direction.
+    int memberOf(uint32_t pressed)
+    {
+        return pressed == kUp ? 0 : pressed == kRight ? 1 : pressed == kDown ? 2 : pressed == kLeft ? 3 : -1;
     }
 
     bool anyStanding(const uint8_t *rdram, uint32_t battle, uint32_t side)
@@ -211,7 +234,7 @@ namespace
 
         const uint32_t held = load32(rdram, pad + kHeld);
         g_hidden &= held; // released: back to normal
-        const uint32_t pressed = load32(rdram, pad + kPressed) & (kLeft | kRight) & ~g_hidden;
+        const uint32_t pressed = load32(rdram, pad + kPressed) & (g_active == 2 ? kUp | kRight | kDown | kLeft : kLeft | kRight) & ~g_hidden;
         uint32_t steps = 0u, wanted = 0u;
         if (pressed != 0u && (held & kL2) != 0u)
         {
@@ -229,8 +252,11 @@ namespace
                 if ((load16(rdram, battle + kRoleFreeRun) & kL2) != 0u)
                     g_hidden |= pressed;
                 why = refused(rdram, battle);
-                if (!why && pressed != (kLeft | kRight) && (steps = stepsTo(rdram, r, pressed == kRight)) != 0u)
-                    wanted = r.actor[steps];
+                if (!why && g_active == 2)
+                    steps = memberOf(pressed) < 0 ? 0u : stepsToMember(rdram, r, battle, static_cast<uint32_t>(memberOf(pressed)));
+                else if (!why && pressed != (kLeft | kRight))
+                    steps = stepsTo(rdram, r, pressed == kRight);
+                wanted = steps != 0u ? r.actor[steps] : 0u;
             }
             if (why && g_refusedLogged < 16u)
                 ++g_refusedLogged, std::fprintf(stderr, "[l2-switch] no switch: %s\n", why);
@@ -255,19 +281,19 @@ namespace
             const uint32_t loads = ps2x::savestate::loadCount();
             if (g_outside || loads != g_latchLoads) // a new battle (or a loaded state): take the switch now
             {
-                const bool want = g_want.load(std::memory_order_acquire);
+                const int want = g_want.load(std::memory_order_acquire);
                 if (want != g_active)
                 {
                     g_active = want;
                     g_hidden = 0u;
-                    std::fprintf(stderr, "[l2-switch] %s from this battle\n", want ? "on" : "off");
+                    std::fprintf(stderr, "[l2-switch] %s from this battle\n", kNames[want]);
                 }
                 else
-                    std::fprintf(stderr, "[l2-switch] battle start (%s)\n", want ? "on" : "off"); // once a battle
+                    std::fprintf(stderr, "[l2-switch] battle start (%s)\n", kNames[want]); // once a battle
             }
             g_outside = false;
             g_latchLoads = loads;
-            if (!g_active)
+            if (g_active == 0)
             {
                 g_frame(rdram, ctx, runtime);
                 return;
@@ -309,9 +335,9 @@ void fieldTick(const uint8_t *rdram)
 void install(PS2Runtime &)
 {
     const char *value = std::getenv("PS2X_L2_SWITCH");
-    const bool on = value && std::strcmp(value, "1") == 0;
-    g_want.store(on, std::memory_order_release);
-    g_active = on;
+    const int mode = !value ? 0 : std::strcmp(value, "1") == 0 ? 1 : std::strcmp(value, "2") == 0 ? 2 : 0;
+    g_want.store(mode, std::memory_order_release);
+    g_active = mode;
     // Bound also when off (the panel can turn it on for the next battle); off, the wrapper only calls the frame.
     PS2Runtime::RecompiledFunction *slot = btlSlot(kFrame), *rotate = btlSlot(kRotate), *hud = btlSlot(kHudCopy),
                                    *clear = btlSlot(kClearAi), *sfx = btlSlot(kSfx);
@@ -323,16 +349,17 @@ void install(PS2Runtime &)
     g_rotate = *rotate, g_hudCopy = *hud, g_clearAi = *clear, g_frame = *slot;
     *slot = &frame;
     g_bound.store(true, std::memory_order_release);
-    if (!on)
-        return;
-    std::fprintf(stderr, "[l2-switch] on: in battle, L2 + D-pad left / right plays as the previous / next "
-                         "character (needs the Moon Selector)\n");
+    if (mode != 0)
+        std::fprintf(stderr, "[l2-switch] on: in battle, L2 + D-pad %s (needs the Moon Selector)\n",
+                     mode == 2 ? "up / right / down / left plays as the first / second / third / fourth character"
+                               : "left / right plays as the previous / next character");
 }
 
-void setLive(bool on)
+void setLive(int mode)
 {
-    g_want.store(on, std::memory_order_release);
-    std::fprintf(stderr, "[l2-switch] live: %s from the next battle%s\n", on ? "on" : "off",
+    mode = mode < 0 || mode > 2 ? 0 : mode;
+    g_want.store(mode, std::memory_order_release);
+    std::fprintf(stderr, "[l2-switch] live: %s from the next battle%s\n", kNames[mode],
                  g_bound.load(std::memory_order_acquire) ? "" : " (not bound: no effect)");
 }
 

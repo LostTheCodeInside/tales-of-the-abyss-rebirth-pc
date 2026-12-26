@@ -23,4 +23,10 @@ namespace ps2_host_input
     // The buttons PS2X_PAD_SCRIPT presses for player 1 now (0 without a script; the pad fifo left out):
     // the settings panel's SELECT + START hold sees a scripted play as a real pad.
     [[nodiscard]] uint16_t scriptedButtons();
+    // Player 1's buttons at the last sample() as the bindings give them, also while blocked; no script. Window thread.
+    [[nodiscard]] uint16_t hostButtons();
+    // The settings panel closed: after a change of player 1's bindings the keys and mouse buttons of the bindings that are
+    // down now are remembered; closeKeysHeld: one of them has not been let go yet. Window thread.
+    void panelClosed();
+    [[nodiscard]] bool closeKeysHeld();
 }

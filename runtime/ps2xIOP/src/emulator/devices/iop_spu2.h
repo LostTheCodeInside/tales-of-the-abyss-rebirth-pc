@@ -85,12 +85,13 @@ namespace ps2x::iop::detail
         void setAudioSink(std::function<void(std::span<const int16_t>)> sink) { m_audioSink = std::move(sink); }
         void flushAudio();
 
-        [[nodiscard]] uint32_t nextAddress(uint32_t core, uint32_t voice) const noexcept;
-        [[nodiscard]] uint32_t loopAddress(uint32_t core, uint32_t voice) const noexcept;
-        [[nodiscard]] int32_t envelope(uint32_t core, uint32_t voice) const noexcept;
-        [[nodiscard]] uint32_t endFlags(uint32_t core) const noexcept;
+        // For tests: what the voices and the reverb change is mixed up to cycle() first.
+        [[nodiscard]] uint32_t nextAddress(uint32_t core, uint32_t voice);
+        [[nodiscard]] uint32_t loopAddress(uint32_t core, uint32_t voice);
+        [[nodiscard]] int32_t envelope(uint32_t core, uint32_t voice);
+        [[nodiscard]] uint32_t endFlags(uint32_t core);
         [[nodiscard]] uint32_t transferAddress(uint32_t core) const noexcept;
-        [[nodiscard]] std::span<const uint16_t> ram() const noexcept;
+        [[nodiscard]] std::span<const uint16_t> ram();
         [[nodiscard]] uint64_t cycle() const noexcept { return m_cycle; } // the IOP cycle rendered up to
 
         template <typename Ar>
@@ -148,7 +149,7 @@ namespace ps2x::iop::detail
 
         uint16_t readOwn(uint32_t offset);
         void writeOwn(uint32_t offset, uint16_t value, uint64_t cycle);
-        void renderNative(uint64_t samples);
+        void renderNative(uint64_t samples, bool quiet);
         void advance(uint64_t cycle, bool lazy);
         void renderLazy();
         bool lazyActive() const noexcept;

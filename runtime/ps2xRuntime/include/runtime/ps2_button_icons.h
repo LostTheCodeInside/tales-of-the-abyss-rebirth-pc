@@ -122,9 +122,10 @@ namespace ps2x::btnicons
     inline std::atomic<uint8_t> g_autoSet{PlayStation};
 
     // Key cap labels (up to 3 characters, little endian in a uint32; 0 = no key bound: the PS icon stays). Written by
-    // the input side before g_labelsReady; read-only after that.
+    // the input side before g_labelsReady, and again when the Controls page changes a key (then g_labelEpoch goes up).
     inline std::array<std::atomic<uint32_t>, ButtonCount> g_keyLabels{};
     inline std::atomic<bool> g_labelsReady{false};
+    inline std::atomic<uint32_t> g_labelEpoch{0};
 
     // Bumped when GS memory is replaced wholesale (state load, GS reset): where an icon was uploaded before no longer
     // holds it, so a device switch must not re-upload there.

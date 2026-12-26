@@ -8,6 +8,8 @@
   <link rel="stylesheet" href="css/tokens.css">
   <link rel="stylesheet" href="css/components.css">
   <link rel="stylesheet" href="css/app.css">
+  <link rel="stylesheet" href="css/abyss.css">
+  <link rel="stylesheet" href="css/score.css">
   <script type="module" src="js/app.js"></script>
 </head>
 <body>
@@ -37,6 +39,10 @@
         <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#tools"/></svg></span>
         <span class="rail__label">Tools</span>
       </a>
+      <a class="rail__item" href="#achievements" data-page="achievements">
+        <span class="rail__indicator"><svg class="icon" aria-hidden="true"><use href="icons.svg#seal"/></svg></span>
+        <span class="rail__label">Achievements</span>
+      </a>
       <div class="rail-update" id="rail-update" role="group" hidden></div>
       <span class="rail__status" id="rail-status" hidden>
         <span class="rail__dot" aria-hidden="true"></span>
@@ -49,9 +55,11 @@
       <section class="page" id="page-settings" data-page="settings" aria-labelledby="settings-title" hidden></section>
       <section class="page" id="page-controls" data-page="controls" aria-labelledby="controls-title" hidden></section>
       <section class="page" id="page-saves" data-page="saves" aria-labelledby="saves-title" hidden></section>
+      <section class="page" id="page-achievements" data-page="achievements" aria-labelledby="achievements-title" hidden></section>
       <section class="page" id="page-cheats" data-page="cheats" aria-labelledby="cheats-title" hidden></section>
       <section class="page" id="page-tools" data-page="tools" aria-labelledby="tools-title" hidden></section>
     </main>
+    <footer class="help-line" id="help-line" hidden></footer>
   </div>
 
   <div class="drop-hint" id="drop-hint" hidden>

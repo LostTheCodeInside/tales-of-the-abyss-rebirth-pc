@@ -39,6 +39,7 @@
 #include "gs_draw_ps_exact_spirv.h"
 #include "gs_draw_ps_spirv.h"
 #include "gs_draw_vs_spirv.h"
+#include "gs_draw_vs_vu1_cut_spirv.h"
 #include "gs_draw_vs_vu1_spirv.h"
 #ifndef TOA_RENDER_NO_GSROUND_SPIRV // a macOS prebuilt shader dir without the two variants: PS2X_NATIVE_GS_ROUNDING is compiled out
 #include "gs_draw_ps_exact_gsround_spirv.h"
@@ -47,6 +48,15 @@
 #ifndef TOA_RENDER_NO_OWN_SPIRV // a macOS prebuilt shader dir without the two variants: PS2X_NATIVE_OWN_PIXEL is compiled out
 #include "gs_draw_ps_exact_own_gsround_spirv.h"
 #include "gs_draw_ps_exact_own_spirv.h"
+#endif
+#ifndef TOA_RENDER_NO_ADD_SPIRV // a macOS prebuilt shader dir without the four variants: PS2X_NATIVE_ADD_BLEND is compiled out
+#include "gs_draw_ps_add_aniso_spirv.h"
+#include "gs_draw_ps_add_gsround_aniso_spirv.h"
+#include "gs_draw_ps_add_gsround_spirv.h"
+#include "gs_draw_ps_add_spirv.h"
+#endif
+#ifndef TOA_RENDER_NO_ADD_LEAN_SPIRV // the same without this one: PS2X_NATIVE_ADD_LEAN is compiled out
+#include "gs_draw_ps_add_lean_spirv.h"
 #endif
 #ifndef TOA_RENDER_NO_ANISO_SPIRV // a macOS prebuilt shader dir without the four variants: PS2X_NATIVE_ANISOTROPY is compiled out
 #include "gs_draw_ps_aniso_spirv.h"
@@ -395,6 +405,7 @@ namespace toa::render
             VkImage image = VK_NULL_HANDLE;
             VmaAllocation allocation = nullptr;
             VkImageView view = VK_NULL_HANDLE;
+            VkImageView blendView = VK_NULL_HANDLE; // an exact colour target as RGBA8, for the card's own blending (PipelineKey::add)
             VkDescriptorSet set = VK_NULL_HANDLE;
             VkDescriptorSet gsMemorySet = VK_NULL_HANDLE; // n6-4 (keepGsMemorySets): made on its first GS memory op
             VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -534,6 +545,8 @@ namespace toa::render
             std::string description() const override { return m_description; }
             std::unique_ptr<Texture> createTexture(uint32_t width, uint32_t height, const void *rgba, bool gpuWritten) override;
             std::unique_ptr<Texture> createTextureLevels(uint32_t width, uint32_t height, uint32_t count, const void *const *levels) override;
+            std::unique_ptr<Texture> beginTextureLevels(uint32_t width, uint32_t height, uint32_t count) override;
+            bool uploadRows(Texture &texture, uint32_t level, uint32_t y, uint32_t rows, const void *texels) override;
             bool textureLevelsSupported() const override { return true; }
             uint32_t copySamplerTaps() const override { return m_copyTaps; }
             std::unique_ptr<Texture> createTarget(uint32_t width, uint32_t height, Format format, const void *initial) override;
@@ -542,6 +555,15 @@ namespace toa::render
             bool warmVuBuffer(uint32_t bytes) override;
             bool warmVuPipeline() override;
             bool beginFrame(Texture &color, Texture &depth) override;
+            void setSubmitChunks(bool on) override
+            {
+                if (on == m_chunksOn)
+                    return;
+                m_chunksOn = on;
+                m_chunkStart = m_chunkProbe = {};
+                m_chunkBusyNoted = false;
+            }
+            bool warmVertexBuffers(uint32_t bytes) override;
             void draw(const Draw &draw) override;
             bool endFrame() override;
             GpuVertex *beginVertices(uint32_t minCount, uint32_t &capacity) override;
@@ -555,6 +577,7 @@ namespace toa::render
             bool clearTarget(Texture &target, uint32_t value) override;
             bool clearTargetSupported() const override { return true; }
             bool ownPixelSupported() const override { return m_psExactOwn != VK_NULL_HANDLE; }
+            bool addBlendSupported() const override { return m_psAdd != VK_NULL_HANDLE; }
             bool copyTarget(Texture &to, Texture &from, const Rect *areas, uint32_t count) override;
             bool targetCopySupported() const override { return m_exactSupported; }
             bool gsMemorySupported() const override { return m_gsMemoryPipelines[0] != VK_NULL_HANDLE; }
@@ -695,7 +718,7 @@ namespace toa::render
             bool gsMemoryMerge(const GsMemoryConstants &k); // GsMemoryOp::Merge (no image: binding 1 stays unwritten)
             void freeBuffer(GpuBuffer &b);
             std::unique_ptr<VkTexture> createImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                                                   VkImageAspectFlags aspect, uint32_t levels = 1u);
+                                                   VkImageAspectFlags aspect, uint32_t levels = 1u, VkImageCreateFlags flags = 0u);
             bool upload(VkTexture &t, VkImageAspectFlags aspect, const void *data, size_t bytes, VkImageLayout finalLayout);
             // RGBA8 texels of every level of `t` (level i at levels[i]), one staging span and one copy per level.
             bool uploadLevels(VkTexture &t, const void *const *levels, VkImageLayout finalLayout);
@@ -837,7 +860,9 @@ namespace toa::render
             bool m_lbNew = false; // warmVuBuffer: a new buffer, not one of the pool
             VkDescriptorSet m_frameSet = VK_NULL_HANDLE;
             VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
-            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE;
+            VkPipelineLayout m_addLayout = VK_NULL_HANDLE; // ps_add: the same, and set 3 = Texture::bounds
+            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_psAdd = VK_NULL_HANDLE, m_psAddLean = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE,
+                           m_vsVu1Cut = VK_NULL_HANDLE;
             // copyTargetToTexture (exact mode): cs_texels, its sets from a pool reset at every submission.
             VkShaderModule m_texelsModule = VK_NULL_HANDLE;
             VkDescriptorSetLayout m_texelsSetLayout = VK_NULL_HANDLE;
@@ -865,6 +890,7 @@ namespace toa::render
                 VkShaderModule module = VK_NULL_HANDLE;
                 VkPipeline pipe = VK_NULL_HANDLE;
                 std::unique_ptr<VkTexture> scratch;
+                uint64_t pictures = 0, kept = 0; // smoothed, and of these with the text / HUD cells known (one line at the end)
             };
             FxaaState m_fxaa;
             // PS2X_MOVIE_UPSCALE (anime4k-build-1219, vk_movie_upscale.inc): made at the first movie frame, never before
@@ -889,7 +915,7 @@ namespace toa::render
             void a4kExitLine(const char *what, bool idle = true);
             bool fxaaScratch(uint32_t width, uint32_t height, VkTexture *&scratch); // scratch null: not built in (the plain merge)
             void fxaaBind(VkDescriptorSet set, VkTexture &scratch, VkTexture &image);
-            void fxaaPass(VkDescriptorSet set, VkTexture &scratch, uint32_t width, uint32_t height); // in m_cmd, after the merge
+            void fxaaPass(VkDescriptorSet set, VkTexture &scratch, const PresentMerge &merge); // in m_cmd, after the merge
             // PS2X_NATIVE_PRESENT_SHARP=1 (gs_sharp.hlsl; on by default with the native renderer, main.cpp): a window present that
             // shrinks the picture on an axis resamples
             // it with Lanczos-3 (cs_sharp, one pass per axis that changes, into the slot's `sharp` image at the fit rectangle's size,
@@ -985,6 +1011,12 @@ namespace toa::render
             bool m_exactSupported = false, m_exactFrame = false;
             bool m_gsRounding = false; // DeviceOptions::gsRounding
             bool m_anisotropy = false; // DeviceOptions::anisotropy
+            uint32_t m_addBlend = 0;   // DeviceOptions::addBlend
+            bool m_addScope = false;   // the open rendering scope has the colour target as a blended attachment (PipelineKey::add)
+            uint64_t m_addDraws = 0, m_addScopes = 0, m_addLeanDraws = 0;
+            void beginRendering();     // the frame's rendering scope, m_addScope says which
+            void endRendering();       // ends it; a blended one is ordered before what follows
+            bool useAdd(const Draw &d); // changes the scope where it is worth it
             std::unordered_map<uint32_t, VkPipeline> m_pipelines;
             // pipecache-1208 (PS2X_NATIVE_PIPELINE_CACHE, on by default): the cache every vkCreate*Pipelines gets (null when off),
             // its file, and the draw pipelines' creation stats (the knob set to 0 or 1: one line at the end).
@@ -1012,6 +1044,9 @@ namespace toa::render
             GpuBuffer m_span, m_spanSpare;
             VkDeviceSize m_spanUsed = 0, m_spanBegin = 0, m_spanRoom = 0;
             VkDeviceSize m_spanWant = kSpanSize; // the size of the next span buffer made; a smaller one goes when it comes back
+            bool m_spanWarm = false;             // warmVertexBuffers: made at the start, larger ones in RAM as well
+            uint32_t m_spanLate = 0;             // of those, made in play
+            VkDeviceSize m_spanPeak = 0;         // the most one of them held
             bool m_spanFixed = false;            // no memory for a larger one: the size stays
             void wantSpan(VkDeviceSize size, VkDeviceSize most)
             {
@@ -1135,6 +1170,7 @@ namespace toa::render
             // Only when every other seat is done on the GPU: the GS thread never waits for a seat, at the chunk or the flush. The measure (the knob, or
             // PS2X_WARP_STAMPS=1; VK_EXT_calibrated_timestamps): the field's flush from its vkQueueSubmit (the GPU clock then) to its end stamp.
             double m_chunkMs = 0.0;
+            bool m_chunksOn = true; // setSubmitChunks
             bool m_chunkNow = false, m_flushNow = false, m_chunkBusyNoted = false, m_calibratedWanted = false;
             std::chrono::steady_clock::time_point m_chunkStart{}, m_chunkProbe{}, m_lastChunkAt{};
             PFN_vkGetCalibratedTimestampsEXT m_calibrated = nullptr;
@@ -1247,7 +1283,7 @@ namespace toa::render
                     m_a4k->worker.join(); // PS2X_MOVIE_UPSCALE: its pipelines use the pipeline cache closed below
                 if (m_recording)
                 {
-                    vk.vkCmdEndRendering(m_cmd);
+                    endRendering();
                     m_recording = false;
                 }
                 m_site = WaitSite::Immediate;
@@ -1265,6 +1301,9 @@ namespace toa::render
                 for (auto &[key, p] : m_pipelines)
                     vk.vkDestroyPipeline(m_device, p, nullptr);
                 freeBuffer(m_ring);
+                if (m_spanWarm)
+                    std::fprintf(stderr, "[gs] native submit adapt: vertex buffers: %u made in play, at most %.1f of %.0f MB used in one\n", m_spanLate,
+                                 double(m_spanPeak) / 1048576.0, double(m_spanWant) / 1048576.0);
                 freeBuffer(m_span);
                 freeBuffer(m_spanSpare);
                 for (ArenaChunk &c : m_arena)
@@ -1313,10 +1352,21 @@ namespace toa::render
                     vk.vkDestroyShaderModule(m_device, m_ps, nullptr);
                 if (m_psExactOwn)
                     vk.vkDestroyShaderModule(m_device, m_psExactOwn, nullptr);
+                if (m_psAdd)
+                    vk.vkDestroyShaderModule(m_device, m_psAdd, nullptr);
+                if (m_psAddLean)
+                    vk.vkDestroyShaderModule(m_device, m_psAddLean, nullptr);
+                if (m_addDraws)
+                    std::fprintf(stderr, "[gs] native add blend: %llu draws in %llu scopes (PS2X_NATIVE_ADD_BLEND)\n",
+                                 static_cast<unsigned long long>(m_addDraws), static_cast<unsigned long long>(m_addScopes));
+                if (m_addLeanDraws)
+                    std::fprintf(stderr, "[gs] native add lean: %llu of these draws (PS2X_NATIVE_ADD_LEAN)\n", static_cast<unsigned long long>(m_addLeanDraws));
                 if (m_psExact)
                     vk.vkDestroyShaderModule(m_device, m_psExact, nullptr);
                 if (m_vsVu1)
                     vk.vkDestroyShaderModule(m_device, m_vsVu1, nullptr);
+                if (m_vsVu1Cut)
+                    vk.vkDestroyShaderModule(m_device, m_vsVu1Cut, nullptr);
                 for (VkDescriptorPool pool : m_vuPools)
                     vk.vkDestroyDescriptorPool(m_device, pool, nullptr);
                 if (m_vuSetLayout)
@@ -1400,6 +1450,8 @@ namespace toa::render
                     vk.vkDestroyDescriptorPool(m_device, m_framePool, nullptr);
                 if (m_frameSetLayout)
                     vk.vkDestroyDescriptorSetLayout(m_device, m_frameSetLayout, nullptr);
+                if (m_addLayout)
+                    vk.vkDestroyPipelineLayout(m_device, m_addLayout, nullptr);
                 if (m_pipelineLayout)
                     vk.vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
                 if (m_setLayout)
@@ -1478,6 +1530,7 @@ namespace toa::render
         {
             m_gsRounding = options.gsRounding;
             m_anisotropy = options.anisotropy;
+            m_addBlend = options.addBlend;
             if (!loadLoader())
                 return false;
             uint32_t version = VK_API_VERSION_1_0;
@@ -1747,6 +1800,12 @@ namespace toa::render
 #endif
 #ifndef TOA_RENDER_NO_OWN_SPIRV
                 TOA_PC_BLOB(kGsDrawPsExactOwnSpirv), TOA_PC_BLOB(kGsDrawPsExactOwnGsRoundSpirv),
+#endif
+#ifndef TOA_RENDER_NO_ADD_SPIRV
+                TOA_PC_BLOB(kGsDrawPsAddSpirv), TOA_PC_BLOB(kGsDrawPsAddGsRoundSpirv), TOA_PC_BLOB(kGsDrawPsAddAnisoSpirv), TOA_PC_BLOB(kGsDrawPsAddGsRoundAnisoSpirv),
+#endif
+#ifndef TOA_RENDER_NO_ADD_LEAN_SPIRV
+                TOA_PC_BLOB(kGsDrawPsAddLeanSpirv),
 #endif
 #ifndef TOA_RENDER_NO_ANISO_SPIRV
                 TOA_PC_BLOB(kGsDrawPsAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactGsRoundAnisoSpirv),
@@ -2135,6 +2194,8 @@ namespace toa::render
             if ((r = module(kGsDrawVsSpirv, sizeof(kGsDrawVsSpirv), m_vs)) != VK_SUCCESS || (r = module(ps, psSize, m_ps)) != VK_SUCCESS ||
                 (r = module(kGsDrawVsVu1Spirv, sizeof(kGsDrawVsVu1Spirv), m_vsVu1)) != VK_SUCCESS)
                 return fail("vkCreateShaderModule", r);
+            toa_lbgpu::g_cutReady.store(toa_lbgpu::nearCut() && module(kGsDrawVsVu1CutSpirv, sizeof(kGsDrawVsVu1CutSpirv), m_vsVu1Cut) == VK_SUCCESS,
+                                        std::memory_order_relaxed); // false: those runs stay on the CPU
             if (m_exactSupported && (r = module(psExact, psExactSize, m_psExact)) != VK_SUCCESS)
                 return fail("vkCreateShaderModule (exact)", r);
 #ifndef TOA_RENDER_NO_OWN_SPIRV
@@ -2142,6 +2203,28 @@ namespace toa::render
                                                       : module(kGsDrawPsExactOwnSpirv, sizeof(kGsDrawPsExactOwnSpirv), m_psExactOwn)) != VK_SUCCESS)
                 return fail("vkCreateShaderModule (own pixel)", r);
 #endif
+#ifndef TOA_RENDER_NO_ADD_SPIRV
+            const VkDescriptorSetLayout addSets[4] = {m_setLayout, m_frameSetLayout, m_vuSetLayout, m_setLayout};
+            pli.setLayoutCount = 4;
+            pli.pSetLayouts = addSets;
+            if (m_exactSupported && m_addBlend && vk.vkCreatePipelineLayout(m_device, &pli, nullptr, &m_addLayout) == VK_SUCCESS)
+            {
+                const bool aniso = m_anisotropy; // the backend asks for it only where the variants are built in
+                r = m_gsRounding ? (aniso ? module(kGsDrawPsAddGsRoundAnisoSpirv, sizeof(kGsDrawPsAddGsRoundAnisoSpirv), m_psAdd)
+                                          : module(kGsDrawPsAddGsRoundSpirv, sizeof(kGsDrawPsAddGsRoundSpirv), m_psAdd))
+                                 : (aniso ? module(kGsDrawPsAddAnisoSpirv, sizeof(kGsDrawPsAddAnisoSpirv), m_psAdd)
+                                          : module(kGsDrawPsAddSpirv, sizeof(kGsDrawPsAddSpirv), m_psAdd));
+                if (r != VK_SUCCESS)
+                    m_psAdd = VK_NULL_HANDLE; // the exact shader draws everything, as before
+            }
+#endif
+            std::fprintf(stderr, "[gs] native add blend: %s\n", m_psAdd ? ("on, draws of " + std::to_string(m_addBlend) + " vertices and more").c_str() : "off");
+#ifndef TOA_RENDER_NO_ADD_LEAN_SPIRV
+            if (const char *v = std::getenv("PS2X_NATIVE_ADD_LEAN"); m_psAdd && m_gsRounding && m_anisotropy && (!v || *v != '0')) // addlean-1225; 0 = as before
+                if (module(kGsDrawPsAddLeanSpirv, sizeof(kGsDrawPsAddLeanSpirv), m_psAddLean) != VK_SUCCESS)
+                    m_psAddLean = VK_NULL_HANDLE; // ps_add draws them all
+#endif
+            std::fprintf(stderr, "[gs] native add lean: %s (PS2X_NATIVE_ADD_LEAN)\n", m_psAddLean ? "on" : "off");
             if (m_exactSupported)
             {
                 // copyTargetToTexture: the target (R32U) and the texture (RGBA8) as storage images, the area in push constants.
@@ -2210,7 +2293,7 @@ namespace toa::render
                 mli.pBindings = merge;
                 if ((r = vk.vkCreateDescriptorSetLayout(m_device, &mli, nullptr, &m_mergeSetLayout)) != VK_SUCCESS)
                     return fail("vkCreateDescriptorSetLayout (merge)", r);
-                VkPushConstantRange mergeRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(MergeConstants)};
+                VkPushConstantRange mergeRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, std::max<uint32_t>(sizeof(MergeConstants), 128u)}; // 128: fxaaPass (every device has it)
                 VkPipelineLayoutCreateInfo mpi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
                 mpi.setLayoutCount = 1;
                 mpi.pSetLayouts = &m_mergeSetLayout;
@@ -2339,13 +2422,14 @@ namespace toa::render
         }
 
         std::unique_ptr<VkTexture> VulkanDevice::createImage(uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
-                                                             VkImageAspectFlags aspect, uint32_t levels)
+                                                             VkImageAspectFlags aspect, uint32_t levels, VkImageCreateFlags flags)
         {
             auto t = std::make_unique<VkTexture>();
             t->width = width;
             t->height = height;
             t->levels = std::max(levels, 1u);
             VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ici.flags = flags;
             ici.imageType = VK_IMAGE_TYPE_2D;
             ici.format = format;
             ici.extent = {width, height, 1};
@@ -2355,6 +2439,12 @@ namespace toa::render
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
             ici.usage = usage;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            const VkFormat views[2] = {format, VK_FORMAT_R8G8B8A8_UNORM}; // a target's own and blendView's, no others: the driver may keep its compression
+            VkImageFormatListCreateInfo list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+            list.viewFormatCount = 2;
+            list.pViewFormats = views;
+            if (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
+                ici.pNext = &list;
             VmaAllocationCreateInfo aci{};
             aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
             VkResult r = vmaCreateImage(m_allocator, &ici, &aci, &t->image, &t->allocation, nullptr);
@@ -2676,6 +2766,7 @@ namespace toa::render
                 done.fence = m_fence;
                 done.pending = r == VK_SUCCESS;
                 done.ring = m_ring;
+                m_spanPeak = std::max(m_spanPeak, m_spanUsed);
                 done.span = m_spanOpen ? GpuBuffer{} : m_span; // an open span's buffer stays with the recording
                 if (!m_spanOpen)
                     m_span = {};
@@ -2789,7 +2880,7 @@ namespace toa::render
             const bool inFrame = m_recording;
             if (inFrame)
             {
-                vk.vkCmdEndRendering(m_cmd);
+                endRendering();
                 m_recording = false;
             }
             if (!submit() || !inFrame)
@@ -3260,6 +3351,32 @@ namespace toa::render
             return true; // into the pool with its release
         }
 
+        bool VulkanDevice::warmVertexBuffers(uint32_t bytes)
+        {
+            if (!m_error.empty() || m_spanWarm || m_span.buffer || m_spanSpare.buffer)
+                return false;
+            // One for each flight: the submissions pass them round. In RAM of their own, and every page touched now: made in the middle of play, the
+            // allocator takes a block of 128 MB for the first one, which holds the GS thread for 0.15 s.
+            GpuBuffer made[kFlights];
+            for (GpuBuffer &b : made)
+                if (!allocBuffer(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, b, true))
+                {
+                    for (GpuBuffer &back : made)
+                        freeBuffer(back);
+                    m_error.clear(); // the pictures do not need them
+                    return false;
+                }
+            for (uint32_t i = 0; i < kFlights; ++i)
+            {
+                std::memset(made[i].mapped, 0, bytes);
+                (i == m_flight ? m_span : m_flights[i].span) = made[i];
+            }
+            m_spanUsed = 0;
+            m_spanWant = bytes;
+            m_spanWarm = true;
+            return true;
+        }
+
         bool VulkanDevice::warmVuPipeline()
         {
             if (!m_error.empty() || !m_exactSupported)
@@ -3267,7 +3384,22 @@ namespace toa::render
             PipelineKey key;
             key.exact = true;
             key.vu1 = true;
-            if (pipeline(key) != VK_NULL_HANDLE)
+            bool made = pipeline(key) != VK_NULL_HANDLE;
+            for (key.cull = 1; made && key.cull <= 2u && toa_lbgpu::fieldTwice(); ++key.cull)
+                made = pipeline(key) != VK_NULL_HANDLE;
+            key.cut = true;
+            for (key.cull = 0; made && key.cull <= 2u && m_vsVu1Cut; ++key.cull)
+                made = pipeline(key) != VK_NULL_HANDLE;
+            key.add = true;
+            for (uint32_t k = 0; made && m_psAdd && k < (m_psAddLean ? 12u : 6u); ++k)
+            {
+                key.lean = k >= 6u;
+                key.cut = k % 6u >= 3u;
+                key.cull = k % 3u;
+                if ((!key.cut || m_vsVu1Cut) && (key.cut || !key.cull || toa_lbgpu::fieldTwice()))
+                    made = pipeline(key) != VK_NULL_HANDLE;
+            }
+            if (made)
                 return true;
             m_error.clear(); // the picture does not need it
             return false;
@@ -3470,6 +3602,50 @@ namespace toa::render
             return t;
         }
 
+        std::unique_ptr<Texture> VulkanDevice::beginTextureLevels(uint32_t width, uint32_t height, uint32_t count)
+        {
+            uint32_t most = 1u;
+            while ((std::max(width, height) >> most) != 0u)
+                ++most;
+            auto t = createImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, std::clamp(count, 1u, most));
+            if (!t)
+                return nullptr;
+            t->home = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            if (!describeSampled(*t))
+                return nullptr;
+            return t;
+        }
+
+        bool VulkanDevice::uploadRows(Texture &texture, uint32_t level, uint32_t y, uint32_t rows, const void *texels)
+        {
+            VkTexture &t = static_cast<VkTexture &>(texture);
+            const uint32_t w = std::max(t.width >> level, 1u);
+            const size_t bytes = static_cast<size_t>(w) * rows * 4u;
+            StageSpan staging;
+            if (!rows || !stage(bytes, WaitSite::StagingUpload, staging))
+                return false;
+            if (!m_uploadOpen)
+            {
+                VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                if (const VkResult r = vk.vkBeginCommandBuffer(m_uploadCmd, &bi); r != VK_SUCCESS)
+                    return fail("vkBeginCommandBuffer (uploads)", r);
+                m_uploadOpen = true;
+            }
+            std::memcpy(staging.mapped, texels, bytes);
+            VkBufferImageCopy copy{};
+            copy.bufferOffset = staging.offset;
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+            copy.imageOffset = {0, static_cast<int32_t>(y), 0};
+            copy.imageExtent = {w, rows, 1};
+            flushStage(staging, bytes);
+            barrier(m_uploadCmd, t, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vk.vkCmdCopyBufferToImage(m_uploadCmd, staging.buffer, t.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            barrier(m_uploadCmd, t, VK_IMAGE_ASPECT_COLOR_BIT, t.home);
+            return true;
+        }
+
         bool VulkanDevice::describeSampled(VkTexture &t)
         {
             if (!m_freeSets.empty())
@@ -3508,13 +3684,17 @@ namespace toa::render
                     return nullptr;
                 }
                 auto t = createImage(width, height, VK_FORMAT_R32_UINT,
-                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                     VK_IMAGE_ASPECT_COLOR_BIT);
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                         (m_psAdd ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u),
+                                     VK_IMAGE_ASPECT_COLOR_BIT, 1, m_psAdd ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u);
                 if (!t)
                     return nullptr;
                 t->format = format;
                 t->release = [this, base = std::move(t->release)](VkTexture &self)
                 {
+                    if (self.blendView)
+                        defer([this, view = self.blendView]
+                              { vk.vkDestroyImageView(m_device, view, nullptr); });
                     forgetFrameSets(self);
                     base(self);
                 };
@@ -3548,11 +3728,11 @@ namespace toa::render
             VkPipelineShaderStageCreateInfo stages[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
                                                          {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
             stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-            stages[0].module = key.vu1 ? m_vsVu1 : m_vs;
-            stages[0].pName = key.vu1 ? "vs_vu1" : "vs";
+            stages[0].module = key.vu1 ? (key.cut ? m_vsVu1Cut : m_vsVu1) : m_vs;
+            stages[0].pName = key.vu1 ? (key.cut ? "vs_vu1_cut" : "vs_vu1") : "vs";
             stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            stages[1].module = key.exact ? (key.own ? m_psExactOwn : m_psExact) : m_ps;
-            stages[1].pName = key.exact ? "ps_exact" : "ps";
+            stages[1].module = key.exact ? (key.add ? (key.lean ? m_psAddLean : m_psAdd) : key.own ? m_psExactOwn : m_psExact) : m_ps;
+            stages[1].pName = key.exact ? (key.add ? "ps_add" : "ps_exact") : "ps";
             const VkVertexInputBindingDescription vb{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
             const VkVertexInputAttributeDescription attributes[4] = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, x)},
@@ -3568,13 +3748,14 @@ namespace toa::render
                 vi.pVertexAttributeDescriptions = attributes;
             }
             VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-            ia.topology = key.vu1 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            ia.topology = key.vu1 && !key.cut ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
             VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
             vp.viewportCount = 1;
             vp.scissorCount = 1;
             VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
             rs.polygonMode = VK_POLYGON_MODE_FILL;
-            rs.cullMode = VK_CULL_MODE_NONE;
+            // frontFace is counter-clockwise on the screen: the back is what turns clockwise
+            rs.cullMode = key.cull == 1u ? VK_CULL_MODE_FRONT_BIT : key.cull == 2u ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
             rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
             rs.lineWidth = 1.0f;
             VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
@@ -3600,7 +3781,12 @@ namespace toa::render
             att.alphaBlendOp = VK_BLEND_OP_ADD;
             att.colorWriteMask = key.colorMask;
             VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-            cb.attachmentCount = key.exact ? 0 : 1; // exact: no attachments, the shader writes the targets
+            if (key.exact && key.add)
+            {
+                att = VkPipelineColorBlendAttachmentState{VK_TRUE, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+                                                          VK_BLEND_OP_ADD, VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT};
+            }
+            cb.attachmentCount = key.exact && !key.add ? 0 : 1; // exact: no attachments, the shader writes the targets
             cb.pAttachments = &att;
             const VkDynamicState dynamics[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
             VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -3608,7 +3794,7 @@ namespace toa::render
             dy.pDynamicStates = dynamics;
             const VkFormat colorFormat = VK_FORMAT_R8G8B8A8_UNORM;
             VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-            ri.colorAttachmentCount = key.exact ? 0 : 1;
+            ri.colorAttachmentCount = key.exact && !key.add ? 0 : 1;
             ri.pColorAttachmentFormats = &colorFormat;
             ri.depthAttachmentFormat = key.exact ? VK_FORMAT_UNDEFINED : VK_FORMAT_D32_SFLOAT;
             VkGraphicsPipelineCreateInfo gpi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
@@ -3623,7 +3809,7 @@ namespace toa::render
             gpi.pDepthStencilState = &ds;
             gpi.pColorBlendState = &cb;
             gpi.pDynamicState = &dy;
-            gpi.layout = m_pipelineLayout;
+            gpi.layout = key.exact && key.add ? m_addLayout : m_pipelineLayout;
             VkPipeline p = VK_NULL_HANDLE;
             VkResult r;
             const VkSpecializationMapEntry saltEntry{0x7A17u, 0u, sizeof(uint32_t)}; // pipecache-1208 test salt: no shader has id 0x7A17
@@ -3682,6 +3868,19 @@ namespace toa::render
                 m_frameDepth->readEpoch = m_frameDepth->writeEpoch = m_epoch;
                 m_imageWriteEpoch = m_epoch;
             }
+            m_addScope = false;
+            beginRendering();
+            const VkViewport viewport{0.0f, 0.0f, static_cast<float>(m_frameColor->width), static_cast<float>(m_frameColor->height), 0.0f, 1.0f};
+            vk.vkCmdSetViewport(m_cmd, 0, 1, &viewport);
+            m_boundPipeline = VK_NULL_HANDLE;
+            m_boundSets[0] = m_boundSets[1] = m_boundSets[2] = VK_NULL_HANDLE;
+            m_ringBound = m_spanBound = m_scissorBound = false;
+            m_recording = true;
+            return true;
+        }
+
+        void VulkanDevice::beginRendering()
+        {
             VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             color.imageView = m_frameColor->view;
             color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -3701,14 +3900,76 @@ namespace toa::render
                 ri.pColorAttachments = &color;
                 ri.pDepthAttachment = &depth;
             }
+            else if (m_addScope)
+            {
+                color.imageView = m_frameColor->blendView;
+                color.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ri.colorAttachmentCount = 1;
+                ri.pColorAttachments = &color;
+            }
             vk.vkCmdBeginRendering(m_cmd, &ri);
-            const VkViewport viewport{0.0f, 0.0f, static_cast<float>(m_frameColor->width), static_cast<float>(m_frameColor->height), 0.0f, 1.0f};
-            vk.vkCmdSetViewport(m_cmd, 0, 1, &viewport);
-            m_boundPipeline = VK_NULL_HANDLE;
-            m_boundSets[0] = m_boundSets[1] = m_boundSets[2] = VK_NULL_HANDLE;
-            m_ringBound = m_spanBound = m_scissorBound = false;
-            m_recording = true;
-            return true;
+        }
+
+        void VulkanDevice::endRendering()
+        {
+            vk.vkCmdEndRendering(m_cmd);
+            if (!m_addScope)
+                return;
+            m_addScope = false;
+            m_op = DeviceCounters::OpScope;
+            order({}, false); // its blending before whatever comes: the rest of the device knows the targets' writes as the exact shader's
+        }
+
+        // The draws gs_draw.hlsl's ADD_LEAN shader is made for: exactly what leanConstants() there takes as given. HdText or MagCubic: a 1x texture on a scale above 1.
+        static bool leanDraw(const DrawConstants &k)
+        {
+            constexpr uint32_t repeatBoth = 0x3C0u; // both wrap modes' bits clear
+            constexpr uint32_t given = DrawFlag::Tme | DrawFlag::Tcc | 0xCu | DrawFlag::Fge | DrawFlag::Linear | repeatBoth | DrawFlag::Fst | DrawFlag::SwRounding | DrawFlag::AnisoCopy;
+            static_assert(given == 0x009203FFu && (DrawFlag::Tme | DrawFlag::Tcc | DrawFlag::Linear) == 0x23u);
+            return (k.flags & given) == (DrawFlag::Tme | DrawFlag::Tcc | DrawFlag::Linear) && (k.flags & (DrawFlag::HdText | DrawFlag::MagCubic)) != 0u && k.texScale <= 1u &&
+                   (k.exactFlags & (ExactFlag::Early | ExactFlag::Weak)) == (ExactFlag::Early | ExactFlag::Weak);
+        }
+
+        // The scope goes on as before from the draw's side: viewport, scissor, pipeline and sets stay bound in the command buffer.
+        bool VulkanDevice::useAdd(const Draw &d)
+        {
+            const bool may = m_exactFrame && d.pipeline.add && m_psAdd && m_addBlend;
+            const uint32_t instances = d.pipeline.vu1 && (d.constants.vuInfo & 0x400u) ? d.constants.vuInfo >> 16 : 1u;
+            const bool add = may && (m_addScope || static_cast<uint64_t>(d.vertexCount) * instances >= m_addBlend);
+            if (add == m_addScope)
+                return add;
+            if (add && !m_frameColor->blendView)
+            {
+                VkImageViewUsageCreateInfo usage{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
+                usage.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                vci.pNext = &usage;
+                vci.image = m_frameColor->image;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = VK_FORMAT_R8G8B8A8_UNORM; // the GS's CT32 bytes: red lowest
+                vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                if (vk.vkCreateImageView(m_device, &vci, nullptr, &m_frameColor->blendView) != VK_SUCCESS)
+                {
+                    m_frameColor->blendView = VK_NULL_HANDLE;
+                    m_addBlend = 0; // the exact shader draws it, as before
+                    return false;
+                }
+            }
+            if (m_addScope)
+                endRendering();
+            else
+            {
+                vk.vkCmdEndRendering(m_cmd);
+                m_op = DeviceCounters::OpScope;
+                order({}, false);
+            }
+            m_addScope = add;
+            m_addScopes += add ? 1u : 0u;
+            m_frameColor->readEpoch = m_frameColor->writeEpoch = m_epoch;
+            m_frameDepth->readEpoch = m_frameDepth->writeEpoch = m_epoch;
+            m_imageWriteEpoch = m_epoch;
+            beginRendering();
+            return add;
         }
 
         bool VulkanDevice::beginFrame(Texture &color, Texture &depth)
@@ -3732,7 +3993,7 @@ namespace toa::render
             ClassScope clsScope_(m_cls, NativeDeviceClasses::Draw); // R0c
             if (!m_recording || d.vertexCount == 0 || (d.pipeline.vu1 && !d.vu))
                 return;
-            if (m_chunkMs > 0.0 && chunkDue())
+            if (m_chunkMs > 0.0 && m_chunksOn && chunkDue())
             {
                 m_chunkNow = true; // L1: what is recorded goes to the GPU now; this draw starts the next submission
                 if (!drain() || !m_recording)
@@ -3748,7 +4009,7 @@ namespace toa::render
             {
                 // Larger than the whole ring: submit what is recorded, then a ring that holds it (the ring recording
                 // goes on with after a submit is a flight's whose submission is done).
-                vk.vkCmdEndRendering(m_cmd);
+                endRendering();
                 m_recording = false;
                 m_site = WaitSite::VertexHuge;
                 if (!submit())
@@ -3759,7 +4020,28 @@ namespace toa::render
             }
             else if (!inSpan && m_ringUsed + bytes > m_ring.size && (m_site = WaitSite::VertexRing, !drain()))
                 return;
-            VkPipeline p = pipeline(d.pipeline);
+            PipelineKey key = d.pipeline;
+            key.add = useAdd(d);
+            m_addDraws += key.add ? 1u : 0u;
+            key.lean = key.add && m_psAddLean && leanDraw(d.constants);
+            VkPipeline p = pipeline(key);
+            if (!p && key.lean)
+            {
+                m_error.clear();
+                vk.vkDestroyShaderModule(m_device, m_psAddLean, nullptr);
+                m_psAddLean = VK_NULL_HANDLE; // from here on ps_add draws them all
+                key.lean = false;
+                p = pipeline(key);
+            }
+            m_addLeanDraws += key.lean ? 1u : 0u;
+            if (!p && key.add)
+            {
+                m_error.clear();
+                m_addBlend = 0; // from here on the exact shader draws it, as before
+                key.add = useAdd(d);
+                --m_addDraws;
+                p = pipeline(key);
+            }
             if (!p)
                 return;
             if (bytes && !inSpan)
@@ -3782,17 +4064,42 @@ namespace toa::render
             bindSet(0, t->set);
             if (m_exactFrame)
                 bindSet(1, m_frameSet);
+            if (key.add)
+            {
+                if (d.pipeline.vu1)
+                    bindSet(2, static_cast<const VkVuBuffer *>(d.vu)->set); // before set 3: a new set 2 of the other layout would undo it
+                const VkTexture *bounds = d.texture && d.texture->bounds ? static_cast<const VkTexture *>(d.texture->bounds.get()) : m_dummy.get();
+                bounds->readEpoch = m_epoch;
+                vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, m_addLayout, 3, 1, &bounds->set, 0, nullptr);
+            }
             vk.vkCmdPushConstants(m_cmd, m_pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                                   sizeof(DrawConstants), &d.constants);
             const VkRect2D scissor{{d.scissor.x0, d.scissor.y0},
                                    {static_cast<uint32_t>(std::max(0, d.scissor.x1 - d.scissor.x0)),
                                     static_cast<uint32_t>(std::max(0, d.scissor.y1 - d.scissor.y0))}};
-            if (!m_scissorBound || std::memcmp(&scissor, &m_boundScissor, sizeof(scissor)) != 0)
+            const auto cut = [&](const VkRect2D &to)
             {
-                vk.vkCmdSetScissor(m_cmd, 0, 1, &scissor);
-                m_boundScissor = scissor;
+                if (m_scissorBound && std::memcmp(&to, &m_boundScissor, sizeof(to)) == 0)
+                    return;
+                vk.vkCmdSetScissor(m_cmd, 0, 1, &to);
+                m_boundScissor = to;
                 m_scissorBound = true;
-            }
+            };
+            // addbox-1225: the vertices from `first` on, in runs with a scissor each where the draw has them. Only the blended pass takes them: what many short draws cost the exact shader is not known.
+            const uint32_t boxes = key.add ? d.boxCount : 0u;
+            if (!boxes)
+                cut(scissor);
+            const auto runs = [&](uint32_t first)
+            {
+                if (!boxes)
+                    vk.vkCmdDraw(m_cmd, d.vertexCount, 1, first, 0);
+                for (uint32_t i = 0; i < boxes; ++i)
+                {
+                    const DrawBox &b = d.boxes[i];
+                    cut({{b.scissor.x0, b.scissor.y0}, {static_cast<uint32_t>(std::max(0, b.scissor.x1 - b.scissor.x0)), static_cast<uint32_t>(std::max(0, b.scissor.y1 - b.scissor.y0))}});
+                    vk.vkCmdDraw(m_cmd, b.count, 1, first + b.first, 0);
+                }
+            };
             if (d.pipeline.vu1)
             {
                 bindSet(2, static_cast<const VkVuBuffer *>(d.vu)->set);
@@ -3810,7 +4117,7 @@ namespace toa::render
                 }
                 ++m_counters.spanDraws;
                 const uintptr_t first = (from - reinterpret_cast<uintptr_t>(m_span.mapped)) / sizeof(GpuVertex);
-                vk.vkCmdDraw(m_cmd, d.vertexCount, 1, static_cast<uint32_t>(first), 0);
+                runs(static_cast<uint32_t>(first));
                 return;
             }
             else
@@ -3823,7 +4130,7 @@ namespace toa::render
                     m_ringBound = true;
                     m_spanBound = false;
                 }
-                vk.vkCmdDraw(m_cmd, d.vertexCount, 1, static_cast<uint32_t>(m_ringUsed / sizeof(GpuVertex)), 0);
+                runs(static_cast<uint32_t>(m_ringUsed / sizeof(GpuVertex)));
             }
             m_ringUsed += bytes;
         }
@@ -3870,7 +4177,8 @@ namespace toa::render
             {
                 const VkDeviceSize least = std::max(kSpanSize, need), size = std::max(m_spanWant, least);
                 const std::string error = m_error;
-                if (!allocBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span))
+                const auto from = std::chrono::steady_clock::now();
+                if (!allocBuffer(size, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span, m_spanWarm))
                 {
                     if (size == least)
                         return nullptr;
@@ -3879,9 +4187,12 @@ namespace toa::render
                     m_span = {};
                     m_spanWant = kSpanSize;
                     m_spanFixed = true;
-                    if (!allocBuffer(least, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span))
+                    if (!allocBuffer(least, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, false, m_span, m_spanWarm))
                         return nullptr;
                 }
+                if (m_spanWarm && ++m_spanLate <= 20u)
+                    std::fprintf(stderr, "[gs] native submit adapt: a vertex buffer of %.0f MB made in play, %.1f ms\n", double(m_span.size) / 1048576.0,
+                                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
                 ++m_counters.spanBuffers;
                 m_spanUsed = 0;
             }
@@ -3913,7 +4224,7 @@ namespace toa::render
             ClassScope clsScope_(m_cls, NativeDeviceClasses::Scope); // R0c
             if (!m_recording)
                 return m_error.empty();
-            vk.vkCmdEndRendering(m_cmd); // submitted with what follows, when the CPU needs it (submit)
+            endRendering(); // submitted with what follows, when the CPU needs it (submit)
             m_recording = false;
             m_frameColor = m_frameDepth = nullptr;
             return m_error.empty();
@@ -4830,6 +5141,8 @@ namespace toa::render
                              p.idleMicros / 1000.0, p.createMicros / 1000.0, p.destroyMicros / 1000.0,
                              static_cast<unsigned long long>(p.retired), keepSwapchain() ? ", PS2X_NATIVE_SWAP_KEEP" : "",
                              m_noExclusive ? "; exclusive fullscreen disallowed" : "");
+            std::fprintf(stderr, "[gs] native edge smoothing: %llu pictures smoothed, %llu of them around text and HUD\n",
+                         static_cast<unsigned long long>(m_fxaa.pictures), static_cast<unsigned long long>(m_fxaa.kept));
             m_presentStats = PresentStats{};
             destroySwapchain();
             destroyOverlay();
@@ -5809,7 +6122,7 @@ namespace toa::render
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
             if (fxaaOn)
-                fxaaPass(sets[1], *scratch, merge.width, merge.height);
+                fxaaPass(sets[1], *scratch, merge);
             if (a4k)
                 a4kRecord(a4kSet);
             barrier(m_cmd, image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -5912,12 +6225,17 @@ namespace toa::render
             vk.vkUpdateDescriptorSets(m_device, 1, &wr, 0, nullptr);
         }
 
-        void VulkanDevice::fxaaPass(VkDescriptorSet set, VkTexture &scratch, uint32_t width, uint32_t height)
+        void VulkanDevice::fxaaPass(VkDescriptorSet set, VkTexture &scratch, const PresentMerge &merge)
         {
+            const uint32_t width = merge.width, height = merge.height;
+            ++m_fxaa.pictures;
+            m_fxaa.kept += merge.fxaaKeepUi ? 1u : 0u;
             barrier(m_cmd, scratch, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL); // after the merge's write
             vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_fxaa.pipe);
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
-            const int32_t size[4] = {static_cast<int32_t>(width), static_cast<int32_t>(height), 0, 0};
+            uint32_t size[32] = {width, height, merge.fxaaKeepUi ? 1u : 0u, 0u};
+            std::memcpy(size + 4, merge.uiCells, sizeof(merge.uiCells));
+            static_assert(sizeof(size) == 128 && sizeof(merge.uiCells) == 112);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
             vk.vkCmdDispatch(m_cmd, (width + 7u) / 8u, (height + 7u) / 8u, 1);
         }
@@ -6385,7 +6703,7 @@ namespace toa::render
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
             if (fxaaOn)
-                fxaaPass(sets[1], *scratch, merge.width, merge.height);
+                fxaaPass(sets[1], *scratch, merge);
             if (a4k)
                 a4kRecord(a4kSet);
             if (sources[1] != sources[0])

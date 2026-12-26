@@ -98,6 +98,7 @@ namespace
         using namespace ps2x::hostvsync;
         const int64_t periodNs = period.count();
         static PullWatch s_pulls;
+        static LockHold s_hold;
         static bool s_variable = false;
         static uint32_t s_display = 0u, s_kept = 0u; // s_kept: fields a lock was refused although the measured rate would allow it
         double modeHz = 0.0;
@@ -106,6 +107,7 @@ namespace
         {
             s_display = display;
             s_pulls = PullWatch{};
+            s_hold = LockHold{};
             s_variable = false;
             s_kept = 0u;
         }
@@ -118,11 +120,16 @@ namespace
                                      "G-Sync / FreeSync); not locked, the game keeps its own 59.94 Hz\n",
                              modeHz, 1e9 / static_cast<double>(periodNs));
         }
+        else if (!s_hold.field(multiple != 0))
+            multiple = 0;
         static int64_t s_reportedMultiple = -1;
         if (multiple != s_reportedMultiple)
         {
             s_reportedMultiple = multiple;
-            if (multiple == 0)
+            if (multiple == 0 && s_hold.waiting())
+                std::fprintf(stderr, "[vsync-lock] host display measured %.3f Hz (mode %.3f Hz): lock paused until the measurement is steady again\n",
+                             1e9 / static_cast<double>(periodNs), modeHz);
+            else if (multiple == 0)
                 std::fprintf(stderr, "[vsync-lock] host display %.3f Hz: not a multiple of 59.94 Hz, not locked (mode %.3f Hz)\n",
                              1e9 / static_cast<double>(periodNs), modeHz);
             else
@@ -130,7 +137,7 @@ namespace
                              1e9 / static_cast<double>(periodNs), static_cast<long long>(multiple), modeHz);
         }
         if (multiple == 0)
-            return target;
+            return s_hold.waiting() && !s_variable && modeExact ? target + std::chrono::nanoseconds(modeStepNs(modeHz)) : target;
         // Where the emulated vblank (and so the present) sits in the host refresh. PS2X_VSYNC_PHASE_MS=<ms after the
         // host vblank> at 60 Hz (PROGRESS §96); at 120/180/240 Hz the same fraction of the shorter refresh, so the
         // present stays clear of the compositor's pickup after each vblank (§97).
@@ -1021,6 +1028,46 @@ void EeScheduler::run()
     m_running.store(false, std::memory_order_release);
     copyMainContextToRuntime();
     publishSnapshotNow();
+}
+
+bool ps2xStateServiceWanted(uint64_t field); // ps2_save_state.cpp
+namespace ps2x::asyncvif
+{
+    bool dmaEndRaised();
+}
+
+bool EeScheduler::passInPlace(const R5900Context &context) noexcept
+{
+    // Whatever a pass of run() would do besides calling context.pc sends the calls back to run(), which then does it at
+    // the same guest pc and the same EE cycle: nothing is charged before that is known.
+    const GuestThread *running = currentThread();
+    const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
+    const bool quiet =
+        running != nullptr && &running->activeContext() == &context && context.pc != 0u && // not a host copy of the registers
+        !m_transferPending && !m_rescheduleRequested && !m_stopRequested.load(std::memory_order_acquire) &&
+        !m_checkpointPending.load(std::memory_order_acquire) && m_pendingEeTimerInterrupts == 0u &&
+        (deadline == 0u || m_eeCycle < deadline) && g_deadlinesDeferredUntil == std::chrono::steady_clock::time_point{} &&
+        (m_pendingInvocations.empty() || !running->invocations.empty()) &&
+        !running->pendingResume.setPc && !running->pendingResume.setResult && !running->resumeCompletion &&
+        pendingGsInterruptEvents() == m_gsInterruptLatched && ps2xGsSignalSerial() == g_seenSignalSerial &&
+        ps2xGsFinishSerial() == g_seenFinishSerial && !ps2x::asyncvif::dmaEndRaised() &&
+        !(ps2x::asyncvif::dmaEndPending() && ps2x::asyncvif::dmaEndReady()) &&
+        m_debugPublishCountdown != 0u && !ps2xStateServiceWanted(m_vsyncTick);
+    if (!quiet)
+    {
+        m_unwinding = true;
+        return false;
+    }
+    --m_debugPublishCountdown;
+    publishDebugContext(context);
+    g_loopStats.lastPc = context.pc;
+    if (g_ps2xEeCycleStats) [[unlikely]]
+        ++g_ps2xEeCycleStatsCalls;
+    if (checkpointDue(kGuestDispatchCycles)) // unwinding() is set
+        return false;
+    ++g_loopStats.calls;
+    ++g_guestDispatches;
+    return true;
 }
 
 void EeScheduler::requestStop()

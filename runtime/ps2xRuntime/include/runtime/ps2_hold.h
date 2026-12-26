@@ -44,11 +44,13 @@ namespace ps2x::hold
     {
         uint32_t down = 0u;    // held now
         uint32_t pressed = 0u; // went down since the last frame
+        bool combo = false;    // SELECT + START, nothing else, held for a second on one controller (once per hold)
     };
     struct PanelResult
     {
         bool open = false; // the panel is up (game pads blocked, F5 / F9 refused)
         int fps = -1;      // the FPS bar: -1 as it is, 0 off, 1 on
+        bool moves = false; // something on it moves (the boot notice's save icon): about 60 host frames a second while held
     };
     using PanelTick = PanelResult (*)(const PanelInput &input, bool fpsVisible);
     void setPanelTick(PanelTick tick) noexcept; // before the game loop starts (main.cpp)

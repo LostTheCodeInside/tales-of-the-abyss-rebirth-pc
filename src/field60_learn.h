@@ -70,6 +70,9 @@ constexpr double kMapStepMax = 0.10, kClassStepMax = 0.05;
 // CPU over- or under-states the 60-tick CPU by a machine- and map-specific factor (PC 12-12: warehouse 14.3 at 30 vs about
 // 12.2 at 60). Default for a map not measured yet: the mean of the measured maps, else 1.
 constexpr double kCpuRatioMin = 0.6, kCpuRatioMax = 1.5, kCpuWeight = 0.3;
+// The game thread rounds toward zero (the EE's mode) and printf follows it: a ratio at the lower limit is written 0.5999.
+// parse() takes one last digit less and clamps it, else that one line would throw the whole file away at every start.
+constexpr double kCpuRatioSlack = 0.00011;
 
 inline int rateClass(double hz) { return !(hz > 0.0) || hz > 165.0 ? 2 : hz > 75.0 ? 1 : 0; }
 inline const char *className(int c) { return c == 0 ? "<=75 Hz" : c == 1 ? "<=165 Hz" : ">165 Hz"; }
@@ -173,15 +176,15 @@ inline bool parse(const std::string &text, State &out)
             s.locks[a] = b;
         else if (std::sscanf(line.c_str(), "joindef %lf%c", &r, &extra) == 1 && !joindef && std::isfinite(r) && r >= 0.0 && r <= kJoinMax)
             s.joinDef = r, joindef = true;
-        else if (std::sscanf(line.c_str(), "cpudef %lf%c", &r, &extra) == 1 && !cpudef && std::isfinite(r) && r >= kCpuRatioMin && r <= kCpuRatioMax)
-            s.cpuDef = r, cpudef = true;
+        else if (std::sscanf(line.c_str(), "cpudef %lf%c", &r, &extra) == 1 && !cpudef && std::isfinite(r) && r >= kCpuRatioMin - kCpuRatioSlack && r <= kCpuRatioMax)
+            s.cpuDef = clampCpu(r), cpudef = true;
         else if (std::array<double, kClasses> q{}; std::sscanf(line.c_str(), "map %u %lf %lf %lf %lf %u %lf %lf%c", &a, &r, &q[0], &q[1], &q[2], &b, &cr, &nd, &extra) == 8 &&
                  s.maps.size() < kMaxMaps && !s.maps.count(a) && std::isfinite(r) && (r == -1.0 || (r >= 0.0 && r <= kJoinMax)) &&
                  std::all_of(q.begin(), q.end(), [](double x) { return std::isfinite(x) && (x == 0.0 || (x >= kRatioMin && x <= kRatioMax)); }) &&
-                 std::isfinite(cr) && (cr == -1.0 || (cr >= kCpuRatioMin && cr <= kCpuRatioMax)) &&
+                 std::isfinite(cr) && (cr == -1.0 || (cr >= kCpuRatioMin - kCpuRatioSlack && cr <= kCpuRatioMax)) &&
                  std::isfinite(nd) && (nd == -1.0 || (nd > 0.0 && nd <= kNeedMax)) &&
                  (r >= 0.0 || q[0] > 0.0 || q[1] > 0.0 || q[2] > 0.0 || cr > 0.0 || nd > 0.0) && b <= s.session)
-            s.maps[a] = {r, q, b, cr, nd};
+            s.maps[a] = {r, q, b, cr < 0.0 ? -1.0 : clampCpu(cr), nd};
         else if (std::sscanf(line.c_str(), "sum %16llx%c", &u, &extra) == 1 && line.size() == 20u)
         {
             if (u != fnv(before))

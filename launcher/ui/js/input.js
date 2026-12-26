@@ -32,7 +32,7 @@ export const ACTIONS = [
 
 // Keys toa.exe's window keeps for itself (ps2_runtime.cpp, ps2_host_input.cpp, the debug panel and the menu).
 export const RESERVED = {
-  F1: 'F1 opens a testing panel',
+  F1: 'F1 opens the port settings',
   F2: 'F2 opens the in-game menu',
   F3: 'F3 shows the frame rate',
   F4: 'F4 reloads the patch files',
@@ -104,8 +104,12 @@ export function padElements(pad) {
   return held;
 }
 
+// The pad the launcher program reads for a web view that cannot (Linux: "pad" events), in the same shape.
+let hostPad = null;
+export function setHostPad(pad) { hostPad = pad; }
+
 export function firstPad() {
-  return [...(navigator.getGamepads?.() ?? [])].find((pad) => pad && pad.connected) ?? null;
+  return [...(navigator.getGamepads?.() ?? [])].find((pad) => pad && pad.connected) ?? hostPad;
 }
 
 // "ps" for Sony pads (labels ✕ ○ □ △, L1, ...), else "xbox" (A B X Y, LB, ...).

@@ -23,15 +23,220 @@ struct LbCheck
     uint64_t repaired = 0, clipSpans = 0, newV[5] = {};
     double stripArea = 0, cpuArea = 0, cpuOnlyArea = 0, stripOnlyArea = 0;
 };
-LbCheck m_lbChk[4];
+LbCheck m_lbChk[5];
 std::vector<LbV> m_lbStrip;
 std::vector<uint8_t> m_lbUsed;
 uint32_t m_lbChkKind = 0, m_lbChkLog = 0, m_lbChkSeq = 0;
 bool m_lbChkOn = false, m_lbRectSet = false;
 float m_lbK[4][4] = {}; // 0x3D4 light, 0x3FB scale, 0x3FC extra, 0x3BE scroll
 uint32_t m_lbTop = 0, m_lbItop = 0;
+uint8_t m_lbCull = 0;
 uint32_t m_lbCursor = 0, m_lbSpanCpuOnly = 0; // in-order pairing: the next strip triangle a CPU triangle may match
 double m_lbOx = 0, m_lbOy = 0;
+// A run cut at the camera (vs_vu1_cut): the triangles of the shader's list, from the C++ build of vu1_clip.hlsli, in the shader's bits. The CPU's must
+// be the same ones in the same order.
+struct LbCutTri
+{
+    float x[3], y[3], fog[3], q[3], s[2][3], t[2][3];
+    double z[3];
+    int32_t rgba[3][4];
+    bool whole, out; // out: the pipeline leaves this side out
+};
+struct LbCutCheck
+{
+    uint64_t runs = 0, tris = 0, whole = 0, cpuTris = 0, matched = 0, order = 0, cpuOnly = 0, listOnly = 0, culled = 0, flat = 0, z = 0, fog = 0, q = 0, st = 0, color = 0;
+    double cpuOnlyArea = 0, listOnlyIn = 0, culledIn = 0;
+};
+LbCutCheck m_lbCutChk[5];
+std::vector<LbCutTri> m_lbCutTris;
+std::vector<uint8_t> m_lbCutUsed[2];
+uint32_t m_lbCutCursor[2] = {}, m_lbCutLog = 0;
+bool m_lbCutOn = false;
+
+void lbCutBegin(const toa_lbgpu::Run &r)
+{
+    namespace vp = toa_vuclip;
+    vp::t_mem = r.mem;
+    const uint32_t stride = r.kind == 1u ? 5u : 4u;
+    auto f = [&](uint32_t qw, int i) { float v; std::memcpy(&v, r.mem + (qw & 0x3FFu) * 16u + i * 4, 4); return v; };
+    auto pre = [&](uint32_t qw, int i) { int32_t v; std::memcpy(&v, r.mem + (qw & 0x3FFu) * 16u + i * 4, 4); return static_cast<float>(v); };
+    auto light = [&](uint32_t base, int i)
+    {
+        if (r.kind <= 1u || r.kind == 4u)
+            return std::min(pre(base + 2u, i) + (i < 3 ? f(0x3D4u, i) * f(0x3FCu, 0) : 0.0f), 255.0f) * f(0x3FBu, i);
+        return i < 3 ? std::min(pre(base + 2u, i) + f(0x3FCu, i), 255.0f) * f(0x3D4u, i) * f(0x3FBu, i) : pre(base + 2u, 3) * f(0x3FBu, 3);
+    };
+    auto tex = [&](uint32_t base, int i) { return f(base + 1u, i) + (r.kind == 3u ? f(0x3BEu, i & 1) : 0.0f); };
+    auto bits = [](float v) { return std::bit_cast<uint32_t>(v); };
+    m_lbCutTris.clear();
+    std::vector<uint32_t> words; // what the shader is given (lbCutList): no part the clipper leaves may be missing
+    toa::render::lbCutList(r.mem, r.kind, r.top, r.itop, 0u, words);
+    static uint64_t listed = 0, missing = 0, wrongWhole = 0;
+    listed += words.size();
+    LbCutCheck &c = m_lbCutChk[m_lbChkKind];
+    ++c.runs;
+    for (uint32_t t = 0; t + 2u < r.itop; ++t)
+        for (uint32_t k = 0; k < toa_lbgpu::kCutVertices / 3u; ++k)
+        {
+            LbCutTri o{};
+            bool none = false;
+            for (uint32_t i = 0; i < 3u && !none; ++i)
+            {
+                const vp::VpCorner v = vp::vp_corner(0u, r.top, stride, r.kind == 1u, t, k * 3u + i);
+                if ((none = v.none))
+                    break;
+                o.whole = v.whole;
+                float st[4];
+                const vp::VpVertex s = vp::vp_screen(0u, v.p[0], v.p[1], v.p[2]);
+                if (v.whole)
+                {
+                    const uint32_t base = r.top + v.vertex * stride;
+                    for (int a = 0; a < 4; ++a)
+                        st[a] = tex(base, a), o.rgba[i][a] = static_cast<int32_t>(std::floor(light(base, a)));
+                }
+                else
+                {
+                    const uint32_t b0 = r.top + t * stride, b1 = b0 + stride, b2 = b1 + stride;
+                    for (int a = 0; a < 4; ++a)
+                    {
+                        st[a] = std::bit_cast<float>(vp::vp_blend(v, bits(tex(b0, a)), bits(tex(b1, a)), bits(tex(b2, a))));
+                        o.rgba[i][a] = static_cast<int32_t>(vp::vp_ftoi4(vp::vp_blend(v, bits(light(b0, a)), bits(light(b1, a)), bits(light(b2, a))))) >> 4;
+                    }
+                }
+                const float q = std::bit_cast<float>(s.q);
+                o.x[i] = static_cast<int32_t>(s.x) / 16.0f, o.y[i] = static_cast<int32_t>(s.y) / 16.0f;
+                o.z[i] = static_cast<double>(s.z), o.fog[i] = static_cast<float>(s.fog), o.q[i] = q;
+                o.s[0][i] = st[0] * q, o.t[0][i] = st[1] * q, o.s[1][i] = st[2] * q, o.t[1][i] = st[3] * q;
+            }
+            if (none)
+                continue;
+            const uint32_t word = (r.top & 0x3FFu) | t << 10 | k << 18, wholeWord = word | 1u << 21;
+            const bool asWhole = std::find(words.begin(), words.end(), wholeWord) != words.end();
+            wrongWhole += asWhole && !o.whole;
+            missing += !asWhole && std::find(words.begin(), words.end(), word) == words.end();
+            const double turn = static_cast<double>(o.x[1] - o.x[0]) * (o.y[2] - o.y[0]) - static_cast<double>(o.x[2] - o.x[0]) * (o.y[1] - o.y[0]); // y down
+            o.out = m_lbCull != 0u && (turn == 0.0 || (turn > 0.0) != (m_lbCull == 1u));
+            c.whole += o.whole;
+            m_lbCutTris.push_back(o);
+        }
+    c.tris += m_lbCutTris.size();
+    if (c.runs % 20000u == 0u || ((missing || wrongWhole) && c.runs % 500u == 0u))
+        std::fprintf(stderr, "[lbcut] list: kind %u, %llu words so far, %llu parts missing, %llu wrongly whole\n", m_lbChkKind, static_cast<unsigned long long>(listed), static_cast<unsigned long long>(missing), static_cast<unsigned long long>(wrongWhole));
+    m_lbCutUsed[0].assign(m_lbCutTris.size(), 0u);
+    m_lbCutUsed[1].assign(m_lbCutTris.size(), 0u);
+    m_lbCutCursor[0] = m_lbCutCursor[1] = 0u;
+}
+
+void lbCutTri(const GSPrimitiveBatch &b, uint32_t pass)
+{
+    LbCutCheck &c = m_lbCutChk[m_lbChkKind];
+    const GSVertex *g = b.vertices.data();
+    ++c.cpuTris;
+    const uint32_t n = static_cast<uint32_t>(m_lbCutTris.size());
+    int at = -1, turn[3] = {0, 1, 2};
+    // exact: q and S, T as well (a strip may hold two triangles at the same place)
+    auto same = [&](uint32_t j, bool exact)
+    {
+        static constexpr int kTurns[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 2, 0}, {2, 1, 0}, {2, 0, 1}, {1, 0, 2}};
+        const LbCutTri &o = m_lbCutTris[j];
+        double best = -1.0; // corners at one place: the order whose q and S, T are nearest
+        for (const auto &p : kTurns)
+            if (g[0].x == o.x[p[0]] && g[0].y == o.y[p[0]] && g[1].x == o.x[p[1]] && g[1].y == o.y[p[1]] && g[2].x == o.x[p[2]] && g[2].y == o.y[p[2]])
+            {
+                double off = 0.0;
+                for (int i = 0; i < 3; ++i)
+                    off += std::fabs(static_cast<double>(g[i].q) - o.q[p[i]]) + std::fabs(static_cast<double>(g[i].s) - o.s[pass][p[i]]) + std::fabs(static_cast<double>(g[i].t) - o.t[pass][p[i]]);
+                if (best < 0.0 || off < best)
+                    best = off, std::copy(p, p + 3, turn);
+            }
+        return best >= 0.0 && (!exact || best < 1e-8);
+    };
+    for (const bool exact : {true, false})
+    {
+        for (uint32_t j = m_lbCutCursor[pass]; j < n && at < 0; ++j)
+            if (!m_lbCutUsed[pass][j] && same(j, exact))
+                at = static_cast<int>(j), m_lbCutCursor[pass] = j + 1u;
+        for (uint32_t j = 0; j < n && at < 0; ++j)
+            if (!m_lbCutUsed[pass][j] && same(j, exact))
+                at = static_cast<int>(j), ++c.order;
+    }
+    if (at < 0)
+    {
+        const double area = lbArea(g[0].x, g[0].y, g[1].x, g[1].y, g[2].x, g[2].y);
+        ++c.cpuOnly;
+        c.cpuOnlyArea += area;
+        if (m_lbCutLog < 60u)
+            ++m_lbCutLog, std::fprintf(stderr, "[lbcut] cpu-only f%llu seq %u kind %u pass %u after %u of %u: (%.4f,%.4f) (%.4f,%.4f) (%.4f,%.4f) area %.2f\n",
+                                       static_cast<unsigned long long>(m_fields), m_lbChkSeq, m_lbChkKind, pass, m_lbCutCursor[pass], n, g[0].x, g[0].y, g[1].x, g[1].y, g[2].x,
+                                       g[2].y, area);
+        return;
+    }
+    ++c.matched;
+    m_lbCutUsed[pass][at] = 1u;
+    const LbCutTri &o = m_lbCutTris[at];
+    if (o.out)
+    {
+        const double area = lbArea(o.x[0], o.y[0], o.x[1], o.y[1], o.x[2], o.y[2]);
+        c.flat += area == 0.0, c.culled += area > 0.0, c.culledIn += area > 0.0 ? lbClipArea(o.x, o.y) : 0.0;
+        if (area > 0.0 && m_lbCutLog < 60u)
+            ++m_lbCutLog, std::fprintf(stderr, "[lbcut] side f%llu seq %u kind %u pass %u tri %d%s: (%.4f,%.4f) (%.4f,%.4f) (%.4f,%.4f) area %.3f\n", static_cast<unsigned long long>(m_fields),
+                                       m_lbChkSeq, m_lbChkKind, pass, at, o.whole ? " whole" : "", o.x[0], o.y[0], o.x[1], o.y[1], o.x[2], o.y[2], area);
+    }
+    bool z = false, fog = false, q = false, st = false, color = false;
+    for (int i = 0; i < 3; ++i)
+    {
+        const int k = turn[i];
+        z |= static_cast<double>(g[i].z) != o.z[k];
+        fog |= static_cast<float>(g[i].fog) != o.fog[k];
+        q |= g[i].q != o.q[k];
+        auto off = [](float a, float e) { return std::fabs(a - e) > 2e-6f * std::max(1e-3f, std::fabs(e)); };
+        st |= off(g[i].s, o.s[pass][k]) || off(g[i].t, o.t[pass][k]);
+        const int32_t rgba[4] = {g[i].r, g[i].g, g[i].b, g[i].a};
+        for (int a = 0; a < 4; ++a)
+            color |= rgba[a] != std::min(o.rgba[k][a], 255);
+        if ((z || fog || q || st || color) && m_lbCutLog < 60u)
+            ++m_lbCutLog, std::fprintf(stderr, "[lbcut] differs f%llu seq %u kind %u pass %u tri %d%s: cpu z %.0f fog %u q %.9g st %.9g %.9g rgba %u %u %u %u | list z %.0f fog %.0f q %.9g st %.9g %.9g rgba %d %d %d %d\n",
+                                       static_cast<unsigned long long>(m_fields), m_lbChkSeq, m_lbChkKind, pass, at, o.whole ? " whole" : "", static_cast<double>(g[i].z), g[i].fog, g[i].q,
+                                       g[i].s, g[i].t, g[i].r, g[i].g, g[i].b, g[i].a, o.z[k], o.fog[k], o.q[k], o.s[pass][k], o.t[pass][k], o.rgba[k][0], o.rgba[k][1], o.rgba[k][2], o.rgba[k][3]);
+    }
+    c.z += z, c.fog += fog, c.q += q, c.st += st, c.color += color;
+}
+
+void lbCutEnd()
+{
+    LbCutCheck &c = m_lbCutChk[m_lbChkKind];
+    for (uint32_t pass = 0; pass < (toa_lbgpu::twoPass(m_lbChkKind) ? 2u : 1u); ++pass)
+        for (size_t j = 0; j < m_lbCutTris.size(); ++j)
+        {
+            const LbCutTri &o = m_lbCutTris[j];
+            if (m_lbCutUsed[pass][j] || o.out || lbArea(o.x[0], o.y[0], o.x[1], o.y[1], o.x[2], o.y[2]) <= 0.0)
+                continue;
+            const double in = m_lbRectSet ? lbClipArea(o.x, o.y) : 1.0;
+            ++c.listOnly;
+            c.listOnlyIn += in;
+            if (in > 0.0 && m_lbCutLog < 60u)
+                ++m_lbCutLog, std::fprintf(stderr, "[lbcut] list-only f%llu seq %u kind %u pass %u tri %zu%s: (%.4f,%.4f) (%.4f,%.4f) (%.4f,%.4f) in scissor %.2f\n",
+                                           static_cast<unsigned long long>(m_fields), m_lbChkSeq, m_lbChkKind, pass, j, o.whole ? " whole" : "", o.x[0], o.y[0], o.x[1], o.y[1], o.x[2],
+                                           o.y[2], in);
+        }
+}
+
+void lbCutReport(double fields)
+{
+    for (uint32_t k = 0; k < 5u; ++k)
+    {
+        const LbCutCheck &c = m_lbCutChk[k];
+        if (c.runs)
+            std::fprintf(stderr,
+                         "[lbcut] kind %u per field: %.1f runs, list %.1f triangles (%.1f not cut), cpu %.1f, matched %.1f; all: %llu matched, %llu out of order, %llu cpu-only (%.1f px), "
+                         "%llu list-only (%.1f px in scissor), %llu flat, %llu on the side left out (%.1f px in scissor); differ: z %llu fog %llu q %llu st %llu colour %llu\n",
+                         k, c.runs / fields, c.tris / fields, c.whole / fields, c.cpuTris / fields, c.matched / fields, static_cast<unsigned long long>(c.matched),
+                         static_cast<unsigned long long>(c.order), static_cast<unsigned long long>(c.cpuOnly), c.cpuOnlyArea, static_cast<unsigned long long>(c.listOnly), c.listOnlyIn,
+                         static_cast<unsigned long long>(c.flat), static_cast<unsigned long long>(c.culled), c.culledIn, static_cast<unsigned long long>(c.z), static_cast<unsigned long long>(c.fog), static_cast<unsigned long long>(c.q),
+                         static_cast<unsigned long long>(c.st), static_cast<unsigned long long>(c.color));
+        m_lbCutChk[k] = LbCutCheck{};
+    }
+}
 std::string m_lbDump; // PS2X_LEVELB_CHECK_TRIS=<prefix>: this field's CPU-only / strip-only / attr-diff triangles
 uint64_t m_lbDumpField = ~0ull;
 
@@ -91,7 +296,7 @@ static double lbArea(float ax, float ay, float bx, float by, float cx, float cy)
 
 double m_lbRect[4] = {0, 0, 0, 0};
 double m_lbRectY0 = 0; // the scissor's y0 (window rows) // the span's first batch's scissor in primitive coordinates (x0, y0, x1, y1)
-double m_lbRowArea[4][64] = {};     // strip-only area inside the scissor per 8 window rows (kind)
+double m_lbRowArea[5][64] = {};     // strip-only area inside the scissor per 8 window rows (kind)
 
 // The triangle's area inside m_lbRect (Sutherland-Hodgman); minY: the clipped polygon's lowest y.
 double lbClipArea(const float *xs, const float *ys, double *minY = nullptr) const
@@ -143,7 +348,13 @@ void lbCheckBegin(const toa_lbgpu::Run &r, uint32_t seq)
     m_lbRectSet = false;
     m_lbCursor = 0, m_lbSpanCpuOnly = 0;
     m_lbChkSeq = seq;
-    m_lbChkKind = r.kind & 3u;
+    m_lbChkKind = std::min<uint32_t>(r.kind, 4u);
+    if ((m_lbCutOn = r.cut))
+    {
+        m_lbCull = toa_lbgpu::cullOf(r.kind, r.mem);
+        lbCutBegin(r);
+        return;
+    }
     LbCheck &c = m_lbChk[m_lbChkKind];
     ++c.spans;
     c.itop += r.itop;
@@ -179,6 +390,7 @@ void lbCheckBegin(const toa_lbgpu::Run &r, uint32_t seq)
     for (int i = 0; i < 4; ++i)
         m_lbK[0][i] = light[i], m_lbK[1][i] = scale[i], m_lbK[2][i] = extra[i], m_lbK[3][i] = scroll[i];
     m_lbTop = r.top, m_lbItop = r.itop;
+    m_lbCull = toa_lbgpu::cullOf(r.kind, r.mem);
     m_lbStrip.assign(r.itop, LbV{});
     for (uint32_t vid = 0; vid < r.itop; ++vid)
     {
@@ -219,7 +431,7 @@ void lbCheckBegin(const toa_lbgpu::Run &r, uint32_t seq)
         const auto pre = i4(base + 2u);
         for (int i = 0; i < 4; ++i)
             m_lbStrip[vid].pre[i] = pre[i], m_lbStrip[vid].st[i] = st[i], m_lbStrip[vid].pos[i] = pp[i];
-        if (r.kind <= 1u)
+        if (r.kind <= 1u || r.kind == 4u)
         {
             // vs_vu1's ambient-only light list of the field / skinned programs
             v.r = std::floor(std::min(static_cast<float>(pre[0]) + light[0] * extra[0], 255.0f) * scale[0]);
@@ -255,7 +467,6 @@ void lbCheckTri(const GSPrimitiveBatch &b, bool secondPass)
         ++c.notTri;
         return;
     }
-    ++c.cpuTris;
     if (!m_lbRectSet)
     {
         m_lbRectSet = true;
@@ -265,6 +476,9 @@ void lbCheckTri(const GSPrimitiveBatch &b, bool secondPass)
         m_lbRectY0 = x.scissor.y0;
         m_lbOx = ox, m_lbOy = oy;
     }
+    if (m_lbCutOn)
+        return lbCutTri(b, secondPass ? 1u : 0u);
+    ++c.cpuTris;
     const GSVertex *g = b.vertices.data();
     const double area = lbArea(g[0].x, g[0].y, g[1].x, g[1].y, g[2].x, g[2].y);
     c.cpuArea += area;
@@ -387,6 +601,8 @@ void lbCheckEnd()
     if (!m_lbChkOn)
         return;
     m_lbChkOn = false;
+    if (m_lbCutOn)
+        return lbCutEnd();
     LbCheck &c = m_lbChk[m_lbChkKind];
     c.clipSpans += m_lbSpanCpuOnly > 0u;
     const uint32_t n = static_cast<uint32_t>(m_lbStrip.size());
@@ -396,6 +612,9 @@ void lbCheckEnd()
         const double area = lbArea(s[0].x, s[0].y, s[1].x, s[1].y, s[2].x, s[2].y);
         if (area <= 0.0)
             continue;
+        const bool clockwise = ((s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y) > 0.0f) == ((j & 1u) == 0u); // y down
+        if (m_lbCull != 0u && !m_lbUsed[j] && clockwise != (m_lbCull == 1u))
+            continue; // the pipeline leaves this side out, as the program does
         ++c.stripTris;
         c.stripArea += area;
         if (!m_lbUsed[j])
@@ -425,7 +644,8 @@ void lbCheckEnd()
 
 void lbCheckReport(double fields)
 {
-    for (uint32_t k = 0; k < 4u; ++k)
+    lbCutReport(fields);
+    for (uint32_t k = 0; k < 5u; ++k)
     {
         LbCheck &c = m_lbChk[k];
         if (!c.spans)

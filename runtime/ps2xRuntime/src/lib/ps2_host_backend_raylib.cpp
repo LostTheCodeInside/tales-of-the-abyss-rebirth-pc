@@ -64,7 +64,10 @@ namespace
     Color raylibColor(HostColor color, float alpha)
     {
         Color base = BLACK;
-        switch (color)
+        const uint32_t rgb = static_cast<uint32_t>(color);
+        if (hostIsRgb(color))
+            base = Color{static_cast<unsigned char>(rgb >> 16u), static_cast<unsigned char>(rgb >> 8u), static_cast<unsigned char>(rgb), 255};
+        else switch (color)
         {
         case HostColor::White:
             base = WHITE;

@@ -15,6 +15,13 @@ namespace
         using namespace lbc;
 
         std::atomic<uint32_t> g_seq{0u};
+        // vs_vu1's kind for a program family classify() takes, and the families with the field program's light list and morph.
+        uint8_t kindOf(Family family)
+        {
+            return family == kField ? 0u : family == kSkinned ? 1u : family == kTwoPass ? 2u : family == kFieldTwice ? 4u : 3u;
+        }
+        bool fieldLights(Family family) { return family == kField || family == kSkinned || family == kFieldTwice; }
+
         thread_local uint32_t t_open = 0u; // the begin marker sent for the run in progress (0: none)
         std::atomic<uint64_t> g_runsMarked{0u}, g_qwords{0u}, g_seen{0u}, g_dropLights{0u}, g_dropMorph{0u};
 
@@ -43,7 +50,7 @@ namespace
             r.qwords += hi - lo;
         }
 
-        toa_lbgpu::Run &fillRun(uint32_t seq, const uint8_t *data, uint8_t kind, uint32_t top, uint32_t itop);
+        toa_lbgpu::Run &fillRun(uint32_t seq, const uint8_t *data, uint8_t kind, uint32_t top, uint32_t itop, bool cut);
 
         void observe(VU1Interpreter &vu, const uint8_t *code, const uint8_t *data, uint32_t dataSize, PS2Memory *memory,
                      uint32_t, bool, int phase)
@@ -77,9 +84,11 @@ namespace
             }
             const Family family = image->best >= 0 ? familyOfEntry(image->pcs[image->best]) : kOther;
             const bool scroll = (image->traceHash >> 48) == 0xDFCCu;
-            if (classify(data, family, scroll, state.top, state.itop) != kLevelB)
+            const Kind fits = classify(data, family, scroll, state.top, state.itop);
+            const bool cut = (fits == kNear || fits == kLevelB) && toa_lbgpu::cutTakes(data, kindOf(family), state.itop) && (fits == kNear || leavesBox(data, state.top, state.itop));
+            if (fits != kLevelB && !cut)
                 return;
-            if (family == kField || family == kSkinned)
+            if (fieldLights(family))
             {
                 // vs_vu1 models the field / skinned programs' light list with one ambient
                 // entry (0x3D4.w = 2) and no morph. A second entry (0x3D5.w = 1, 2, 0x80, 0x81, 0x82: the programs'
@@ -141,8 +150,7 @@ namespace
             const uint32_t seq = g_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (seq == 0u)
                 return; // wrapped (2^32 runs): 0 stays "none"
-            toa_lbgpu::Run &r = fillRun(seq, data, family == kField ? 0u : family == kSkinned ? 1u : family == kTwoPass ? 2u : 3u,
-                                        state.top, state.itop);
+            toa_lbgpu::Run &r = fillRun(seq, data, kindOf(family), state.top, state.itop, cut);
             g_runsMarked.fetch_add(1u, std::memory_order_relaxed);
             g_qwords.fetch_add(r.qwords, std::memory_order_relaxed);
             mark(memory, toa_lbgpu::kBegin | toa_lbgpu::kMagic | seq);
@@ -151,12 +159,13 @@ namespace
 
         // The ring entry of run seq: the VU memory vs_vu1 reads for this kind (the vertices, kind 1's bone matrices, kind
         // 3's scroll qword, the light and camera qwords), published with its seq.
-        toa_lbgpu::Run &fillRun(uint32_t seq, const uint8_t *data, uint8_t kind, uint32_t top, uint32_t itop)
+        toa_lbgpu::Run &fillRun(uint32_t seq, const uint8_t *data, uint8_t kind, uint32_t top, uint32_t itop, bool cut)
         {
             toa_lbgpu::Run &r = toa_lbgpu::g_runs[seq % toa_lbgpu::kRuns];
             r.seq.store(0u, std::memory_order_release);
             std::atomic_thread_fence(std::memory_order_release);
             r.kind = kind;
+            r.cut = cut;
             r.top = top & 0x3FFu;
             r.itop = std::min<uint32_t>(itop, 256u);
             r.ranges = 0;
@@ -229,6 +238,7 @@ namespace
                 uint8_t kind = 0;
                 uint32_t pc = 0, top = 0, itop = 0, vi15 = 0;
                 Key *key = nullptr;
+                bool away = false; // offScreen() said so: must kick nothing
             };
             thread_local std::unique_ptr<Table> t_table;
             thread_local std::unique_ptr<uint8_t[]> t_mem0; // VU memory before a checked run
@@ -236,6 +246,38 @@ namespace
             thread_local uint32_t t_helloTick = 0u;
             std::atomic<uint32_t> g_seq{0u};
             bool g_learnOnly = false, g_exact = false;
+
+            // A field batch (4 qwords a vertex) that lies outside one of the program's planes whole (behind the camera, or past one side of the
+            // clipper's area), with a margin for the VU's rounding: none of its triangles leaves anything after the clipper.
+            bool offScreen(const uint8_t *mem, uint32_t top, uint32_t itop)
+            {
+                float rows[4][4], scale[4], clipX[4], clipY[4];
+                std::memcpy(rows, mem + 0x3F0u * 16u, sizeof rows);
+                std::memcpy(scale, mem + 0x3F7u * 16u, 16);
+                std::memcpy(clipX, mem + 0x3FDu * 16u, 16);
+                std::memcpy(clipY, mem + 0x3FEu * 16u, 16);
+                for (auto &row : rows)
+                {
+                    row[0] = (row[0] - row[3] * 0.5f) * scale[0] * clipX[1];
+                    row[1] = (row[1] - row[3] * 0.5f) * scale[1] * clipY[1];
+                }
+                const float nearW = -clipX[2] / (1.0f + clipY[2]);
+                if (!(nearW > 0.0f))
+                    return false;
+                uint32_t outside = 31u; // near, -x, +x, -y, +y: every vertex so far
+                for (uint32_t k = 0; k < itop && outside; ++k)
+                {
+                    float p[4];
+                    std::memcpy(p, mem + ((top + 4u * k) & 0x3FFu) * 16u, 16);
+                    const float x = rows[3][0] + p[0] * rows[0][0] + p[1] * rows[1][0] + p[2] * rows[2][0];
+                    const float y = rows[3][1] + p[0] * rows[0][1] + p[1] * rows[1][1] + p[2] * rows[2][1];
+                    const float w = rows[3][3] + p[0] * rows[0][3] + p[1] * rows[1][3] + p[2] * rows[2][3];
+                    const float margin = 1e-3f * (std::fabs(x) + std::fabs(y) + std::fabs(w)) + 0.01f;
+                    outside &= (w < nearW - margin ? 1u : 0u) | (w + x < -margin ? 2u : 0u) | (w - x < -margin ? 4u : 0u) | (w + y < -margin ? 8u : 0u) |
+                               (w - y < -margin ? 16u : 0u);
+                }
+                return outside != 0u;
+            }
 
             uint64_t fnv(uint64_t h, const void *p, size_t n)
             {
@@ -315,7 +357,7 @@ namespace
             }
 
             // The index of the first kicked packet the skip does not stand for (-1: none). Kinds 0, 1, 3: vertex packets
-            // of template 0x3FA. Kind 2: also vertex packets of template 0x3BC and the A+D packets at 0x3BD and 0x3C0.
+            // of template 0x3FA. Kinds 2 and 4: also vertex packets of template 0x3BC and the A+D packets at 0x3BD and 0x3C0.
             // Any number of them, none too (a batch off screen). mem: VU memory before the run.
             int scriptFault(const std::vector<std::vector<uint8_t>> &packets, const uint8_t *mem, uint8_t kind)
             {
@@ -324,7 +366,7 @@ namespace
                     const auto &p = packets[i];
                     if (vertexPacket(p, mem + 0x3FAu * 16u))
                         continue;
-                    if (kind == 2u && (vertexPacket(p, mem + 0x3BCu * 16u) || samePacket(p, mem, 0x3BDu) || samePacket(p, mem, 0x3C0u)))
+                    if (toa_lbgpu::twoPass(kind) && (vertexPacket(p, mem + 0x3BCu * 16u) || samePacket(p, mem, 0x3BDu) || samePacket(p, mem, 0x3C0u)))
                         continue;
                     return static_cast<int>(i);
                 }
@@ -365,6 +407,8 @@ namespace
                                     (fault >= 0 ? kWhyScript : 0u);
                 if (!kicks)
                     c.noKick.fetch_add(1u, std::memory_order_relaxed);
+                else if (p.away)
+                    c.awayWrong.fetch_add(1u, std::memory_order_relaxed);
                 const uint32_t stride = p.kind == 1u ? 5u : 4u;
                 for (uint32_t q = 0; q < stride * p.itop; ++q)
                 {
@@ -457,10 +501,12 @@ namespace
                 }
                 const Family family = image->best >= 0 ? familyOfEntry(image->pcs[image->best]) : kOther;
                 const bool scroll = (image->traceHash >> 48) == 0xDFCCu;
-                if (classify(data, family, scroll, state.top, state.itop) != kLevelB)
+                const Kind fits = classify(data, family, scroll, state.top, state.itop);
+                const bool cut = (fits == kNear || fits == kLevelB) && toa_lbgpu::cutTakes(data, kindOf(family), state.itop) && (fits == kNear || leavesBox(data, state.top, state.itop));
+                if (fits != kLevelB && !cut)
                     return;
                 c.candidates.fetch_add(1u, std::memory_order_relaxed);
-                if (family == kField || family == kSkinned)
+                if (fieldLights(family))
                 {
                     uint32_t next;
                     float morph;
@@ -476,15 +522,15 @@ namespace
                 const uint32_t top = state.top & 0x3FFu, itop = state.itop;
                 if (itop == 0u || itop > 256u)
                     return void(c.bigItop.fetch_add(1u, std::memory_order_relaxed));
-                const uint8_t kind = family == kField ? 0u : family == kSkinned ? 1u : family == kTwoPass ? 2u : 3u;
+                const uint8_t kind = kindOf(family);
                 uint64_t h = fnv(0xcbf29ce484222325ull, &image->traceHash, 8);
-                const uint32_t words[3] = {pc, itop, kind};
+                const uint32_t words[3] = {pc, itop, kind | (cut ? 0x100u : 0u)};
                 h = fnv(h, words, sizeof words);
                 h = fnv(h, data + 0x3FFu * 16u, 16);
                 h = fnv(h, data + 0x3FAu * 16u, 16);
                 h = fnv(h, data + 0x3D4u * 16u + 12u, 4);
                 h = fnv(h, data + 0x3D5u * 16u + 12u, 4);
-                if (kind == 2u)
+                if (toa_lbgpu::twoPass(kind))
                 {
                     h = fnv(h, data + 0x3BCu * 16u, 32); // the second template and the first A+D packet's tag
                     h = fnv(h, data + 0x3C0u * 16u, 16); // the second A+D packet's tag
@@ -505,6 +551,17 @@ namespace
                         }
                         return void(c.notReady.fetch_add(1u, std::memory_order_relaxed));
                     }
+                    if (cut && kind == 0u && offScreen(data, top, itop))
+                    {
+                        // the program kicks nothing for it: nothing goes to the card
+                        skip.take = true;
+                        skip.exact = g_exact;
+                        skip.cycles = key->cycles16 >> 4;
+                        skip.endPc = key->endPc;
+                        c.taken.fetch_add(1u, std::memory_order_relaxed);
+                        c.away.fetch_add(1u, std::memory_order_relaxed);
+                        return;
+                    }
                     const uint32_t seq = g_seq.load(std::memory_order_relaxed) + 1u;
                     const uint32_t ahead = seq - toa_lbgpu::g_consumed.load(std::memory_order_acquire);
                     if (seq == 0u || ahead >= toa_lbgpu::kRuns - kRingSlack)
@@ -512,11 +569,12 @@ namespace
                     if (ahead > c.ahead.load(std::memory_order_relaxed)) // this thread is the only writer
                         c.ahead.store(ahead, std::memory_order_relaxed);
                     uint32_t ad0 = 0u, ad1 = 0u;
-                    if (kind == 2u && (!(ad0 = adPacket(data, 0x3BDu)) || !(ad1 = adPacket(data, 0x3C0u))))
+                    if (toa_lbgpu::twoPass(kind) && (!(ad0 = adPacket(data, 0x3BDu)) || !(ad1 = adPacket(data, 0x3C0u))))
                         return void(c.badKey.fetch_add(1u, std::memory_order_relaxed)); // not the packets the key was checked with
                     g_seq.store(seq, std::memory_order_relaxed);
-                    fillRun(seq, data, kind, top, itop);
-                    if (kind == 2u)
+                    fillRun(seq, data, kind, top, itop, cut);
+                    c.cuts.fetch_add(cut ? 1u : 0u, std::memory_order_relaxed);
+                    if (toa_lbgpu::twoPass(kind))
                     {
                         const uint64_t begin = toa_lbgpu::realMarker(toa_lbgpu::kRealBegin, seq);
                         const uint64_t passEnd[2] = {toa_lbgpu::realMarker(toa_lbgpu::kRealPass, seq), toa_lbgpu::realMarker(toa_lbgpu::kRealEnd, seq)};
@@ -541,7 +599,7 @@ namespace
                 if (!t_mem0)
                     t_mem0 = std::make_unique<uint8_t[]>(0x4000u);
                 std::memcpy(t_mem0.get(), data, 0x4000u);
-                t_pending = Pending{true, kind, pc, top, itop, static_cast<uint32_t>(state.vi[15]), key};
+                t_pending = Pending{true, kind, pc, top, itop, static_cast<uint32_t>(state.vi[15]), key, cut && kind == 0u && offScreen(data, top, itop)};
                 skip.capture = true;
             }
 
@@ -551,11 +609,11 @@ namespace
                 const toa_lbgpu::VuCounters &c = toa_lbgpu::g_vu;
                 const auto v = [](const std::atomic<uint64_t> &a) { return static_cast<unsigned long long>(a.load()); };
                 const double est = c.checkedCycles.load() ? 100.0 / static_cast<double>(c.checkedCycles.load()) : 0.0;
-                std::fprintf(stderr, "[lbgpu] level B at exit: %llu runs, %llu candidates, %llu taken; kept on A: %llu light lists, %llu morphs, "
+                std::fprintf(stderr, "[lbgpu] level B at exit: %llu runs, %llu candidates, %llu taken (%llu cut at the camera, %llu behind it or beside the picture and not drawn, %llu such ones wrong); kept on A: %llu light lists, %llu morphs, "
                                      "%llu other entries, %llu ITOP, %llu not ready, %llu ring full, %llu table full, %llu bad keys; "
                                      "%llu checked on the CPU (%llu without a kick, %llu wrote their input block; fails: end %llu, packets %llu, "
                                      "budget %llu); cycle estimate %.1f %% of the checked runs' cycles, mean error %.1f %%; %llu hello, %llu lost; ring: at most %u of %u waiting\n",
-                             v(c.runs), v(c.candidates), v(c.taken), v(c.lights), v(c.morphs), v(c.otherEntry), v(c.bigItop), v(c.notReady),
+                             v(c.runs), v(c.candidates), v(c.taken), v(c.cuts), v(c.away), v(c.awayWrong), v(c.lights), v(c.morphs), v(c.otherEntry), v(c.bigItop), v(c.notReady),
                              v(c.pressure), v(c.tableFull), v(c.badKey), v(c.checked), v(c.noKick), v(c.inPlace), v(c.fails[0]), v(c.fails[1]),
                              v(c.fails[2]), est * static_cast<double>(c.estimateCycles.load()), est * static_cast<double>(c.estimateError.load()),
                              v(c.hello), v(toa_lbgpu::g_lost), c.ahead.load(), toa_lbgpu::kRuns);
@@ -613,7 +671,7 @@ namespace
                     real::g_learnOnly = learn && std::strcmp(learn, "1") == 0;
                     const char *exact = std::getenv("PS2X_LEVELB_EXACT");
                     real::g_exact = exact && std::strcmp(exact, "1") == 0;
-                    if (toa_lbgpu::autoAsked() && toa_lbgpu::markBatchesAsked())
+                    if (toa_lbgpu::autoAsked() && toa_lbgpu::at60Asked())
                         toa_lbgpu::g_take.store(false, std::memory_order_relaxed); // the field60 guard opens it
                     toa_lbgpu::g_mode = 4;
                     std::fprintf(stderr, "[lbgpu] level B mode 4 (PS2X_LEVELB=1): level B runs drawn by vs_vu1, not run on the VU (a key's first "

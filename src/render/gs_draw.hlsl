@@ -55,8 +55,15 @@ struct DrawConstants
 [[vk::binding(1, 0)]] SamplerState copySampler[4] : register(s0); // afsamp-1222: S, T: 0 repeat, 1 clamp S, 2 clamp T, 3 both (immutable: trilinear, anisotropic)
 #endif
 [[vk::binding(0, 1)]] TARGET_COHERENT RasterizerOrderedTexture2D<uint> frameColor : register(u1);
+#ifdef ADD_BLEND
+[[vk::binding(1, 1)]] RWTexture2D<uint> frameDepth : register(u2); // ps_add only reads it, and no draw of its scope writes it
+#else
 [[vk::binding(1, 1)]] TARGET_COHERENT RasterizerOrderedTexture2D<uint> frameDepth : register(u2);
+#endif
 [[vk::binding(0, 2)]] StructuredBuffer<float4> vu : register(t1);
+#ifdef ADD_BLEND
+[[vk::binding(0, 3)]] Texture2D<float4> texBounds : register(t2); // addearly-1225: Texture::bounds
+#endif
 
 static const uint kTme = 1u << 0;
 static const uint kTcc = 1u << 1;
@@ -79,6 +86,26 @@ static const uint kXPabe = 1u << 1;
 static const uint kXColClamp = 1u << 2;
 static const uint kXZmsk = 1u << 3;
 static const uint kXCt24 = 1u << 4;
+#ifdef ADD_BLEND
+static const uint kXEarly = 1u << 5;  // ExactFlag::Early (ps_add only, PS2X_NATIVE_ADD_EARLY)
+static const uint kXWeak = 1u << 6;   // ExactFlag::Weak
+static const uint kXBounds = 1u << 7; // ExactFlag::Bounds
+#endif
+#ifdef ADD_LEAN
+// addlean-1225 (-D ADD_LEAN with ADD_BLEND, GS_ROUNDING and GS_ANISO): ps_add for the draws leanDraw() (vk/vk_device.cpp) lets in, the haze and most glows. What they have in common
+// is a constant here, so the compiled shader is a fifth as long: S/T textured with its alpha, MODULATE, bilinear, repeating both ways, no fog, a 1x texture, Early and Weak set.
+// The same pixels. A change here or there needs the other one too.
+DrawConstants leanConstants()
+{
+    DrawConstants k = pc;
+    k.flags = (k.flags & ~0x009203FFu) | kTme | kTcc | kLinear;
+    k.exactFlags |= kXEarly | kXWeak;
+    k.texScale = 1u;
+    return k;
+}
+static DrawConstants leanPc;
+#define pc leanPc
+#endif
 
 struct VSIn
 {
@@ -114,7 +141,7 @@ PSIn vs(VSIn v)
 // neighbours are drawn from the CPU's vertices, which are on the 1/16 pixel grid, and with float positions here the seams
 // between the two showed as rows of single dark pixels (seam-1222).
 #define VP_LOAD(address) asuint(vu[address])
-#include "vu1/vu1_position.hlsli"
+#include "vu1/vu1_clip.hlsli"
 
 PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
 {
@@ -148,9 +175,9 @@ PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     const int4 prelit = asint(vu[base + 2u]);
     const float4 light = vu[win + 0x3D4], scale = vu[win + 0x3FB], extra = vu[win + 0x3FC];
     float4 color;
-    if (kind <= 1u)
+    if (kind <= 1u || kind == 4u)
     {
-        // Level B: the field (2ced) and skinned (7c83) programs' light list with one ambient entry
+        // Level B: the field (2ced, 52d6) and skinned (7c83) programs' light list with one ambient entry
         // (the planner takes no other list): prelit + 0x3D4.rgb * 0x3FC.x, capped at 255, times 0x3FB.
         color = floor(min(float4(float3(prelit.rgb) + light.rgb * extra.x, float(prelit.a)), 255.0) * scale);
     }
@@ -163,6 +190,80 @@ PSIn vs_vu1(uint vid : SV_VertexID, uint inst : SV_InstanceID)
     PSIn o;
     o.pos = position;
     o.color = color;
+    o.stq = float3(st.x * q, st.y * q, q);
+    o.zfog = float2(float(v.z), float(v.fog));
+    return o;
+}
+
+// The colour the program gives a vertex, before it is cut to a whole number.
+float4 vuLight(uint kind, uint win, uint base)
+{
+    const int4 prelit = asint(vu[base + 2u]);
+    const float4 light = vu[win + 0x3D4], scale = vu[win + 0x3FB], extra = vu[win + 0x3FC];
+    // Level B: the field (2ced, 52d6) and skinned (7c83) programs' light list with one ambient entry
+    // (the planner takes no other list): prelit + 0x3D4.rgb * 0x3FC.x, capped at 255, times 0x3FB.
+    if (kind <= 1u || kind == 4u)
+        return min(float4(float3(prelit.rgb) + light.rgb * extra.x, float(prelit.a)), 255.0) * scale;
+    return float4(min(float3(prelit.rgb) + extra.rgb, 255.0) * light.rgb * scale.rgb, float(prelit.a) * scale.a);
+}
+
+float2 vuTexture(uint kind, uint win, uint base)
+{
+    const float4 stPair = vu[base + 1u];
+    const float2 st = (pc.vuInfo & 0x200u) != 0u ? stPair.zw : stPair.xy;
+    return kind == 3u ? st + vu[win + 0x3BE].xy : st; // dfcc: scrolling S, T
+}
+
+// Level B, batches with a vertex behind the camera or outside the clip box: as vs_vu1, but a triangle list, cut the way the program's own clipper
+// cuts (vu1_clip.hlsli). Each triangle has a word in the list at pc.vuTop (gs_renderer.cpp lbCutList): TOP, the triangle of the strip, the part
+// of the cut one, whether it lies in the box as a whole, and the window. Only triangles that leave the box pay for the clipper.
+PSIn vs_vu1_cut(uint vid : SV_VertexID)
+{
+    const uint kind = pc.vuInfo & 15u, stride = (pc.vuInfo >> 4) & 15u;
+    const uint word = asuint(vu[pc.vuTop + vid / 12u])[(vid / 3u) & 3u];
+    const uint top = word & 0x3FFu, t = (word >> 10) & 0xFFu, part = (word >> 18) & 7u, win = (word >> 24) * 1024u;
+    PSIn o;
+    o.pos = float4(0.0, 0.0, 0.0, 1.0); // a triangle that is not there: three times this
+    o.color = 0.0;
+    o.stq = float3(0.0, 0.0, 1.0);
+    o.zfog = 0.0;
+    const uint first = win + top;
+    VpCorner c;
+    if (((word >> 21) & 1u) != 0u)
+    {
+        const uint corner = vid % 3u; // as the strip has it: every second triangle turns the other way
+        c.none = false;
+        c.whole = true;
+        c.vertex = t + ((t & 1u) != 0u && corner != 0u ? 3u - corner : corner);
+        c.p = vp_clipSpace(win, first + c.vertex * stride, kind == 1u).p;
+        c.b[0] = c.b[1] = c.b[2] = 0u;
+    }
+    else
+        c = vp_corner(win, first, stride, kind == 1u, t, part * 3u + vid % 3u);
+    if (c.none)
+        return o;
+    const VpVertex v = vp_screen(win, c.p[0], c.p[1], c.p[2]);
+    float2 st;
+    if (c.whole)
+    {
+        const uint base = first + c.vertex * stride;
+        st = vuTexture(kind, win, base);
+        o.color = floor(vuLight(kind, win, base));
+    }
+    else
+    {
+        const uint b0 = first + t * stride, b1 = b0 + stride, b2 = b1 + stride;
+        const uint2 s0 = asuint(vuTexture(kind, win, b0)), s1 = asuint(vuTexture(kind, win, b1)), s2 = asuint(vuTexture(kind, win, b2));
+        st = float2(asfloat(vp_blend(c, s0.x, s1.x, s2.x)), asfloat(vp_blend(c, s0.y, s1.y, s2.y)));
+        const uint4 c0 = asuint(vuLight(kind, win, b0)), c1 = asuint(vuLight(kind, win, b1)), c2 = asuint(vuLight(kind, win, b2));
+        for (uint i = 0u; i < 4u; ++i)
+            o.color[i] = float(vp_ftoi4(vp_blend(c, c0[i], c1[i], c2[i])) >> 4);
+    }
+    const float q = asfloat(v.q);
+    const float2 screen = float2(int2(v.x, v.y)) / 16.0 - pc.gsOffset;
+    o.pos = float4(screen * pc.ndcScale + pc.ndcOffset, 0.5 * ((vu[win + 0x3FE].z + 1.0) + vu[win + 0x3FD].z * q), 1.0);
+    if (!c.whole)
+        o.pos.z = saturate(o.pos.z); // a corner on the near plane itself: not cut once more by the card for a rounding
     o.stq = float3(st.x * q, st.y * q, q);
     o.zfog = float2(float(v.z), float(v.fog));
     return o;
@@ -486,8 +587,17 @@ float4 sampleHdText(float2 uv, int2 size, uint wms, uint wmt, float2 dx, float2 
     const float hi = max(max(c00.a, c10.a), max(c01.a, c11.a));
     const float lo = min(min(c00.a, c10.a), min(c01.a, c11.a));
     if (hi - lo < 0.5 * hi || hi < 32.0) // no edge, a soft ramp (smoke, glow: left as it is) or faint
+#ifdef ADD_LEAN // bilinear1x() of the four texels above
+    {
+        const float2 g = floor(f * 16.0) / 16.0;
+        const float4 top = floor(c00 + (c10 - c00) * g.x);
+        const float4 bottom = floor(c01 + (c11 - c01) * g.x);
+        return floor(top + (bottom - top) * g.y);
+    }
+#else
         return (pc.flags & kLinear) != 0u ? bilinear1x(uv, size, wms, wmt)
                                           : texel(wrapCoord(int(uv.x), size.x, wms, pc.clampU), wrapCoord(int(uv.y), size.y, wmt, pc.clampV));
+#endif
     const float w00 = (1.0 - f.x) * (1.0 - f.y), w10 = f.x * (1.0 - f.y), w01 = (1.0 - f.x) * f.y, w11 = f.x * f.y;
     const float a = c00.a * w00 + c10.a * w10 + c01.a * w01 + c11.a * w11;
     // the bilinear alpha's gradient in texels, times the pixel's footprint: its change over one output pixel (fwidth)
@@ -539,8 +649,12 @@ float4 sampleCubic(float2 uv, int2 size, uint wms, uint wmt)
 float4 sampleTexture(float3 stq)
 {
     const int2 size = int2(pc.texSize & 0xFFFFu, pc.texSize >> 16);
+#ifdef ADD_LEAN
+    const uint wms = 0u, wmt = 0u;
+#else
     const uint wms = (pc.flags >> 6) & 3u;
     const uint wmt = (pc.flags >> 8) & 3u;
+#endif
     float2 uv;
     if (pc.flags & kFst)
         uv = floor(stq.xy) / 16.0;  // U/V: 1/16 texel, interpolated and truncated like the GS's
@@ -648,7 +762,11 @@ float4 shade(PSIn i)
 #else
         const float4 t = sampleTexture(i.stq);
 #endif
+#ifdef ADD_LEAN
+        const uint tfx = 0u;
+#else
         const uint tfx = (pc.flags >> 2) & 3u;
+#endif
         const bool tcc = (pc.flags & kTcc) != 0u;
         if (tfx == 0u)      // MODULATE
         {
@@ -735,6 +853,85 @@ bool alphaTest(uint a, uint test)
     }
 }
 
+#ifdef ADD_BLEND
+// ps_exact for draws that only add (Cs * As >> 7) + Cd, clamped, to the colour and write neither alpha nor Z (GSRenderer::addsOnly): the order of such
+// draws does not matter and the card's own blending gives the same integers (n / 255 + m / 255 on 8 bits, clamped at 1), so there is no interlock.
+// A pixel that adds nothing ends here.
+bool hiddenByDepth(PSIn i)
+{
+    const uint test = pc.test;
+    if (((test >> 16) & 1u) == 0u)
+        return false;
+    const uint ztst = (test >> 17) & 3u;
+    const uint z = uint(min(floor(i.zfog.x + 0.5), pc.zMax));
+    const uint stored = frameDepth[uint2(i.pos.xy)];
+    return ztst == 0u || (ztst >= 2u && (ztst == 2u ? z < stored : z <= stored));
+}
+
+// addearly-1225: true only where (Cs * As) >> 7 is 0 for certain, without reading the texture. MODULATE: Cs <= Ct * Cv / 128, As <= At * Av / 128, so
+// Ct * At * Cv * Av < 2^21 is enough. Ct * At: the largest colour times the largest alpha (each on its own: a filter mixes texels) of the texels this
+// pixel can read. Every filter gives a mean of the texels it reads or stays within their range, and below 0.75 texels a pixel none of them reads farther
+// than 2 texels from the pixel's own; Texture::bounds has the product within 2 texels of each of its cells. Without it (or minified): 255 * 255.
+bool tooWeak(PSIn i)
+{
+    const float2 c = ceil(float2(max(i.color.r, max(i.color.g, i.color.b)), i.color.a));
+    const uint2 v = uint2(min(c, 256.0));
+    uint most = 255u * 255u;
+    if ((pc.exactFlags & kXBounds) != 0u)
+    {
+        const int2 size = int2(pc.texSize & 0xFFFFu, pc.texSize >> 16);
+        const float2 uv = (pc.flags & kFst) != 0u ? floor(i.stq.xy) / 16.0 : i.stq.xy * (1.0 / (abs(i.stq.z) > 1.0e-8 ? i.stq.z : 1.0)) * float2(size); // as sampleTexture
+        const float2 step = abs(ddx(uv)) + abs(ddy(uv));
+        const float turn = (pc.flags & kFst) != 0u ? 0.0 : abs(ddx(i.stq.z)) + abs(ddy(i.stq.z)); // the filters take the gradients at the pixel's own Q
+        const int2 at = int2(floor(uv));
+        const int2 t = int2(wrapCoord(at.x, size.x, (pc.flags >> 6) & 3u, pc.clampU), wrapCoord(at.y, size.y, (pc.flags >> 8) & 3u, pc.clampV));
+        const float2 b = texBounds.Load(int3(t.x >> ((pc.exactFlags >> 10) & 15u), t.y >> ((pc.exactFlags >> 14) & 15u), 0)).rg;
+        if (step.x <= 0.75 && step.y <= 0.75 && turn * 4.0 <= abs(i.stq.z) + ((pc.flags & kFst) != 0u ? 1.0 : 0.0)) // false for NaN
+            most = uint(b.x * 255.0 + 0.5) * 256u + uint(b.y * 255.0 + 0.5);
+    }
+    return c.x <= 256.0 && c.y <= 256.0 && v.x * v.y * most < (1u << 21); // a VU light above 255 is not cut before the texture
+}
+
+float4 ps_add(PSIn i) : SV_Target0
+{
+#ifdef ADD_LEAN
+    leanPc = leanConstants();
+    const bool early = true;
+    const bool hidden = hiddenByDepth(i); // Z is read once
+#define HIDDEN hidden
+#else
+    const bool early = (pc.exactFlags & kXEarly) != 0u;
+#define HIDDEN hiddenByDepth(i)
+#endif
+    if (early)
+    {
+        // Only where all four pixels of the 2x2 block end: the others' texture gradients are taken from it.
+        bool ends = HIDDEN;
+        if ((pc.exactFlags & kXWeak) != 0u) // the same for the whole draw: tooWeak takes gradients
+        {
+            const bool weak = tooWeak(i);
+            ends = ends || weak;
+        }
+        float left = ends ? 0.0 : 1.0;
+        left += abs(ddx_fine(left));
+        left += abs(ddy_fine(left));
+        [branch] if (left == 0.0)
+        {
+            discard;
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+    }
+    const uint4 c = uint4(shade(i));
+    const uint test = pc.test;
+    const uint3 add = min((c.rgb * c.a) >> 7, 255u);
+    bool pass = (add.r | add.g | add.b) != 0u && (((test >> 12) & 1u) != 0u || alphaTest(c.a, test)); // AFAIL 1 and 3: a failing pixel writes the same colour, and Z and alpha are masked
+    if (pass && HIDDEN)
+        pass = false;
+    if (!pass)
+        discard;
+    return float4(float3(add) / 255.0, 0.0);
+}
+#else
 int3 blendInput(uint sel, int3 cs, int3 cd)
 {
     return sel == 0u ? cs : (sel == 1u ? cd : int3(0, 0, 0));
@@ -882,3 +1079,4 @@ void ps_exact(PSIn i)
     frameDepth[p] = pass && writeZ && (xf & kXZmsk) == 0u ? z : stored;
 }
 #endif
+#endif // ADD_BLEND

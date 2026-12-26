@@ -45,10 +45,10 @@ const TEX_UPSCALE_HINTS = {
 const ANISOTROPY = [['0', 'Off'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']];
 // Environment variables that win over a setting (launcher.cpp kOverrides).
 const OVERRIDES = {
-  'Game.ExtraArtes': 'PS2X_EXTRA_ARTES', 'Game.L2Switch': 'PS2X_L2_SWITCH', 'Game.Field60': 'PS2X_FIELD_60',
+  'Game.ExtraArtes': 'PS2X_EXTRA_ARTES', 'Game.L2Switch': 'PS2X_L2_SWITCH', 'Game.Field60': 'PS2X_FIELD_60', 'Game.BattleSubs': 'PS2X_BATTLE_SUBS', 'Game.AutosaveIcon': 'TOA_AUTOSAVE_ICON',
   'Display.Scale': 'PS2X_GS_SCALE', 'Display.FrameRate': 'PS2X_FRAME_RATE', 'Display.Vsync': 'PS2X_PCSX2_VSYNC', 'Display.Aspect': 'PS2X_ASPECT', 'Display.Widescreen': 'PS2X_WIDESCREEN',
   'Display.FXAA': 'PS2X_PCSX2_FXAA', 'Display.Anisotropy': 'PS2X_PCSX2_ANISOTROPY', 'Display.FpsCounter': 'PS2X_SHOW_FPS',
-  'Display.NativeFXAA': 'PS2X_NATIVE_FXAA', 'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
+  'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
   'Display.NativeTexFilter': 'PS2X_NATIVE_TEX_FILTER', 'Display.NativeTexUpscale': 'PS2X_NATIVE_TEX_UPSCALE', 'Display.NativeTexCacheMB': 'PS2X_NATIVE_TEX_CACHE_MB',
   'Display.NativePresentSharp': 'PS2X_NATIVE_PRESENT_SHARP',
   'Display.TexturePack': 'PS2X_PCSX2_TEXTURES', 'Display.TexturePrecache': 'PS2X_PCSX2_TEXTURE_PRECACHE', 'Display.TextureDump': 'PS2X_PCSX2_TEXTURE_DUMP',
@@ -179,6 +179,8 @@ export function focusSetting(key, tries = 30) {
     return;
   }
   const rowEl = label.closest('.row');
+  const tab = rowEl.closest('[data-tab]');
+  if (tab?.hidden) openTab(tab.dataset.tab);
   const target = rowEl.querySelector('[aria-checked="true"]:not(:disabled), input:not(:disabled), button:not(:disabled)') ?? rowEl;
   if (target === rowEl) rowEl.tabIndex = -1;
   rowEl.scrollIntoView({ block: 'center', behavior: reduceMotion() ? 'auto' : 'smooth' });
@@ -250,12 +252,31 @@ function extraArtesRow() {
       shoulderText('L3', 'LeftStick'), shoulderText('L1', 'LeftShoulder')].filter(Boolean).join(' '),
     toggle('Game.ExtraArtes'));
 }
+const L2_SWITCH = [['0', 'Off'], ['1', 'Previous and next'], ['2', 'One direction per character']];
+const L2_SWITCH_HINTS = {
+  0: 'Change the character you play in battle with L2 and the D-pad.',
+  1: 'In battle, hold L2 and press left or right on the D-pad to play as the previous or next character.',
+  2: 'In battle, hold L2 and press up, right, down or left on the D-pad: first, second, third or fourth character of your party.',
+};
 function l2SwitchRow() {
-  return row('Game.L2Switch', 'Quick character switch',
-    ['In battle, hold L2 and press left or right on the D-pad to play as the previous or next character. '
-      + 'You need the Moon Selector, as in the battle menu. If free run is on L2 in the game\'s button settings, '
-      + 'left and right on the D-pad no longer steer it; the left stick still does.', shoulderText('L2', '+LeftTrigger')].filter(Boolean).join(' '),
-    toggle('Game.L2Switch'));
+  const value = L2_SWITCH_HINTS[state.settings['Game.L2Switch']] ? state.settings['Game.L2Switch'] : '0';
+  const text = (mode) => [L2_SWITCH_HINTS[mode], 'You need the Moon Selector, as in the battle menu.',
+    mode === '0' ? '' : `If free run is on L2 in the game's button settings, ${mode === '2' ? 'steer it with the left stick.'
+      : 'left and right on the D-pad no longer steer it; the left stick still does.'}`, shoulderText('L2', '+LeftTrigger')].filter(Boolean).join(' ');
+  return row('Game.L2Switch', 'Quick character switch', text(value), group('Game.L2Switch', L2_SWITCH, false, value),
+    { extraClass: 'row--wide-control', variants: L2_SWITCH.map(([mode]) => text(mode)) });
+}
+
+const BATTLE_SUBS = [['0', 'Off'], ['1', 'Mystic Artes and victory'], ['2', 'All']];
+const BATTLE_SUBS_HINTS = {
+  0: 'No text for the voices in battle, as in the original game.',
+  1: 'Shows text for the voices of Mystic Artes and after a won battle. The original game has none.',
+  2: 'Shows text for all of these voices in battle: artes, Mystic Artes, talks and victories. The original game has none.',
+};
+function battleSubsRow() {
+  const value = BATTLE_SUBS_HINTS[state.settings['Game.BattleSubs']] ? state.settings['Game.BattleSubs'] : '1';
+  return row('Game.BattleSubs', 'Battle subtitles', BATTLE_SUBS_HINTS[value], group('Game.BattleSubs', BATTLE_SUBS, false, value),
+    { variants: Object.values(BATTLE_SUBS_HINTS) });
 }
 
 // Volume per class (audio-vol-1214): 0-100 in steps of 5, 100 = the sound as without the setting. Mute wins over all four.
@@ -349,12 +370,11 @@ function frameRateRow(disabled) {
 // row shows Native Vulkan and nothing is written until a choice is picked.
 const isPcsx2 = () => state.settings['Display.Renderer'] === 'pcsx2';
 const isNative = () => (state.settings['Display.Renderer'] ?? 'native-vk') === 'native-vk';
-// The FXAA and anisotropic rows follow the active renderer: PCSX2 GS has its own keys (FXAA on by default), the native renderer
-// has its own (both off by default).
-const fxaaKey = () => (isNative() ? 'Display.NativeFXAA' : 'Display.FXAA');
+// The anisotropic row follows the active renderer, which each have a key of their own (off by default). The FXAA row is PCSX2 GS's:
+// the native renderer always smooths edges.
 const anisotropyKey = () => (isNative() ? 'Display.NativeAnisotropy' : 'Display.Anisotropy');
 const FILTERS_ONLY = 'Not available with the built-in renderer.';
-const NATIVE_ONLY = 'Needs the Native Vulkan renderer (Advanced).';
+const NATIVE_ONLY = 'Needs the Native Vulkan renderer.';
 
 const RENDERER_HINTS = {
   'native-vk': 'The port\'s own renderer. Recommended. If your graphics card can\'t run it, the game switches to PCSX2 GS by itself.',
@@ -416,7 +436,7 @@ function paintPreview(scale = effectiveScale()) {
     preview.root.style.setProperty('--ws-side', `${(width - 188) / 2}px`);
     preview.root.style.setProperty('--ws-k', String(Math.min(1, 252 / width)));
   }
-  preview.root.classList.toggle('is-smooth', (pcsx2 || isNative()) && state.settings[fxaaKey()] === '1');
+  preview.root.classList.toggle('is-smooth', isNative() || (pcsx2 && state.settings['Display.FXAA'] === '1'));
   preview.value.textContent = `${shown}×`;
   preview.hint.textContent = builtin ? `Built-in renderer: PS2 resolution${wide ? ` · ${wideText}` : ''}`
     : wide ? `${SCALE_HINTS[shown]} · ${wideText}, ${wideNote(wide)}` : `${SCALE_HINTS[shown]} · ${aspect === 'stretch' ? 'Fill' : aspect}, ${ASPECT_NOTES[aspect]}`;
@@ -435,19 +455,29 @@ function previewPanel() {
   return root;
 }
 
-const SECTIONS = [['screen', 'Screen'], ['upscaling', 'Upscaling'], ['smoothing', 'Smoothing'], ['game', 'Game'], ['sound', 'Sound'], ['advanced', 'Advanced']];
-// One Settings card: a header (title + one supporting line) and its rows; none when it has no rows (Advanced on macOS).
+const SECTIONS = [['screen', 'Screen'], ['graphics', 'Graphics'], ['game', 'Game'], ['sound', 'Sound']];
+let openSection = 'screen'; // the tab shown; kept while the launcher runs
+// One Settings card: a header (title + one supporting line) and its rows.
+// Only the open tab's card is shown.
 function card(id, title, line, ...rows) {
   const items = rows.flat().filter(Boolean);
   if (!items.some((item) => !item.classList.contains('list__subheader'))) return document.createDocumentFragment();
   const part = document.createDocumentFragment();
-  part.append(h('header', { class: 'card-header', id: `settings-${id}` },
+  part.append(h('header', { class: 'card-header', id: `settings-${id}`, 'data-tab': id, hidden: id !== openSection },
       h('h2', { class: 'subheader' }, title), line ? h('p', { class: 'card-header__line' }, line) : null),
-    h('div', { class: 'card list' }, items));
+    h('div', { class: 'card list', 'data-tab': id, hidden: id !== openSection }, items));
   return part;
 }
-function jumpTo(id) {
-  document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+function openTab(id) {
+  openSection = id;
+  for (const part of document.querySelectorAll('#page-settings > [data-tab]')) part.hidden = part.dataset.tab !== id;
+  for (const tab of document.querySelectorAll('.side-tabs__item')) {
+    if (tab.dataset.section === id) tab.setAttribute('aria-current', 'true');
+    else tab.removeAttribute('aria-current');
+  }
+  // a tab opens at its first row: back up when the page was scrolled past the tabs
+  const pane = document.getElementById('pane'), banner = document.querySelector('#page-settings > .banner');
+  if (pane && banner) pane.scrollTop = Math.min(pane.scrollTop, Math.max(0, pane.scrollTop + banner.getBoundingClientRect().bottom - pane.getBoundingClientRect().top));
 }
 
 let savedTimer = 0;
@@ -892,7 +922,6 @@ export function renderSettings(section) {
   const mode = rawMode === 'exclusive' ? 'borderless' : MODES.some(([value]) => value === rawMode) ? rawMode : 'windowed';
   const ai = isNative() && state.settings['Display.NativeTexUpscale'] === 'esrgan';
   bakeRow = null;
-  const advanced = card('advanced', 'Advanced', "You normally don't need to change these.", rendererRow(), rendererNote());
   clear(section).append(
     h('header', { class: 'banner' },
       h('div', { class: 'banner__text' },
@@ -900,13 +929,11 @@ export function renderSettings(section) {
           h('span', { class: 'banner__overline-text' }, 'Changes are saved as you make them and apply the next time you start the game.'),
           h('span', { class: 'chip chip--ok chip--slot', id: 'settings-saved', 'aria-hidden': 'true' }, icon('check'), 'Saved'),
           h('span', { class: 'visually-hidden', id: 'settings-saved-live', role: 'status' })),
-        h('h1', { id: 'settings-title' }, 'Settings'),
-        h('nav', { class: 'jump', 'aria-label': 'Sections' }, SECTIONS.filter(([id]) => id !== 'advanced' || advanced.childNodes.length).map(([id, label]) =>
-          h('button', { class: 'jump__item', type: 'button', onclick: () => jumpTo(id) }, label)))),
+        h('h1', { id: 'settings-title' }, 'Settings')),
       previewPanel()),
-    // wide windows (app.css, >= 1200 px): the same sections as a sticky tab column beside the cards; hidden below
-    h('nav', { class: 'side-tabs', 'aria-label': 'Sections' }, SECTIONS.filter(([id]) => id !== 'advanced' || advanced.childNodes.length).map(([id, label]) =>
-      h('button', { class: 'side-tabs__item', type: 'button', 'data-section': id, onclick: () => jumpTo(id) }, label))),
+    // a row of tabs over the card; wide windows (app.css, >= 1200 px): a column beside it
+    h('nav', { class: 'side-tabs', 'aria-label': 'Sections' }, SECTIONS.map(([id, label]) =>
+      h('button', { class: 'side-tabs__item', type: 'button', 'data-section': id, 'aria-current': id === openSection ? 'true' : null, onclick: () => openTab(id) }, label))),
     card('screen', 'Screen', 'How the game fits your display.',
       row('Display.Mode', 'Display mode', MODE_HINTS[mode], group('Display.Mode', MODES, false, mode), { variants: Object.values(MODE_HINTS) }),
       row('Display.Widescreen', 'Widescreen', WIDESCREEN_HINT,
@@ -917,16 +944,20 @@ export function renderSettings(section) {
           group('Display.Aspect', ASPECTS, builtin), { disabled: builtin }),
       frameRateRow(builtin),
       row('Game.Field60', '60 FPS in towns and dungeons',
-        'Experimental. Towns, dungeons and the world map run at 60 frames a second instead of 30. Smoother, but it can make the game crash in some situations.',
+        'Towns, dungeons and the world map run at 60 frames a second instead of 30. A place too heavy for your PC goes back to 30.',
         toggle('Game.Field60')),
       row('Display.FpsCounter', 'Frame rate counter', 'F3 shows or hides it in the game.', toggle('Display.FpsCounter')),
       isPcsx2() ? row('Display.Vsync', 'Vertical sync', VSYNC_HINTS[vsync], group('Display.Vsync', VSYNC), { variants: Object.values(VSYNC_HINTS) }) : null), // PCSX2 GS's own setting
-    card('upscaling', 'Upscaling', 'Makes the game look sharper than it did on a PS2.',
+    card('graphics', 'Graphics', 'Makes the game look sharper than it did on a PS2.',
+      rendererRow(),
+      rendererNote(),
       h('div', { class: 'list__subheader' }, 'Picture'),
       scaleRow(builtin),
       row('Display.NativePresentSharp', 'Sharp scaling', isNative()
         ? 'Keeps the picture crisp when it is fitted to your window.' : NATIVE_ONLY,
         toggle('Display.NativePresentSharp', !isNative()), { disabled: !isNative() }),
+      isNative() ? null : row('Display.FXAA', 'Anti-aliasing (FXAA)', filtersOn ? 'Softens jagged, stair-step edges.' : FILTERS_ONLY,
+        toggle('Display.FXAA', !filtersOn), { disabled: !filtersOn }),
       h('div', { class: 'list__subheader' }, 'Textures and text'),
       row('Display.NativeTexUpscale', 'Texture upscaling', !isNative() ? NATIVE_ONLY : TEX_UPSCALE_HINTS[state.settings['Display.NativeTexUpscale']] ?? TEX_UPSCALE_HINTS.off,
         group('Display.NativeTexUpscale', TEX_UPSCALE.filter(([v]) => host.esrgan || v !== 'esrgan'), !isNative()),
@@ -944,21 +975,21 @@ export function renderSettings(section) {
       row('Display.NativeTexFilter', 'Close-up textures', isNative()
         ? 'How textures look when the camera gets close. Sharp keeps more detail; Smooth is the softer PS2 look.' : NATIVE_ONLY,
         group('Display.NativeTexFilter', TEX_FILTERS, !isNative()), { disabled: !isNative() }),
+      row(anisotropyKey(), 'Anisotropic filtering', filtersOn ? 'Keeps floors, roads and walls sharp into the distance.' : FILTERS_ONLY,
+        group(anisotropyKey(), ANISOTROPY, !filtersOn), { disabled: !filtersOn }),
       row('Display.NativeHdText', 'Sharp text', isNative()
         ? 'Keeps letters and menu art clean instead of blurry when the resolution is raised.' : NATIVE_ONLY,
         toggle('Display.NativeHdText', !isNative()), { disabled: !isNative() }),
       texPackRows()),
-    card('smoothing', 'Smoothing', 'Takes the rough edges off the picture.',
-      row(fxaaKey(), 'Anti-aliasing (FXAA)', filtersOn ? 'Softens jagged, stair-step edges.' : FILTERS_ONLY,
-        toggle(fxaaKey(), !filtersOn), { disabled: !filtersOn }),
-      row(anisotropyKey(), 'Anisotropic filtering', filtersOn ? 'Keeps floors, roads and walls sharp into the distance.' : FILTERS_ONLY,
-        group(anisotropyKey(), ANISOTROPY, !filtersOn), { disabled: !filtersOn })),
     card('game', 'Game', '',
       row('Game.SkipIntro', 'Skip intro', 'Skips the company logos at start-up. Once you have a save, the opening movie is skipped too.',
         toggle('Game.SkipIntro')),
       buttonIconsRow(),
       extraArtesRow(),
-      l2SwitchRow()),
+      l2SwitchRow(),
+      battleSubsRow(),
+      row('Game.AutosaveIcon', 'Autosave icon', 'Shows the small icon in the corner while the game saves by itself. Off only hides the icon: the game still autosaves.',
+        toggle('Game.AutosaveIcon'))),
     card('sound', 'Sound', 'Changes take effect the next time you start the game.',
       row('Audio.Mute', 'Mute', 'Turns all game sound off.', h('input', {
         class: 'switch', type: 'checkbox', role: 'switch', 'aria-labelledby': 'label-Audio.Mute', checked: state.settings['Audio.Mute'] === '1',
@@ -967,32 +998,7 @@ export function renderSettings(section) {
       volumeRow('Audio.MusicVolume', 'Music', 'Background music, including the world map theme and short fanfares.'),
       volumeRow('Audio.EffectsVolume', 'Sound effects', 'Footsteps, attacks, menus and everything else the world makes.'),
       volumeRow('Audio.VoiceVolume', 'Voices', 'Spoken lines in scenes, skits and battles.'),
-      volumeRow('Audio.MovieVolume', 'Movies', 'The sound of the animated cutscenes.')),
-    advanced);
+      volumeRow('Audio.MovieVolume', 'Movies', 'The sound of the animated cutscenes.')));
   playMotion(section, oldPanel);
   keepAnchor(section);
-  markSection();
 }
-
-// The side tab of the section at the top of the pane is the current one (aria-current); the last header that has
-// scrolled up to near the pane's top wins, and the last one wins when the pane is scrolled to its end.
-function markSection() {
-  const pane = document.getElementById('pane');
-  const tabs = [...document.querySelectorAll('.side-tabs__item')];
-  if (!pane || !tabs.length || !tabs[0].offsetParent) return;
-  const top = pane.getBoundingClientRect().top + 96;
-  const atEnd = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 2;
-  let current = tabs[0];
-  for (const tab of tabs) {
-    const head = document.getElementById(`settings-${tab.dataset.section}`);
-    if (head && (atEnd || head.getBoundingClientRect().top <= top)) current = tab;
-  }
-  for (const tab of tabs) {
-    if (tab === current) tab.setAttribute('aria-current', 'true');
-    else tab.removeAttribute('aria-current');
-  }
-}
-let markFrame = 0;
-const markSoon = () => { cancelAnimationFrame(markFrame); markFrame = requestAnimationFrame(markSection); };
-document.getElementById('pane')?.addEventListener('scroll', markSoon, { passive: true });
-window.addEventListener('resize', markSoon);

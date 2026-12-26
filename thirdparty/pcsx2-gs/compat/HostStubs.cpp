@@ -794,7 +794,7 @@ void ImGuiManager::RenderOSD()
                                                         IM_COL32(rgb >> 16u, (rgb >> 8u) & 0xFFu, rgb & 0xFFu, 255));
                                 });
     }
-    // The save icon (ps2_save_icon.h): the same squares as the other renderers, bottom right; above the port's panel
+    // The save icon (ps2_save_icon.h): the same rectangles as the other renderers, bottom right; above the port's panel
     // image (the cutscene skip plate) while that sits in its place.
     if (g_saveIcon.load(std::memory_order_relaxed))
     {

@@ -3,11 +3,14 @@
 import { call, on, inLauncher } from './bridge.js';
 import { h, icon, clear, snackbar, dialog, paragraphs, bytes, when, duration, host, setHost } from './ui.js';
 import { renderSettings, settingsSummary, focusSetting } from './settings.js';
-import { renderControls, showControls, hideControls } from './controls.js';
+import { renderControls, showControls, hideControls, controlsVersion, reloadControls } from './controls.js';
 import { renderSaves, refreshSaves, savesData, wantedFormat, backupText } from './saves.js';
+import { renderAchievements, refreshAchievements } from './achievements.js';
 import { renderCheats, refreshCheats, cheatsOn, cheatsShown } from './cheats.js';
 import { showNotes, notesAfterUpdate } from './notes.js';
 import { updateCard, startUpdates } from './update.js';
+import { THEMES, setLook, look, helpLine, roundScore } from './look.js';
+import { startPad, padHelp } from './pad.js';
 
 export const state = {
   init: null,
@@ -23,7 +26,7 @@ export const state = {
   texImporting: false, // settings.js: a texture pack import runs (Play is off)
 };
 
-const PAGES = ['play', 'settings', 'controls', 'saves', 'cheats', 'tools'];
+const PAGES = ['play', 'settings', 'controls', 'saves', 'cheats', 'tools', 'achievements'];
 const LOG_LIMIT = 2000;
 const media = matchMedia('(prefers-color-scheme: dark)');
 let testMode = false;
@@ -32,12 +35,36 @@ let testMode = false;
 
 const dirty = {};
 let saveTimer = 0;
+let settingChanges = 0;
 export function setSetting(key, value) {
+  settingChanges += 1;
   state.settings[key] = value;
   dirty[key] = value;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flushSettings, 250);
+  call('holdSettings', { values: { ...dirty } }).catch(() => {}); // kept if the page stops before that (Windows)
   if (key === 'Launcher.Theme') applyTheme();
+}
+
+// toa.ini again: the game's own settings panel (F1) writes it too. A change made here meanwhile keeps its value; a
+// launcher without the command keeps what it has. True when something was different.
+export async function readIni(timeout = 5000) {
+  const controls = controlsVersion();
+  const changes = settingChanges;
+  let fresh = null;
+  try {
+    fresh = await call('settings', {}, timeout);
+  } catch {
+    return false;
+  }
+  if (!fresh?.settings) return false;
+  let changed = false;
+  if (changes === settingChanges) {
+    const settings = { ...fresh.settings, ...dirty };
+    changed = Object.keys(settings).some((key) => settings[key] !== state.settings[key]);
+    state.settings = settings;
+  }
+  return Boolean(fresh.pad && reloadControls(fresh.pad, controls)) || changed;
 }
 
 async function flushSettings() {
@@ -53,15 +80,33 @@ async function flushSettings() {
 }
 
 export function applyTheme() {
-  const theme = state.settings['Launcher.Theme'] ?? 'system';
-  const dark = theme === 'dark' || (theme === 'system' && media.matches);
-  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  setLook(state.settings['Launcher.Theme'] ?? 'system', media.matches);
+  showHelp();
+  tellPage();
 }
 media.addEventListener('change', applyTheme);
 
 export function go(page) {
   if (location.hash !== `#${page}`) location.hash = page;
   else show(page);
+}
+
+// Yulia's Score colours every page on its own, the title bar with it (theme.h).
+function tellPage() {
+  document.documentElement.dataset.page = state.page;
+  if (look() === 'score') call('page', { page: state.page }).catch(() => {});
+}
+
+const HELP = {
+  settings: 'Picture, sound and game options',
+  controls: 'Choose a binding, then press the new key',
+  saves: 'Your saves and their backups',
+  achievements: 'See what you have earned and what comes next',
+  cheats: 'Switch cheats on or off',
+  tools: 'Folders, updates and the launcher\'s colours',
+};
+function showHelp() {
+  helpLine(HELP[state.page] ?? (state.running ? 'The game is running' : discReady() ? 'Start the game or choose another disc' : 'What the game still needs is shown below'), padHelp());
 }
 
 // ---- Pages -------------------------------------------------------------------------------------------------
@@ -71,6 +116,7 @@ const renderers = {
   settings: renderSettings,
   controls: renderControls,
   saves: renderSaves,
+  achievements: renderAchievements,
   cheats: renderCheats,
   tools: renderTools,
 };
@@ -86,12 +132,14 @@ export function rerender(page = state.page) {
   if (page === 'cheats' && !cheatsShown()) { show('play'); return; }
   const section = document.getElementById(`page-${page}`);
   if (section && state.init) renderers[page](section);
+  showHelp();
 }
 
 function show(page) {
   if (!PAGES.includes(page) || (page === 'cheats' && !cheatsShown())) page = 'play';
   const previous = state.page;
   state.page = page;
+  tellPage();
   for (const item of document.querySelectorAll('.rail__item')) {
     if (item.dataset.page === page) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
@@ -110,6 +158,7 @@ function show(page) {
   if (page === 'controls') showControls();
   if (page === 'saves') refreshSaves();
   if (page === 'cheats') refreshCheats();
+  if (page === 'achievements') refreshAchievements();
   if (page === 'tools') {
     refreshCache();
     refreshSaves().then(() => { if (state.page === 'tools') rerender('tools'); });
@@ -405,7 +454,7 @@ function renderPlay(section) {
             cheatsShown() && cheatsOn() ? h('button', { class: 'chip chip--look', type: 'button', title: 'Change in Cheats', onclick: () => go('cheats') },
               icon('code'), `Cheats on (${cheatsOn()})`) : null)),
         h('div', { class: `disc ${discReady() ? '' : 'is-missing'} ${state.running ? 'is-spinning' : ''}`, 'aria-hidden': 'true' },
-          h('div', { class: 'disc__label' }))),
+          h('div', { class: 'disc__label' }), look() === 'score' ? roundScore(discReady() ? state.disc.serial : '') : null)),
       cpuNotice(),
       runReport(),
       discCard(),
@@ -499,7 +548,11 @@ async function syncGame() {
 }
 
 document.addEventListener('visibilitychange', () => { if (!document.hidden) syncGame(); });
-window.addEventListener('focus', () => syncGame());
+window.addEventListener('focus', () => {
+  syncGame();
+  if (state.page === 'achievements') refreshAchievements(); // earned in a game that is still open
+  if (state.running) readIni().then((changed) => { if (changed) rerender(); }); // changed in the game's F1 panel meanwhile
+});
 
 export async function open(what) {
   try {
@@ -557,7 +610,7 @@ function themeGroup() {
   const mini = (theme) => h('span', { class: `mini mini--${theme}`, 'aria-hidden': 'true' },
     h('span', { class: 'mini__rail' }), h('span', { class: 'mini__bar' }), h('span', { class: 'mini__line' }));
   return h('div', { class: 'themes', role: 'radiogroup', 'aria-label': 'Appearance' },
-    [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']].map(([value, label]) =>
+    THEMES.map(([value, label]) =>
       h('button', {
         class: 'theme', type: 'button', role: 'radio', 'aria-checked': String(current === value),
         onclick: () => {
@@ -680,14 +733,9 @@ function gameEnded(run) {
   if (run.failed) go('play');
   else snackbar(run.message || `The game closed after ${duration(run.seconds)}.`);
   refreshStates();
+  if (state.page === 'achievements') refreshAchievements();
   rerender();
-  // The game's own settings panel may have written toa.ini: the pages show the file again (a change of the launcher's
-  // own still on its way keeps its value). A launcher without the command keeps what it has.
-  call('settings', {}, 5000).then((fresh) => {
-    if (!fresh?.settings) return;
-    state.settings = { ...fresh.settings, ...dirty };
-    rerender();
-  }).catch(() => {});
+  readIni().then((changed) => { if (changed) rerender(); }); // what the F1 panel wrote
 }
 
 on('gameExited', (run) => gameEnded(run));
@@ -798,6 +846,8 @@ async function start() {
   show(page);
   if (!testMode) notesAfterUpdate(init.version);
   startUpdates(init, testMode);
+  document.addEventListener('input-used', showHelp);
+  startPad();
   if (testMode) {
     await new Promise((resolve) => setTimeout(resolve, 400));
     call('ready').catch(() => {});

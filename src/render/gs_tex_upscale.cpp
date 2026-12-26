@@ -4,6 +4,8 @@
 #include "gs_tex_cache.h"
 #include "gs_tex_disc.h"
 #include "gs_tex_prebake.h"
+#include "gs_tex_world.h"
+#include "gs_tex_title.h"
 #include "tex_pace_rate.h"
 #include "native_frame_timing.h"
 #include "warp_show_link.h"
@@ -470,13 +472,172 @@ namespace toa::render
         }
     }
 
+    void worldMapFinish(const uint32_t *t, uint32_t w, uint32_t h, uint8_t wrap, uint32_t s, std::vector<uint32_t> &copy)
+    {
+        if (!w || !h || !s || copy.size() != static_cast<size_t>(w) * h * s * s)
+            return;
+        const size_t n = static_cast<size_t>(w) * h, cw = static_cast<size_t>(w) * s;
+        const auto at = [](int64_t i, uint32_t size, bool repeat) {
+            const int64_t m = static_cast<int64_t>(size);
+            return static_cast<size_t>(repeat ? ((i % m) + m) % m : std::clamp<int64_t>(i, 0, m - 1));
+        };
+        const bool ru = (wrap & kTexUpscaleWrapU) != 0u, rv = (wrap & kTexUpscaleWrapV) != 0u;
+        constexpr int R = 2;          // the colour: the mean difference over 5 x 5 texels
+        constexpr float kDetail = 0.5f; // of what is left of the difference
+        std::vector<float> d(n), low(n), rows;
+        std::vector<uint8_t> seen(n); // a texel of alpha 0 has no colour to compare
+        for (size_t i = 0; i < n; ++i)
+            seen[i] = (t[i] >> 24) != 0u;
+        // Catmull-Rom weights of the `s` places inside a texel, the four texels from `from` on.
+        std::vector<std::array<float, 4>> tap(s);
+        std::vector<int> from(s);
+        const auto cubic = [](float x) {
+            x = std::fabs(x);
+            return x < 1.0f ? (1.5f * x - 2.5f) * x * x + 1.0f : x < 2.0f ? ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f : 0.0f;
+        };
+        for (uint32_t k = 0; k < s; ++k)
+        {
+            const float c = (static_cast<float>(k) + 0.5f) / static_cast<float>(s) - 0.5f, f = std::floor(c);
+            from[k] = static_cast<int>(f) - 1;
+            for (int j = 0; j < 4; ++j)
+                tap[k][static_cast<size_t>(j)] = cubic(c - f + 1.0f - static_cast<float>(j));
+        }
+        rows.resize(cw * h);
+        for (uint32_t shift = 0; shift < 24u; shift += 8u)
+        {
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    const size_t i = static_cast<size_t>(y) * w + x;
+                    uint32_t sum = 0;
+                    for (uint32_t j = 0; j < s; ++j)
+                        for (uint32_t k = 0; k < s; ++k)
+                            sum += (copy[(static_cast<size_t>(y) * s + j) * cw + static_cast<size_t>(x) * s + k] >> shift) & 0xffu;
+                    d[i] = seen[i] ? static_cast<float>((t[i] >> shift) & 0xffu) - static_cast<float>(sum) / static_cast<float>(s * s) : 0.0f;
+                }
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                {
+                    float sum = 0.0f;
+                    uint32_t count = 0;
+                    for (int dy = -R; dy <= R; ++dy)
+                        for (int dx = -R; dx <= R; ++dx)
+                        {
+                            const size_t j = at(static_cast<int64_t>(y) + dy, h, rv) * w + at(static_cast<int64_t>(x) + dx, w, ru);
+                            sum += d[j];
+                            count += seen[j];
+                        }
+                    low[static_cast<size_t>(y) * w + x] = count ? sum / static_cast<float>(count) : 0.0f;
+                }
+            for (size_t i = 0; i < n; ++i)
+                d[i] = seen[i] ? low[i] + kDetail * (d[i] - low[i]) : low[i];
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x)
+                    for (uint32_t k = 0; k < s; ++k)
+                    {
+                        float v = 0.0f;
+                        for (int j = 0; j < 4; ++j)
+                            v += tap[k][static_cast<size_t>(j)] * d[static_cast<size_t>(y) * w + at(static_cast<int64_t>(x) + from[k] + j, w, ru)];
+                        rows[static_cast<size_t>(y) * cw + static_cast<size_t>(x) * s + k] = v;
+                    }
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t k = 0; k < s; ++k)
+                {
+                    const float *r[4];
+                    for (int j = 0; j < 4; ++j)
+                        r[j] = rows.data() + at(static_cast<int64_t>(y) + from[k] + j, h, rv) * cw;
+                    uint32_t *out = copy.data() + (static_cast<size_t>(y) * s + k) * cw;
+                    for (size_t x = 0; x < cw; ++x)
+                    {
+                        const float v = tap[k][0] * r[0][x] + tap[k][1] * r[1][x] + tap[k][2] * r[2][x] + tap[k][3] * r[3][x];
+                        const float c = std::clamp(static_cast<float>((out[x] >> shift) & 0xffu) + v, 0.0f, 255.0f);
+                        out[x] = (out[x] & ~(0xffu << shift)) | (static_cast<uint32_t>(c + 0.5f) << shift);
+                    }
+                }
+        }
+    }
+
+    void worldMapStrong(const uint32_t *t, uint32_t w, uint32_t h, uint8_t wrap, uint32_t s, std::vector<uint32_t> &copy)
+    {
+        if (!w || !h || !s || copy.size() != static_cast<size_t>(w) * h * s * s)
+            return;
+        const auto at = [](int64_t i, uint32_t size, bool repeat) {
+            const int64_t m = static_cast<int64_t>(size);
+            return static_cast<size_t>(repeat ? ((i % m) + m) % m : std::clamp<int64_t>(i, 0, m - 1));
+        };
+        const bool ru = (wrap & kTexUpscaleWrapU) != 0u, rv = (wrap & kTexUpscaleWrapV) != 0u;
+        constexpr int R = 2;
+        const size_t cw = static_cast<size_t>(w) * s;
+        // The detail of the brightness alone, the same for red, green and blue (each channel's own would turn the 16-colour textures'
+        // dither into coloured specks), and none on average, so the texture keeps its colour.
+        std::vector<float> light(static_cast<size_t>(w) * h), d(light.size());
+        for (size_t i = 0; i < light.size(); ++i)
+            light[i] = 0.299f * static_cast<float>(t[i] & 0xffu) + 0.587f * static_cast<float>((t[i] >> 8) & 0xffu) + 0.114f * static_cast<float>((t[i] >> 16) & 0xffu);
+        double all = 0.0;
+        size_t seen = 0;
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                const size_t own = static_cast<size_t>(y) * w + x;
+                if (!(t[own] >> 24)) // a texel of alpha 0 has no colour
+                    continue;
+                float sum = 0.0f;
+                uint32_t count = 0;
+                for (int dy = -R; dy <= R; ++dy)
+                    for (int dx = -R; dx <= R; ++dx)
+                    {
+                        const size_t i = at(static_cast<int64_t>(y) + dy, h, rv) * w + at(static_cast<int64_t>(x) + dx, w, ru);
+                        if (t[i] >> 24)
+                        {
+                            sum += light[i];
+                            ++count;
+                        }
+                    }
+                const float v = light[own] - sum / static_cast<float>(count), e = v / kWorldStrongLimit;
+                d[own] = kWorldStrong * v / (1.0f + e * e);
+                all += d[own];
+                ++seen;
+            }
+        const float mean = seen ? static_cast<float>(all / static_cast<double>(seen)) : 0.0f;
+        for (size_t i = 0; i < d.size(); ++i)
+            if (t[i] >> 24)
+                d[i] -= mean;
+        for (uint32_t shift = 0; shift < 24u; shift += 8u)
+        {
+            for (uint32_t y = 0; y < h * s; ++y)
+            {
+                const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(s) - 0.5f, y0 = std::floor(fy), ay = fy - y0;
+                const float *r0 = d.data() + at(static_cast<int64_t>(y0), h, rv) * w, *r1 = d.data() + at(static_cast<int64_t>(y0) + 1, h, rv) * w;
+                for (uint32_t x = 0; x < cw; ++x)
+                {
+                    const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(s) - 0.5f, x0 = std::floor(fx), ax = fx - x0;
+                    const size_t a = at(static_cast<int64_t>(x0), w, ru), b = at(static_cast<int64_t>(x0) + 1, w, ru);
+                    const float v = (r0[a] * (1.0f - ax) + r0[b] * ax) * (1.0f - ay) + (r1[a] * (1.0f - ax) + r1[b] * ax) * ay;
+                    uint32_t &c = copy[static_cast<size_t>(y) * cw + x];
+                    const float q = std::clamp(static_cast<float>((c >> shift) & 0xffu) + v, 0.0f, 255.0f);
+                    c = (c & ~(0xffu << shift)) | (static_cast<uint32_t>(q + 0.5f) << shift);
+                }
+            }
+        }
+    }
+
+    void worldMapCopy(const uint32_t *x4, const uint32_t *texels, uint32_t width, uint32_t height, uint8_t wrap, uint32_t scale, std::vector<uint32_t> &copy, bool strong)
+    {
+        texDownscaleArea(x4, width, height, scale, copy);
+        worldMapFinish(texels, width, height, wrap, scale, copy);
+        if (strong)
+            worldMapStrong(texels, width, height, wrap, scale, copy);
+    }
+
     TexUpscaler::TexUpscaler(TexUpscaleMode mode, size_t hostBudget, uint32_t aiScale)
-        : m_mode(mode), m_hostBudget(hostBudget), m_aiScale(std::clamp(aiScale, 2u, 4u))
+        : m_mode(mode), m_hostBudget(hostBudget), m_aiScale(std::clamp(aiScale, 2u, 4u)), m_world(mode == TexUpscaleMode::Esrgan && worldMapOn()), m_title(mode == TexUpscaleMode::Esrgan && titleTexOn())
     {
         // PS2X_NATIVE_ESRGAN_STANDIN=1 (tests on a software device, where the network takes minutes a texture): xbrz2 twice
         // in the network's place; everything around it (queue, store, scale, hand-over) is the same.
         const char *standIn = std::getenv("PS2X_NATIVE_ESRGAN_STANDIN");
         m_standIn = mode == TexUpscaleMode::Esrgan && standIn && *standIn == '1';
+        if (mode == TexUpscaleMode::Esrgan)
+            std::fprintf(stderr, "[tex-upscale] world map ground through the network: %s (PS2X_NATIVE_WORLD_ESRGAN)\n", m_world ? "on" : "off");
         m_ms.reserve(kMsKept);
         m_thread = std::thread([this] { run(); });
         // The in-game bake: the network thread from the start (it makes the network once), the feeder beside it.
@@ -536,11 +697,17 @@ namespace toa::render
         if (m_mode == TexUpscaleMode::Esrgan)
             std::fprintf(stderr, "[tex-upscale] esrgan class: %llu jobs, %llu kept on xbrz2 by a texel rule, network copies %llu from memory, "
                                  "%llu from disk, %llu from the network (late), %llu failed, %llu cut by the game's end, %llu dropped (queue full, most waiting %zu), "
-                                 "scale %u\n",
+                                 "scale %u; %llu requests joined a waiting texture\n",
                          static_cast<unsigned long long>(m_esrJobs), static_cast<unsigned long long>(m_esrRuled),
                          static_cast<unsigned long long>(m_esrMemory), static_cast<unsigned long long>(m_esrDisk),
                          static_cast<unsigned long long>(m_esrNet), static_cast<unsigned long long>(m_esrFailed), static_cast<unsigned long long>(m_esrCut),
-                         static_cast<unsigned long long>(m_esrDropped), m_esrQueueMax, m_aiScale);
+                         static_cast<unsigned long long>(m_esrDropped), m_esrQueueMax, m_aiScale, static_cast<unsigned long long>(m_esrJoined));
+        if (m_title)
+            std::fprintf(stderr, "[tex-upscale] title screen: network copies %llu from memory or disk, %llu made while playing\n", static_cast<unsigned long long>(m_titleCache),
+                         static_cast<unsigned long long>(m_titleMade));
+        if (m_world)
+            std::fprintf(stderr, "[tex-upscale] world map ground: network copies %llu from memory, %llu from disk, %llu from the network (late)\n",
+                         static_cast<unsigned long long>(m_worldMemory), static_cast<unsigned long long>(m_worldDisk), static_cast<unsigned long long>(m_worldNet));
         if (m_mode == TexUpscaleMode::Esrgan)
             std::fprintf(stderr, "[tex-upscale] esrgan scene textures: %llu got the network's copy after %.1f s on average (longest %.1f), %llu still without it at the end (oldest %.1f s)\n",
                          static_cast<unsigned long long>(m_waitDone), m_waitDone ? m_waitSum / static_cast<double>(m_waitDone) : 0.0, m_waitMax,
@@ -602,11 +769,14 @@ namespace toa::render
                 break;
             }
         for (auto it = m_aiJobs.begin(); it != m_aiJobs.end(); ++it)
-            if (it->tag == tag)
+            if (std::erase_if(it->to, [&](const AiTarget &to) { return to.tag == tag; }) != 0u)
             {
-                m_aiBytes -= it->texels.size() * sizeof(uint32_t);
-                m_aiJobs.erase(it);
-                texPaceRuntimeJobs(m_aiJobs.size());
+                if (it->to.empty()) // nobody else waits for this texture
+                {
+                    m_aiBytes -= it->texels.size() * sizeof(uint32_t);
+                    m_aiJobs.erase(it);
+                    texPaceRuntimeJobs(m_aiJobs.size());
+                }
                 break;
             }
     }
@@ -788,7 +958,7 @@ namespace toa::render
             std::string why;
             try
             {
-                m_net = EsrganNet::create(path, why);
+                m_net = EsrganNet::create(path, why, m_world || m_title ? kEsrganBorderTile : kEsrganTile);
             }
             catch (const std::exception &e)
             {
@@ -826,6 +996,31 @@ namespace toa::render
             }
         });
         return m_disk.get();
+    }
+
+    std::shared_ptr<const std::vector<uint32_t>> TexUpscaler::fromCaches(uint64_t hash, uint32_t width, uint32_t height, const std::vector<uint32_t> &texels,
+                                                                         bool &fromDisk)
+    {
+        fromDisk = false;
+        const CacheKey key{hash, width, height, static_cast<uint8_t>(0x10u | (m_aiScale << 5u))};
+        if (std::shared_ptr<const std::vector<uint32_t>> held = cached(key))
+            return held;
+        TexDiskCache *d = disk();
+        if (!d)
+            return nullptr;
+        auto read = std::make_shared<std::vector<uint32_t>>();
+        const auto l0 = std::chrono::steady_clock::now();
+        const bool loaded = d->load(hash, width, height, m_aiScale, texels.data(), *read);
+        {
+            const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - l0).count());
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_diskUs += us; m_diskMaxUs = std::max(m_diskMaxUs, us); ++m_diskN;
+        }
+        if (!loaded || read->size() != static_cast<size_t>(width) * height * m_aiScale * m_aiScale)
+            return nullptr;
+        keep(key, read);
+        fromDisk = true;
+        return read;
     }
 
     std::string texDiskCacheVersion()
@@ -909,6 +1104,12 @@ namespace toa::render
                 m_count = std::min<size_t>(m_count + 1u, m_recent.size());
                 ++m_presents;
                 gpuWindowLocked();
+                if (m_calmRule && m_byGpu && !texPaceLateHolds(m_shareKnown, std::max(m_share, m_shareBefore))) // net-hold-1223
+                {
+                    m_calmLate += late ? 1u : 0u;
+                    late = false;
+                    m_hold = 0u;
+                }
                 // Every late present holds (main's rule); the ones with no slice of ours since the previous present or the
                 // one before are counted for the report.
                 if (late && !(m_sliceAt && m_presents - m_sliceAt <= 1u))
@@ -1033,6 +1234,10 @@ namespace toa::render
                                          "%llu bake textures gave way to a runtime texture\n", static_cast<unsigned long long>(m_windows),
                                  m_windows ? 100.0 * m_shareSum / static_cast<double>(m_windows) : 0.0, 100.0 * m_share, static_cast<unsigned long long>(m_zeroPresents),
                                  static_cast<unsigned long long>(m_presents), static_cast<unsigned long long>(m_gaveWay));
+                if (m_byGpu && m_presents)
+                    std::fprintf(stderr, "[tex-upscale] esrgan late pictures: %llu held the network, %llu did not (the game used under %.0f %% of the card%s)\n",
+                                 static_cast<unsigned long long>(m_lateHolds), static_cast<unsigned long long>(m_calmLate), 100.0 * kTexPaceCalm,
+                                 m_calmRule ? "" : "; off: PS2X_NATIVE_TEX_PACE_CALM=0");
                 if (m_slices)
                     std::fprintf(stderr, "[tex-upscale] esrgan paced runner: %.2f ms a frame, %llu paced slices, %.0f ms spent, %llu late-present holds (%llu late presents without a slice of ours), %llu gave way to an item picture, %llu of %llu presents held (last interval p50 %.1f ms)\n",
                                  m_paceN ? m_paceSum / static_cast<double>(m_paceN) : m_cap, static_cast<unsigned long long>(m_slices), m_spentMs, static_cast<unsigned long long>(m_lateHolds),
@@ -1120,6 +1325,8 @@ namespace toa::render
                 }
                 m_cap = m_fixed < 0.0 ? kTexPaceRateMin : m_fixed;
                 m_byGpu = texPaceByGpu();
+                const char *calm = std::getenv("PS2X_NATIVE_TEX_PACE_CALM");
+                m_calmRule = !(calm && *calm == '0');
             }
             std::mutex m_mutex;
             std::condition_variable m_wake;
@@ -1132,6 +1339,8 @@ namespace toa::render
             std::atomic<bool> m_urgentAsk{false};
             // texbudget-1222
             bool m_byGpu = false; // constant after the constructor
+            bool m_calmRule = true; // net-hold-1223, constant after the constructor
+            uint64_t m_calmLate = 0;
             bool m_bakeAsks = false, m_winOpen = false, m_shareKnown = false;
             double m_share = 0.0, m_shareBefore = 0.0, m_shareSum = 0.0; // the last window's, the one's before it
             std::chrono::steady_clock::time_point m_winAt{};
@@ -1205,7 +1414,7 @@ namespace toa::render
 
     double texUpscalePaceMs() { return TexPace::get().cap(); }
 
-    bool TexUpscaler::aiScaled(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out, float &ms)
+    bool TexUpscaler::aiScaled(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out, float &ms, const EsrganBorder *border, bool strong)
     {
         // Network thread: the 4x picture (the network, or the stand-in), then the store's scale.
         const auto t0 = std::chrono::steady_clock::now();
@@ -1216,8 +1425,9 @@ namespace toa::render
         if (m_standIn)
         {
             std::vector<uint32_t> x2;
-            texUpscale2x(TexUpscaleMode::Xbrz2, texels, width, height, 0u, x2);
-            texUpscale2x(TexUpscaleMode::Xbrz2, x2.data(), 2u * width, 2u * height, 0u, x4);
+            const uint8_t wrap = border ? border->wrap : uint8_t{0};
+            texUpscale2x(TexUpscaleMode::Xbrz2, texels, width, height, wrap, x2);
+            texUpscale2x(TexUpscaleMode::Xbrz2, x2.data(), 2u * width, 2u * height, wrap, x4);
             ok = true;
         }
         else if (EsrganNet *ai = net())
@@ -1252,7 +1462,7 @@ namespace toa::render
             for (;;)
             {
                 yielded = false;
-                ok = ai->scale4x(texels, width, height, x4, between, paced ? &pace : nullptr);
+                ok = ai->scale4x(texels, width, height, x4, between, paced ? &pace : nullptr, border);
                 if (ok || !yielded || m_stopping.load(std::memory_order_relaxed))
                     break;
                 between(); // the item picture (or the runtime textures), then this texture again
@@ -1264,7 +1474,10 @@ namespace toa::render
         }
         if (!ok)
             return false;
-        texDownscaleArea(x4.data(), width, height, m_aiScale, out);
+        if (border)
+            worldMapCopy(x4.data(), texels, width, height, border->wrap, m_aiScale, out, strong);
+        else
+            texDownscaleArea(x4.data(), width, height, m_aiScale, out);
         ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (m_netMs.size() < 65536u)
             m_netMs.push_back(ms);
@@ -1428,7 +1641,8 @@ namespace toa::render
                 float ms = 0;
                 try
                 {
-                    fresh = aiScaled(job.texels.data(), job.width, job.height, *scaled, ms);
+                    const EsrganBorder border{job.to.front().wrap};
+                    fresh = aiScaled(job.texels.data(), job.width, job.height, *scaled, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && !titleLogo(texContentHash(job.texels))));
                 }
                 catch (const std::exception &)
                 {
@@ -1451,22 +1665,27 @@ namespace toa::render
             m_aiBusy = false;
             if (result.texels)
             {
-                ++m_esrNet;
+                ++(job.title ? m_titleMade : job.world ? m_worldNet : m_esrNet);
+                result.known = job.title ? 2u : 0u;
+                result.library = job.title && !titleLogo(texContentHash(job.texels));
                 const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - job.asked).count();
                 m_waitSum += waited;
                 m_waitMax = std::max(m_waitMax, waited);
                 ++m_waitDone;
-                result.key = std::move(job.key);
-                result.tag = job.tag;
-                result.version = job.version;
                 result.width = job.width;
                 result.height = job.height;
-                result.wrap = job.wrap;
                 result.scale = static_cast<uint8_t>(m_aiScale);
                 result.ai = true;
                 result.upgrade = true;
                 const std::shared_ptr<const std::vector<uint32_t>> stored = fresh ? result.texels : nullptr;
-                m_results.push_back(std::move(result));
+                for (AiTarget &to : job.to)
+                {
+                    result.key = std::move(to.key);
+                    result.tag = to.tag;
+                    result.version = to.version;
+                    result.wrap = to.wrap;
+                    m_results.push_back(result);
+                }
                 m_ready.store(static_cast<uint32_t>(m_results.size()), std::memory_order_release);
                 if (stored)
                 {
@@ -1520,7 +1739,8 @@ namespace toa::render
         m_inBake = true;
         try
         {
-            ok = aiScaled(job.texels.data(), job.width, job.height, out, ms);
+            const EsrganBorder border{kWorldMapDiscWrap};
+            ok = aiScaled(job.texels.data(), job.width, job.height, out, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && !titleLogo(texContentHash(job.texels))));
         }
         catch (const std::exception &)
         {
@@ -1561,22 +1781,32 @@ namespace toa::render
         TexDiskCache *d = disk();
         if (!d)
             return;
-        const uint64_t cap = d->cap(), tier2Cap = cap / 100u * kPrebakeTier2Percent;
+        const uint64_t cap = d->cap(), tier2Cap = cap / 100u * kPrebakeTier2Percent, pinnedLimit = prebakePinnedLimit(*d, m_aiScale, m_world);
         std::unordered_set<uint64_t> seen;
         std::string error;
-        for (int tier = 1; tier <= 2; ++tier)
+        // The world map's ground first (step 0, its archive for these textures alone; nothing to look for once all are on disk), then the tiers without it.
+        const auto titleThere = [&](const WorldMapTexture &t) { return d->has(titleKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale); };
+        const auto *const library = std::begin(kTitleTextures) + kTitleLogos;
+        const bool titleLeft = m_title && (std::none_of(std::begin(kTitleTextures), library, titleThere) || !std::all_of(library, std::end(kTitleTextures), titleThere));
+        const bool worldLeft = titleLeft || (m_world && std::any_of(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), [&](const WorldMapTexture &t) {
+            return !d->has(worldMapKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale);
+        }));
+        for (int step = worldLeft ? 0 : 1; step <= 2; ++step)
         {
+            const int tier = std::max(step, 1);
             bool stop = false, full = false;
-            const bool walked = forEachDiscTexture(m_bakeSource, prebakeTierCvms(tier), [&](DiscTexture &&t) {
+            const bool walked = forEachDiscTexture(m_bakeSource, step ? prebakeTierCvms(tier) : prebakeFirstFiles(m_title, m_world), [&](DiscTexture &&t) {
                 if (m_stopping)
                 {
                     stop = true;
                     return false;
                 }
                 const uint32_t w = 1u << t.tw, h = 1u << t.th;
-                if (!prebakeInScope(t, w, h))
+                uint64_t hash = 0;
+                bool world = false;
+                bool title = false;
+                if (!prebakeKey(t, w, h, m_world, hash, world, m_title, &title) || (world || title) != (step == 0))
                     return true;
-                const uint64_t hash = texContentHash(t.texels);
                 if (!seen.insert(hash ^ (static_cast<uint64_t>(w) << 40u) ^ (static_cast<uint64_t>(h) << 20u)).second)
                     return true;
                 if (d->has(hash, w, h, m_aiScale)) // made while playing counts too: no second run for a pinned copy
@@ -1586,7 +1816,7 @@ namespace toa::render
                 }
                 const uint64_t bytes = static_cast<uint64_t>(w) * h * (m_aiScale * m_aiScale + 1u) * 4u + 64u;
                 const TexDiskCacheStats st = d->stats();
-                if (tier == 1 ? st.pinnedBytes + bytes > d->pinnedCap() : st.bytes + bytes > tier2Cap)
+                if (tier == 1 ? st.pinnedBytes + bytes > pinnedLimit : st.bytes + bytes > tier2Cap)
                 {
                     full = true;
                     return false;
@@ -1596,6 +1826,8 @@ namespace toa::render
                 job.width = w;
                 job.height = h;
                 job.tier = tier;
+                job.world = world;
+                job.title = title;
                 job.tag = prebakeTag(t.cvm);
                 job.texels = std::move(t.texels);
                 std::unique_lock<std::mutex> lock(m_mutex);
@@ -1638,8 +1870,10 @@ namespace toa::render
         bool hit = false;
         float ms = 0.0f;
         bool storeAfter = false; // a new network picture: kept on disk once the result is handed over
-        bool queueAi = false;    // esrgan's class, a miss: xbrz2 now, the network copy later
-        uint64_t hash = 0;
+        bool queueAi = false;    // esrgan's class or the world map's ground, a miss: xbrz2 now, the network copy later
+        bool title = false;      // one of gs_tex_title.h
+        bool world = false;      // a texture of gs_tex_world.h: its own network copy, whatever the class rules say
+        uint64_t hash = 0, aiHash = 0; // aiHash: the key of the network copy it is queued for
         try
         {
             size_t at = 0;
@@ -1666,30 +1900,52 @@ namespace toa::render
                     m_esrRuled += wantClass ? 0u : 1u;
                 }
                 hash = contentHash(decoded);
-                const CacheKey aiKey{hash, job.width, job.height, static_cast<uint8_t>(0x10u | (m_aiScale << 5u))};
-                if (wantAi || wantClass) // a texture the network made before: memory, then the disk cache, before the network is asked
+                aiHash = hash;
+                if (job.known)
                 {
-                    result.texels = cached(aiKey);
-                    bool fromDisk = false;
-                    if (!result.texels)
-                        if (TexDiskCache *d = disk())
+                    title = m_title && titleTexture(hash, job.width, job.height);
+                    result.known = title ? 3u : 1u;
+                    result.library = title && !titleLogo(hash);
+                    if (title)
+                    {
+                        aiHash = titleKey(hash, job.wrap);
+                        bool fromDisk = false;
+                        result.texels = fromCaches(aiHash, job.width, job.height, decoded, fromDisk);
+                        hit = result.texels != nullptr;
+                        queueAi = !hit;
+                        if (hit)
                         {
-                            auto read = std::make_shared<std::vector<uint32_t>>();
-                            const auto l0 = std::chrono::steady_clock::now();
-                            const bool loaded = d->load(hash, job.width, job.height, m_aiScale, decoded.data(), *read);
-                            {
-                                const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - l0).count());
-                                std::lock_guard<std::mutex> lock(m_mutex);
-                                m_diskUs += us; m_diskMaxUs = std::max(m_diskMaxUs, us); ++m_diskN;
-                            }
-                            if (loaded &&
-                                read->size() == static_cast<size_t>(job.width) * job.height * m_aiScale * m_aiScale)
-                            {
-                                result.texels = read;
-                                keep(aiKey, result.texels);
-                                fromDisk = true;
-                            }
+                            result.known = 2u;
+                            result.scale = static_cast<uint8_t>(m_aiScale);
+                            result.ai = true;
+                            std::lock_guard<std::mutex> lock(m_mutex);
+                            ++m_titleCache;
                         }
+                    }
+                }
+                else
+                {
+                world = m_world && !wantAi && worldMapTexture(hash, job.width, job.height);
+                if (world)
+                {
+                    aiHash = worldMapKey(hash, job.wrap);
+                    bool fromDisk = false;
+                    result.texels = fromCaches(aiHash, job.width, job.height, decoded, fromDisk);
+                    hit = result.texels != nullptr;
+                    queueAi = !hit;
+                    if (hit)
+                    {
+                        result.scale = static_cast<uint8_t>(m_aiScale);
+                        result.ai = true;
+                        std::lock_guard<std::mutex> lock(m_mutex);
+                        ++(fromDisk ? m_worldDisk : m_worldMemory);
+                    }
+                }
+                const CacheKey aiKey{hash, job.width, job.height, static_cast<uint8_t>(0x10u | (m_aiScale << 5u))};
+                if ((wantAi || wantClass) && !result.texels) // a texture the network made before: memory, then the disk cache, before the network is asked
+                {
+                    bool fromDisk = false;
+                    result.texels = fromCaches(hash, job.width, job.height, decoded, fromDisk);
                     if (result.texels)
                     {
                         hit = true;
@@ -1734,12 +1990,14 @@ namespace toa::render
                         keep(key, result.texels);
                     }
                 }
+                }
             }
         }
         catch (const std::exception &)
         {
             result.texels = nullptr; // not scaled: the renderer keeps the 1x texture
             queueAi = false;
+            result.known = job.known ? 1u : 0u;
         }
         std::vector<uint64_t> jobKey = queueAi ? job.key : std::vector<uint64_t>{};
         result.key = std::move(job.key);
@@ -1748,7 +2006,7 @@ namespace toa::render
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             if (!result.texels)
-                ++m_failed;
+                m_failed += job.known ? 0u : 1u;
             else if (hit)
                 ++m_cacheHits;
             else
@@ -1764,7 +2022,18 @@ namespace toa::render
             }
             m_results.push_back(std::move(result));
             m_ready.store(static_cast<uint32_t>(m_results.size()), std::memory_order_release);
-            if (queueAi)
+            const auto waiting = queueAi ? std::find_if(m_aiJobs.begin(), m_aiJobs.end(), [&](const AiJob &j) {
+                return j.hash == aiHash && j.width == job.width && j.height == job.height && j.texels == decoded;
+            }) : m_aiJobs.end();
+            if (waiting != m_aiJobs.end())
+            {
+                std::erase_if(waiting->to, [&](const AiTarget &to) { return to.key == jobKey; }); // the same slot, filled again
+                if (waiting->to.size() >= kMaxAiTargets)
+                    waiting->to.erase(waiting->to.begin());
+                waiting->to.push_back({std::move(jobKey), job.tag, job.version, job.wrap});
+                ++m_esrJoined;
+            }
+            else if (queueAi)
             {
                 const size_t bytes = decoded.size() * sizeof(uint32_t);
                 if (m_aiJobs.size() >= kMaxAiJobs || m_aiBytes + bytes > kMaxAiBytes)
@@ -1772,13 +2041,12 @@ namespace toa::render
                 else
                 {
                     AiJob ai;
-                    ai.key = std::move(jobKey);
-                    ai.tag = job.tag;
-                    ai.version = job.version;
-                    ai.hash = hash;
+                    ai.to.push_back({std::move(jobKey), job.tag, job.version, job.wrap});
+                    ai.hash = aiHash;
+                    ai.world = world;
+                    ai.title = title;
                     ai.width = job.width;
                     ai.height = job.height;
-                    ai.wrap = job.wrap;
                     ai.texels = decoded;
                     ai.asked = std::chrono::steady_clock::now();
                     m_aiJobs.push_back(std::move(ai));

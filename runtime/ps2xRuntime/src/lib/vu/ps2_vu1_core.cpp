@@ -21,6 +21,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 #include <ps2_log.h>
@@ -322,6 +324,20 @@ namespace
         return enabled;
     }
 
+    // PS2X_VU1_VARIANT_FAR=0: a variant takes its code from the closest images only (matchVu1Variant).
+    bool vu1VariantFarEnabled()
+    {
+        static const bool enabled = []
+        {
+            const char *value = std::getenv("PS2X_VU1_VARIANT_FAR");
+            const bool off = value && std::strcmp(value, "0") == 0;
+            if (off)
+                std::fprintf(stderr, "[vu1] variants from the closest images only (PS2X_VU1_VARIANT_FAR=0)\n");
+            return !off;
+        }();
+        return enabled;
+    }
+
     // The game composes its VU1 code memory from several uploads: a renderer's program, and after its end whatever an
     // earlier one left there (the field renderer ends at 0x2AB8, the character renderer at 0x3968). Such an image hashes
     // differently from every captured one though it runs the same code. It runs as compiled images instead, block by
@@ -351,16 +367,13 @@ namespace
         }
         std::stable_sort(closest.begin(), closest.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
         std::vector<uint32_t> before(pairs + 1u, 0u); // pairs that differ before each index
-        for (const auto &[differing, map] : closest)
+        const auto addCandidate = [&](uint32_t differing, const Vu1CompiledRegistry::ImageMap *map, VU1InterpreterAccess::CompiledProgram program)
         {
-            const auto program = registry.programs.find(map->hash);
-            if (program == registry.programs.end() || entry.candidates.size() == kMaxCandidates)
-                continue;
             for (uint32_t index = 0; index < pairs; ++index)
                 before[index + 1u] = before[index] + (code[index] != map->pairs[index] ? 1u : 0u);
             Vu1Candidate candidate;
             candidate.hash = map->hash;
-            candidate.program = program->second;
+            candidate.program = program;
             const auto plain = registry.programs.find(map->hash ^ kNoNativeTag);
             candidate.noNative = plain == registry.programs.end() ? nullptr : plain->second;
             if (candidate.noNative && !vu1NativeEnabled())
@@ -375,7 +388,11 @@ namespace
             if (entry.candidates.empty())
                 entry.differing = differing;
             entry.candidates.push_back(std::move(candidate));
-        }
+        };
+        size_t next = 0;
+        for (; next < closest.size() && entry.candidates.size() < kMaxCandidates; ++next)
+            if (const auto program = registry.programs.find(closest[next].second->hash); program != registry.programs.end())
+                addCandidate(closest[next].first, closest[next].second, program->second);
         if (entry.candidates.empty())
             return false;
         entry.choice.assign(pairs, kNoCandidate);
@@ -384,6 +401,50 @@ namespace
                 if (entry.candidates[c].interpret[index] == 0u)
                 {
                     entry.choice[index] = static_cast<uint8_t>(c);
+                    break;
+                }
+        // Code none of the closest images holds, from the others: with many compiled images around one program, the
+        // image that holds the rest of the code can be far down the list (a fight's skinned program with another start
+        // of the code memory ran 98 pairs in the interpreter, a third of the VU thread's time there).
+        constexpr size_t kMaxFarCandidates = 64u;
+        std::vector<uint32_t> missing;
+        if (vu1VariantFarEnabled())
+            for (uint32_t index = 0; index < pairs; ++index)
+                if (entry.choice[index] == kNoCandidate && code[index] != 0u)
+                    missing.push_back(index);
+        const auto holds = [&](const Vu1CompiledRegistry::ImageMap &map, uint32_t index)
+        {
+            if (index >= map.entries || code[index] != map.pairs[index])
+                return false;
+            const uint32_t first = std::min<uint32_t>(map.extents[2u * index], pairs - 1u);
+            const uint32_t last = std::min<uint32_t>(map.extents[2u * index + 1u], pairs - 1u);
+            return std::equal(code.begin() + first, code.begin() + last + 1u, map.pairs + first);
+        };
+        for (; next < closest.size() && !missing.empty() && entry.candidates.size() < kMaxFarCandidates; ++next)
+        {
+            const Vu1CompiledRegistry::ImageMap *map = closest[next].second;
+            const auto program = registry.programs.find(map->hash);
+            if (program == registry.programs.end() ||
+                std::none_of(missing.begin(), missing.end(), [&](uint32_t index) { return holds(*map, index); }))
+                continue;
+            addCandidate(closest[next].first, map, program->second);
+            const std::vector<uint8_t> &interpret = entry.candidates.back().interpret;
+            std::erase_if(missing, [&](uint32_t index)
+            {
+                if (interpret[index] != 0u)
+                    return false;
+                entry.choice[index] = static_cast<uint8_t>(entry.candidates.size() - 1u);
+                return true;
+            });
+        }
+        // The limit again: a compiled image past it holds code that now runs in the interpreter. Said once, so that it cannot hide.
+        static std::atomic<bool> said{false};
+        if (vu1VariantFarEnabled() && entry.candidates.size() >= kMaxFarCandidates && !said.load(std::memory_order_relaxed))
+            for (; next < closest.size(); ++next)
+                if (std::any_of(missing.begin(), missing.end(), [&](uint32_t index) { return holds(*closest[next].second, index); }))
+                {
+                    if (!said.exchange(true))
+                        std::fprintf(stderr, "[vu1] a VU1 image needs more than %zu compiled images: some of its code runs in the interpreter (slow)\n", kMaxFarCandidates);
                     break;
                 }
         entry.program = entry.candidates[0].program;
@@ -473,6 +534,7 @@ namespace
                 if (matchVu1Variant(registry, vuCode, codeSize, *verify, hash))
                     entry->verify = std::move(verify);
             }
+            const auto searchFrom = std::chrono::steady_clock::now();
             if (!entry->program && matchVu1Variant(registry, vuCode, codeSize, *entry))
             {
                 static uint32_t reported = 0u;
@@ -483,6 +545,7 @@ namespace
                     for (const uint8_t pick : entry->choice)
                         if (pick != kNoCandidate)
                             ++uses[pick];
+                    const double searchMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - searchFrom).count();
                     std::string text;
                     for (size_t c = 0; c < entry->candidates.size(); ++c)
                         if (uses[c] != 0u)
@@ -492,8 +555,8 @@ namespace
                                           uses[c]);
                             text += item;
                         }
-                    std::fprintf(stderr, "[vu1] image %016llx runs as%s; %u pairs differ from the closest\n",
-                                 static_cast<unsigned long long>(hash), text.c_str(), entry->differing);
+                    std::fprintf(stderr, "[vu1] image %016llx runs as%s; %u pairs differ from the closest (found in %.1f ms)\n",
+                                 static_cast<unsigned long long>(hash), text.c_str(), entry->differing, searchMs);
                 }
             }
         }
@@ -2329,6 +2392,37 @@ void registerVu1CompiledProgram(uint64_t imageHash, VU1InterpreterAccess::Compil
 void registerVu1ImageMap(uint64_t imageHash, const uint64_t *pairs, const uint16_t *extents, uint32_t entries)
 {
     vu1CompiledRegistry().maps.push_back({imageHash, pairs, extents, entries});
+}
+
+// Reads the image maps' pages (13 MB of the program file) once beside the game, called after their registration: the first
+// search of matchVu1Variant touches all of them and took up to 16 ms of the VU thread in one go, the later ones about one.
+void warmVu1ImageMaps()
+{
+    if (!vu1VariantsEnabled())
+        return;
+    try
+    {
+        std::thread([maps = vu1CompiledRegistry().maps]
+        {
+            const auto read = [](const void *data, size_t size)
+            {
+                const volatile uint8_t *bytes = static_cast<const uint8_t *>(data);
+                for (size_t at = 0; at < size; at += 4096u)
+                    (void)bytes[at];
+                if (size != 0u)
+                    (void)bytes[size - 1u];
+            };
+            for (const Vu1CompiledRegistry::ImageMap &map : maps)
+            {
+                read(map.pairs, VU1InterpreterAccess::kFastCodeSize);
+                read(map.extents, size_t{map.entries} * 2u * sizeof(uint16_t));
+            }
+        }).detach(); // reads constant data only
+    }
+    catch (const std::system_error &)
+    {
+        // No thread: the first search is slow, as before.
+    }
 }
 
 void saveVuState(VU1Interpreter &vu, ps2x::state::Writer &out)

@@ -33,12 +33,24 @@ namespace toa::render
         std::function<void(double)> spent;
     };
 
+    // A run of a texture that repeats (the world map's ground, gs_tex_world.h). Bit 0 / 1 of `wrap`: it repeats in U / V, the
+    // network then sees kEsrganHalo texels of its other side there instead of nothing, so the copy repeats without a seam. A
+    // texture with one alpha everywhere keeps that alpha (no second pass). In tiles of kEsrganBorderTile, so a side of 128 is
+    // one run with its border.
+    constexpr uint32_t kEsrganBorderTile = kEsrganTile + 2u * kEsrganHalo;
+    struct EsrganBorder
+    {
+        uint8_t wrap = 0;
+    };
+
     class EsrganNet
     {
     public:
         // Reads and checks the weights at `path`, makes the Vulkan device and uploads them. False with `why`: the mode
         // scales as xbrz2 instead (one log line, by the caller).
-        static std::unique_ptr<EsrganNet> create(const std::string &path, std::string &why);
+        // `tile`: the largest run its buffers hold (kEsrganBorderTile when scale4x is called with a border; without the memory for
+        // that, kEsrganTile, and such a texture goes in more runs).
+        static std::unique_ptr<EsrganNet> create(const std::string &path, std::string &why, uint32_t tile = kEsrganTile);
         ~EsrganNet();
         EsrganNet(const EsrganNet &) = delete;
         EsrganNet &operator=(const EsrganNet &) = delete;
@@ -51,7 +63,7 @@ namespace toa::render
         // own border), so the result equals one run. `between` (may be empty) runs after each tile's pass (the caller's
         // chance to serve something more urgent on this thread).
         bool scale4x(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out,
-                     const std::function<void()> &between = {}, const EsrganPace *pace = nullptr);
+                     const std::function<void()> &between = {}, const EsrganPace *pace = nullptr, const EsrganBorder *border = nullptr);
         // The last scale4x stopped because its pace said so (not a failure).
         bool paceStopped() const;
         const std::string &device() const;

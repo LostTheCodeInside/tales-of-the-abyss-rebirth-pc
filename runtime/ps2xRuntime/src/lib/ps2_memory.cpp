@@ -2421,6 +2421,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     const bool isVifChannel =
                         channelBase == 0x10009000u || channelBase == 0x10008000u;
                     const bool transferTagData = isVifChannel && (chcr & 0x40u) != 0u;
+                    const bool scanAhead = channelBase == 0x10009000u && ps2x::asyncvif::scanAheadBegin(*this);
 
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
@@ -2535,6 +2536,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         if (hasPayload)
                             appendData(dataAddr, tagQwc);
+                        if (scanAhead)
+                            ps2x::asyncvif::scanAhead(chainBuf.data(), static_cast<uint32_t>(chainBuf.size()));
                         if (irq && tieEnabled)
                             endChain = true;
                         if (endChain)

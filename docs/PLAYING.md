@@ -7,8 +7,11 @@ display, game and sound settings, keyboard and gamepad controls, and backups of 
 It needs the Microsoft Edge WebView2 Runtime (part of Windows 11). `toa_launcher.exe --play` starts the game at
 once. `toa.exe` alone reads the same `toa.ini`.
 
+It can be used with a gamepad: D-pad or left stick to move, A (cross) to choose, B (circle) to go back, LB and RB (L1 and
+R1) to change the page. The gamepad works there while no game runs and the launcher is in front.
+
 While you play, F1 (fn + F1 on most Mac keyboards), or SELECT + START held for a second, opens a panel over the game
-to change settings. The game waits while it is open.
+to change settings and controls. The game waits while it is open.
 
 F6, or SELECT on its own, during a message or a skit opens the dialogue log: the last 200 lines. The scene waits while
 you read.
@@ -50,7 +53,7 @@ It needs an x86-64 Linux with glibc 2.35 or newer, a Vulkan driver and these pac
 
 The game window is an X11 window; on Wayland it runs through XWayland. The renderer is Native (Vulkan); Renderer
 `pcsx2` and AI texture upscaling are Windows-only (xBRZ and Hybrid work). There is no built-in updater: download the
-new archive and copy `toa.ini` and `savedata/` into the new folder.
+new archive and copy `toa.ini`, `savedata/` and, once you have it, `achievements.json` into the new folder.
 So far Linux has been tested only in software rendering, not yet on Linux graphics cards or with sound: please
 report what you find.
 
@@ -68,21 +71,26 @@ unpacked folder.
 
 ## Settings in toa.ini
 
-All but the last are also in the launcher's Settings page.
+The second column says where the launcher's Settings page has it. "None": only in toa.ini, by hand.
 
 | Key | Launcher | Values |
 |---|---|---|
 | `[Game] SkipIntro` | Game > Skip intro | `0` (default); `1` skips the publisher logos, and the opening movie when a save exists |
 | `[Input] ButtonIcons` | Game > Button icons | `playstation` (default), `auto` (follows the device pressed last), `xbox`, `keyboard` (the bound keys) |
-| `[Audio] Interp`, `[Audio] AdxResample` | Sound > Audio quality | HD (default): `sinc16` and `sinc`; Original: `gauss` and `off`, the console's own sound sample for sample |
-| `[Audio] MusicVolume`, `EffectsVolume`, `VoiceVolume`, `MovieVolume` | Sound > Music, Sound effects, Voices, Movies | `0` to `100` in steps of 5; `100` (default) is the game's own level, `0` turns that sound off. Mute still turns all sound off. Takes effect the next time the game starts |
-| `[Display] Renderer` | Display > Renderer | `native-vk` (default): the port's own Vulkan renderer, which also draws the in-between frames above 60 fps; `pcsx2`: PCSX2's GS renderer. Without a usable Vulkan device the game starts with PCSX2's GS |
+| `[Audio] Interp`, `[Audio] AdxResample` | none | HD (default): `sinc16` and `sinc`; Original: `gauss` and `off`, the console's own sound sample for sample |
+| `[Audio] MusicVolume`, `EffectsVolume`, `VoiceVolume`, `MovieVolume` | Sound > Music, Sound effects, Voices, Movies | `0` to `100` in steps of 5; `100` (default) is the game's own level, `0` turns that sound off. Mute still turns all sound off. Takes effect the next time the game starts; the sliders in the F1 panel work at once |
+| `[Display] Renderer` | Graphics > Renderer | `native-vk` (default): the port's own Vulkan renderer, which also draws the in-between frames above 60 fps; `pcsx2`: PCSX2's GS renderer. Without a usable Vulkan device the game starts with PCSX2's GS |
 | `[Display] Widescreen` | Screen > Widescreen | `off` (default), `16:9`, `21:9` (2560x1080), `43:18` (3440x1440), `32:9`: shows more of the world to the sides, menus keep their size (experimental). It sets the picture's shape, so Aspect ratio waits while it is on |
+| `[Game] Field60` | Screen > 60 FPS in towns and dungeons | `1` (default): towns, dungeons and the world map run at 60 frames a second, and a place that is too heavy for your PC goes back to 30; `0`: 30, as on the PS2 |
+| `[Game] BattleSubs` | Game > Battle subtitles | `1` (default): Mystic Artes and what is said after a won battle; `2`: all battle voices that have a text; `0`: none |
+| `[Game] L2Switch` | Game > Quick character switch | `0` (default): off; `1`: L2 + left or right for the previous or next character; `2`: L2 + up, right, down or left for the first to the fourth. You need the Moon Selector |
+| `[Game] AutosaveIcon` | Game > Autosave icon | `1` (default); `0` hides the icon, the game still saves by itself |
+| `[Game] SoftShake` | none | `1` (default): the camera shakes half as much in battle; `0`: the original shake |
 | `[Game] SaveFormat` | none | one file per save in `savedata\` (default) or `card` (keep the memory card file) |
 
 ## Texture packs
 
-Settings > Textures and text > Import Texture Pack copies a pack in PCSX2's format (a `.zip` or a folder) into
+Settings > Graphics > Import Texture Pack copies a pack in PCSX2's format (a `.zip` or a folder) into
 `textures/SLUS-21386/replacements/` next to the game; packs made for PCSX2 can also be copied there by hand. The
 Native renderer (Windows, Linux) and Renderer `pcsx2` (Windows) show them; the Native renderer shows a pack at most
 at the chosen resolution. HD packs cost GPU time. The macOS launcher has no import yet.
@@ -96,6 +104,13 @@ Saves from PCSX2 (or a real PS2): Saves > Import PCSX2 saves. Choose File for a 
 Folder for a PCSX2 folder card or a single save folder. Only saves of the disc you play come in. Nothing you have is
 replaced: a save whose number is taken gets a free one, and your saves are backed up first. The game reads 8 MB of
 saves, as on a PS2 memory card; what does not fit is listed and left out. Not available with `SaveFormat = card`.
+
+## Achievements
+
+The launcher's Achievements page shows the 52 achievements and how far you are. They count on both discs and in every save.
+An older save brings what it already holds when you load it. Hidden ones show only as a number until you have met or earned
+them. Nothing is earned while a cheat or a multiplier is on. What you have earned is in `achievements.json` next to
+`toa.ini`; your saves are not changed.
 
 ## Updating from 0.4.0 or older on Windows
 

@@ -1,6 +1,6 @@
 // The Controls page: player 1's bindings (toa.ini [Pad1]) for the keyboard and the first gamepad. A binding changes
 // by pressing the key or the gamepad control; the pad map lights up what is held, to check the bindings live.
-import { state } from './app.js';
+import { state, readIni } from './app.js';
 import { call } from './bridge.js';
 import { h, icon, clear, snackbar, dialog, paragraphs } from './ui.js';
 import {
@@ -8,7 +8,9 @@ import {
 } from './input.js';
 
 let bindings = null; // action key -> parseBinding()
-let capturing = false;
+let version = 0; // goes up with every change of the bindings, here or in the game
+let capturing = ''; // 'pad' or 'keyboard' while the box waits for a new binding
+export const waitingFor = () => capturing;
 let frame = 0;
 let section = null;
 const keysDown = new Set();
@@ -18,12 +20,25 @@ function load() {
   bindings = Object.fromEntries(ACTIONS.map(({ key }) => [key, parseBinding(state.pad[key])]));
 }
 
+export const controlsVersion = () => version;
+
+// The bindings as toa.ini has them (the game's F1 panel changes them too), read when the version was `seen`. True when
+// they were different. The page and an open dialog go on with these.
+export function reloadControls(pad, seen) {
+  if (version !== seen || ACTIONS.every(({ key }) => pad[key] === state.pad[key])) return false;
+  state.pad = { ...pad };
+  load();
+  version += 1;
+  return true;
+}
+
 function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
 async function save(previous, message) {
   const pad = Object.fromEntries(ACTIONS.map(({ key }) => [key, formatBinding(bindings[key])]));
+  const mine = ++version;
   try {
     await call('savePad', { pad });
     state.pad = pad;
@@ -31,6 +46,7 @@ async function save(previous, message) {
       snackbar(message, previous ? {
         label: 'Undo',
         run: () => {
+          if (version !== mine) return; // changed since: these are not the last ones any more
           bindings = previous;
           save(null, 'Undone');
           render();
@@ -107,7 +123,8 @@ async function resetAll() {
 
 async function capture(actionKey, device) {
   if (capturing) return;
-  capturing = true;
+  capturing = device;
+  if (state.running && await readIni(1000)) render(); // the game's F1 panel may have changed a button
   const action = actionOf(actionKey);
   const pad = firstPad();
   const error = h('div', { class: 'capture__error', role: 'alert' });
@@ -167,7 +184,7 @@ async function capture(actionKey, device) {
     },
   });
   cleanup();
-  capturing = false;
+  capturing = '';
   if (!result) return;
   if (result.clear) clearBinding(actionKey, device);
   else assign(actionKey, device, result.value);
@@ -360,11 +377,11 @@ function gameKeys() {
     h('h2', { class: 'game-keys__title', id: 'game-keys-title' }, 'Keys of the game window'),
     h('p', { class: 'game-keys__lead' }, 'They always do the same thing, so they cannot be bound to a button.'),
     h('ul', { class: 'game-keys__list' },
-      row('F2', 'Opens the in-game menu'), row('F3', 'Shows the frame rate'), row('F5', 'Saves a save state'),
+      row('F1', 'Opens the port settings'), row('F2', 'Opens the in-game menu'), row('F3', 'Shows the frame rate'), row('F5', 'Saves a save state'),
       row('F6', 'Opens the dialogue log during a talk'), row('F9', 'Loads the save state'), row('F11', 'Switches full screen'), row('Esc', 'Lets go of the mouse')),
     h('div', { class: 'game-keys__sub' }, 'Testing keys'),
     h('ul', { class: 'game-keys__list game-keys__list--testing' },
-      row('F1', 'A panel that shows what the game is doing'), row('F4', 'Reloads the patch files (.pnach)'),
+      row('Shift + F1', 'A panel that shows what the game is doing'), row('F4', 'Reloads the patch files (.pnach)'),
       row('F8', 'Writes a test capture of about 32 MB into the game\'s folder')));
 }
 

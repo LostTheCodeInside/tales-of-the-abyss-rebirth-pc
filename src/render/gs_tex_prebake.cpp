@@ -5,6 +5,8 @@
 #include "gs_tex_disc.h"
 #include "gs_tex_esrgan.h"
 #include "gs_tex_upscale.h"
+#include "gs_tex_world.h"
+#include "gs_tex_title.h"
 
 #include <array>
 #include <atomic>
@@ -487,6 +489,46 @@ namespace toa::render
 
     bool prebakeInScope(const DiscTexture &t, uint32_t width, uint32_t height) { return inScope(t, width, height); }
 
+    bool prebakeKey(const DiscTexture &t, uint32_t width, uint32_t height, bool worldOn, uint64_t &hash, bool &world, bool titleOn, bool *title)
+    {
+        world = false;
+        const bool sized = (worldOn || titleOn) && t.texels.size() == static_cast<size_t>(width) * height;
+        const bool in = inScope(t, width, height);
+        if (!in && !sized)
+            return false;
+        hash = texContentHash(t.texels);
+        if (title && sized && titleOn && titleTexture(hash, width, height))
+        {
+            *title = true;
+            hash = titleKey(hash, kWorldMapDiscWrap);
+            return true;
+        }
+        world = sized && worldOn && worldMapTexture(hash, width, height);
+        if (world)
+            hash = worldMapKey(hash, kWorldMapDiscWrap);
+        return in || world;
+    }
+
+    std::vector<std::string> prebakeFirstFiles(bool titleOn, bool worldOn)
+    {
+        std::vector<std::string> files;
+        if (titleOn)
+            files.assign(std::begin(kTitleFiles), std::end(kTitleFiles));
+        if (worldOn)
+            files.push_back(kWorldMapCvm);
+        return files;
+    }
+
+    uint64_t prebakePinnedLimit(const TexDiskCache &disk, uint32_t scale, bool worldOn)
+    {
+        static_assert(TexDiskCache::kPinnedPercent + kPrebakeGroundPercent < TexDiskCache::kPinnedOverPercent);
+        uint64_t ground = 0;
+        if (worldOn)
+            for (const WorldMapTexture &t : kWorldMapTextures)
+                ground += static_cast<uint64_t>(t.width) * t.height * (scale * scale + 1u) * 4u + 64u; // a record: 1x + copy + header
+        return disk.pinnedCap() + std::min(ground, disk.cap() / 100u * kPrebakeGroundPercent);
+    }
+
     std::string prebakeTag(const std::string &cvm) { return cvm.size() > 7u ? cvm.substr(3, cvm.size() - 7u) : cvm; }
 
     TexCacheGameLock::TexCacheGameLock(const std::string &cache)
@@ -632,12 +674,13 @@ namespace toa::render
         const auto keyOf = [](uint64_t hash, uint32_t w, uint32_t h) { return Key{hash, static_cast<uint64_t>(w) | static_cast<uint64_t>(h) << 32u}; };
         const char *standInEnv = std::getenv("PS2X_NATIVE_ESRGAN_STANDIN"); // tests: xbrz2 twice for the network (another version)
         const bool standIn = standInEnv && std::string(standInEnv) == "1";
+        const bool worldOn = worldMapOn(), titleOn = titleTexOn();
         std::unique_ptr<EsrganNet> net;
         std::string why;
         uint64_t failed = 0;
         int result = PrebakeDone;
         uint64_t total[3] = {}, done[3] = {}, totalTexels[3] = {}, doneTexels[3] = {}; // [tier]: 1, 2
-        const uint64_t tier2Cap = o.capBytes / 100u * kTier2Percent;
+        const uint64_t tier2Cap = o.capBytes / 100u * kTier2Percent, pinnedLimit = prebakePinnedLimit(disk, S, worldOn);
         bool driveFull = false; // a write failed while this process holds the folder
         const auto percent = [&] {
             const uint64_t all = totalTexels[1] + totalTexels[2];
@@ -693,6 +736,7 @@ namespace toa::render
 
             // Pass 1: the scope of both tiers (unique keys, as the game looks them up) and what is on disk already.
             std::unordered_set<Key, KeyHash> scope;
+            uint64_t worldLeft = 0; // of the world map's ground, not on disk
             for (int t = 1; t <= 2; ++t)
                 total[t] = done[t] = totalTexels[t] = doneTexels[t] = 0;
             bool broke = false;
@@ -700,7 +744,10 @@ namespace toa::render
             {
                 std::vector<std::string> cvms;
                 if (tier == 1)
-                    cvms.assign(std::begin(kTier1), std::end(kTier1));
+                {
+                    cvms = prebakeFirstFiles(titleOn, false);
+                    cvms.insert(cvms.end(), std::begin(kTier1), std::end(kTier1));
+                }
                 else
                     cvms.assign(std::begin(kTier2), std::end(kTier2));
                 DiscTexStats scanStats;
@@ -712,9 +759,11 @@ namespace toa::render
                         if (!betweenOk())
                             return false;
                         const uint32_t w = 1u << t.tw, h = 1u << t.th;
-                        if (!inScope(t, w, h))
+                        uint64_t hash = 0;
+                        bool world = false;
+                        bool title = false;
+                        if (!prebakeKey(t, w, h, worldOn, hash, world, titleOn, &title))
                             return true;
-                        const uint64_t hash = texContentHash(t.texels);
                         if (!scope.insert(keyOf(hash, w, h)).second)
                             return true;
                         ++total[tier];
@@ -724,6 +773,8 @@ namespace toa::render
                             ++done[tier];
                             doneTexels[tier] += static_cast<uint64_t>(w) * h;
                         }
+                        else
+                            worldLeft += world || title ? 1u : 0u;
                         return true;
                     }, why, &scanStats);
                 }
@@ -758,7 +809,7 @@ namespace toa::render
             {
                 try
                 {
-                    net = EsrganNet::create(o.weights, why);
+                    net = EsrganNet::create(o.weights, why, worldOn || titleOn ? kEsrganBorderTile : kEsrganTile);
                 }
                 catch (const std::exception &e)
                 {
@@ -773,17 +824,20 @@ namespace toa::render
                 std::fprintf(stderr, "[prebake] network on %s, scale %ux into %s\n", net->device().c_str(), S, o.cache.c_str());
             }
 
-            // Pass 2: the network's copy of each texture not on disk, at the store's scale; tier 1 pinned (one pack per
-            // archive), tier 2 into the evictable part. One record is written whole or not at all: any stop resumes.
+            // Pass 2: the network's copy of each texture not on disk, at the store's scale; the world map's ground (step 0) and tier 1
+            // pinned (one pack per archive), tier 2 into the evictable part. One record is written whole or not at all: any stop resumes.
             std::unordered_set<Key, KeyHash> baked;
             auto lastLine = std::chrono::steady_clock::now() - std::chrono::seconds(1);
             std::vector<uint32_t> x4, out;
             bool full1 = false;
             driveFull = false;
-            for (int tier = 1; tier <= 2 && !broke && result == PrebakeDone; ++tier)
+            for (int step = worldLeft ? 0 : 1; step <= 2 && !broke && result == PrebakeDone; ++step)
             {
+                const int tier = step ? step : 1;
                 std::vector<std::string> cvms;
-                if (tier == 1)
+                if (step == 0)
+                    cvms = prebakeFirstFiles(titleOn, worldOn);
+                else if (tier == 1)
                     cvms.assign(std::begin(kTier1), std::end(kTier1));
                 else
                     cvms.assign(std::begin(kTier2), std::end(kTier2));
@@ -795,14 +849,16 @@ namespace toa::render
                         if (!betweenOk())
                             return false;
                         const uint32_t w = 1u << t.tw, h = 1u << t.th;
-                        if (!inScope(t, w, h))
+                        uint64_t hash = 0;
+                        bool world = false;
+                        bool title = false;
+                        if (!prebakeKey(t, w, h, worldOn, hash, world, titleOn, &title) || (world || title) != (step == 0))
                             return true;
-                        const uint64_t hash = texContentHash(t.texels);
                         if (!baked.insert(keyOf(hash, w, h)).second || disk.has(hash, w, h, S))
                             return true;
                         const uint64_t bytes = static_cast<uint64_t>(w) * h * (S * S + 1u) * 4u + 64u; // the record: 1x + copy + header
                         const TexDiskCacheStats now = disk.stats();
-                        if (tier == 1 ? now.pinnedBytes + bytes > disk.pinnedCap() : now.bytes + bytes > tier2Cap)
+                        if (tier == 1 ? now.pinnedBytes + bytes > pinnedLimit : now.bytes + bytes > tier2Cap)
                         {
                             full1 = tier == 1;
                             result = PrebakeCapReached;
@@ -811,19 +867,25 @@ namespace toa::render
                         bool scaled = false, stored = false;
                         try
                         {
+                            const EsrganBorder border{kWorldMapDiscWrap};
                             if (net)
-                                scaled = net->scale4x(t.texels.data(), w, h, x4, between);
+                                scaled = net->scale4x(t.texels.data(), w, h, x4, between, nullptr, world || title ? &border : nullptr);
                             else
                             {
                                 std::vector<uint32_t> x2;
-                                texUpscale2x(TexUpscaleMode::Xbrz2, t.texels.data(), w, h, 0u, x2);
-                                texUpscale2x(TexUpscaleMode::Xbrz2, x2.data(), 2u * w, 2u * h, 0u, x4);
+                                const uint8_t wrap = world || title ? border.wrap : uint8_t{0};
+                                texUpscale2x(TexUpscaleMode::Xbrz2, t.texels.data(), w, h, wrap, x2);
+                                texUpscale2x(TexUpscaleMode::Xbrz2, x2.data(), 2u * w, 2u * h, wrap, x4);
                                 between();
                                 scaled = true;
                             }
                             if (scaled)
                             {
-                                texDownscaleArea(x4.data(), w, h, S, out);
+                                const uint64_t content = title ? texContentHash(t.texels) : 0u; // hash is the key of its copy
+                                if (world || title)
+                                    worldMapCopy(x4.data(), t.texels.data(), w, h, border.wrap, S, out, world || (title && !titleLogo(content)));
+                                else
+                                    texDownscaleArea(x4.data(), w, h, S, out);
                                 const std::string tag = prebakeTag(t.cvm);
                                 stored = disk.store(hash, w, h, S, t.texels.data(), out, tier == 1, tag.c_str());
                             }

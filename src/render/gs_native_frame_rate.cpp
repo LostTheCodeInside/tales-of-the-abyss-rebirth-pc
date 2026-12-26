@@ -2541,7 +2541,9 @@ namespace toa::render
                 o.backoffMs = 1000.0;
                 b.probeAt = std::min(b.probeAt, presentStart);
             }
-            if (b.mode != 1 && !o.interp && !probe && presentStart >= b.checkAt)
+            // noparse-1224: never with warp direct. The first fields, before the device can warp, come through here as well; an observe started
+            // then was never ended (WarpDirectVSync does not come here), and its interpolator parsed the whole GIF stream for the rest of the run.
+            if (b.mode != 1 && !m_warpDirect && !o.interp && !probe && presentStart >= b.checkAt)
             {
                 b.checkAt = presentStart + 1000.0;
                 const double est = b.entryBytes > 0.0 ? b.entryLoad * b.bytesEma / b.entryBytes : b.entryLoad;

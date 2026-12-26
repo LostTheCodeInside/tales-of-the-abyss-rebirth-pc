@@ -26,5 +26,5 @@
   "launchers": [
     {"path": "recomplauncher.json"}
   ],
-  "notes": "Bring your own disc, USA or Japanese (experimental); the launcher checks it and sets the game up. Higher resolutions, widescreen, 60 FPS in towns and dungeons (experimental), AI or PCSX2-format textures, autosave, save states, a side quest list with map markers, a dialogue log and battle subtitles."
+  "notes": "Bring your own disc, USA or Japanese (experimental); the launcher checks it and sets the game up. Higher resolutions, widescreen, 60 FPS in towns and dungeons, AI or PCSX2-format textures, achievements, a fifth battle difficulty, autosave, save states, a side quest list with map markers, a dialogue log and battle subtitles."
 }

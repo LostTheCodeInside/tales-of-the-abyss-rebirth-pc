@@ -144,6 +144,8 @@ namespace ps2x::iop::detail
 
         // SPU2 register offsets (physical address - 0x1F900000).
         [[nodiscard]] uint16_t read(uint32_t offset) const;
+        // read() as it will be after `frames` more frames, without rendering them (nothing changes). False: render first.
+        [[nodiscard]] bool readAhead(uint32_t offset, size_t frames, uint16_t &value) const;
         void write(uint32_t offset, uint16_t value);
 
         [[nodiscard]] bool autoDma(uint32_t core) const noexcept;
@@ -154,7 +156,13 @@ namespace ps2x::iop::detail
         void dmaRead(uint32_t core, uint8_t *destination, size_t bytes);
 
         // `frames` stereo output frames (left, right interleaved), at most kMaxFrames per call.
-        void render(int16_t *output, size_t frames);
+        void render(int16_t *output, size_t frames) { render(output, frames, quietMix()); }
+        // `quiet`: the frames of a cutscene skip (cri::setQuietMix), without the voices' samples.
+        void render(int16_t *output, size_t frames, bool quiet);
+        [[nodiscard]] static bool quietMix() noexcept;
+        // The music gain cri::admaOutputGain hands to the host's audio device, from the registers as they are now. Every
+        // render publishes it; a read answered by readAhead does it here instead, so a fade steps at the same moment.
+        void publishGain();
 
         // State, for save states and the verify mode.
         std::array<uint16_t, 0x400> regs{};
@@ -209,6 +217,15 @@ namespace ps2x::iop::detail
         void setAdmaAhead(bool on) noexcept;
         [[nodiscard]] size_t admaAheadFrames() const noexcept { return m_admaAhead[0].size() - m_admaAheadRead; }
 
+        // PS2X_SPU2_FASTMIX (spumix-1225, default on, =0 off): render() works through each voice, the reverb and the limiter
+        // a block at a time. Output, registers, SPU2 RAM and every history end up bit for bit as with the plain loops.
+        bool fastMix = spuFastMix();
+        bool gainStale = true; // a register was written since the music gain was last published
+        // How many of the frames taken ahead were waiting at the last register read that readAhead answered, and whether a
+        // cutscene skip had the mix quiet then: IopSpu2 mixes them that way even if the skip starts or ends before the rest.
+        uint64_t toldFrames = 0u;
+        bool toldQuiet = false;
+
     private:
         [[nodiscard]] uint16_t &reg(uint32_t offset) noexcept { return regs[(offset & 0x7FEu) >> 1u]; }
         [[nodiscard]] uint16_t reg(uint32_t offset) const noexcept { return regs[(offset & 0x7FEu) >> 1u]; }
@@ -237,6 +254,7 @@ namespace ps2x::iop::detail
         };
         [[nodiscard]] bool voicesReadReverbArea(size_t frames) const;
         void prepareMix(std::array<CoreMix, kCores> &mix) const;
+        void prepareLevels(std::array<CoreMix, kCores> &mix) const; // its part without the voices
         std::array<int32_t, 2> mixCore(uint32_t core, const CoreMix &m, size_t frame, const std::array<int32_t, 2> &external);
         std::array<int32_t, 2> admaSample(uint32_t core);    // the next ADMA / input frame (taken ahead or now)
         std::array<int32_t, 2> admaSampleNow(uint32_t core); // reads the stream / pulls the input
@@ -244,6 +262,24 @@ namespace ps2x::iop::detail
         std::array<std::vector<std::array<int32_t, 2>>, 2> m_admaAhead{}; // per core, frames taken ahead in order
         size_t m_admaAheadRead = 0u;                                       // both cores advance together
         std::array<int32_t, 2> reverbFrame(uint32_t core, const std::array<int32_t, 2> &wet);
+        // The block-wise mix (fastMix), in its own section of snd_engine.cpp.
+        struct FastBuffers
+        {
+            std::array<std::array<int32_t, kMaxFrames>, 2> dry{}, wet{}, in{}, echo{}, out{};
+            std::array<int32_t, kMaxFrames> envelope{}, sample{};
+            std::array<int16_t, 16u + kMaxFrames * 4u + 16u> source{}; // the 16 samples before the block, then the block's
+            std::array<std::array<int16_t, 32u + kMaxFrames / 2u + 2u>, 2> odd{}, even{}, step{};
+            std::array<std::array<int32_t, kMaxFrames / 2u + 1u>, 2> reverbIn{};
+        };
+        [[nodiscard]] bool reverbAreasMeet() const;
+        [[nodiscard]] bool renderFast(int16_t *output, size_t frames, const std::array<CoreMix, kCores> &mix, bool quiet);
+        void mixVoiceFast(uint32_t core, uint32_t voice, const CoreMix &m, size_t frames);
+        uint32_t stepBlocks(uint32_t core, uint32_t voice, uint32_t steps, int16_t *samples);
+        void reverbBlock(uint32_t core, size_t frames);
+        [[nodiscard]] bool runAhead(uint32_t core, uint32_t voice, size_t frames, Voice &out, bool &ended) const;
+        [[nodiscard]] bool reverbWrites(uint32_t block) const;
+        FastBuffers m_fast;
+        std::array<std::array<std::array<int32_t, kMaxFrames>, 2>, kCores> m_fastInput{};
         void stageAdmaBlock(uint32_t core, const uint8_t *source, size_t position);
         const uint8_t *stagedAdmaBlock(uint32_t core, const uint8_t *source, size_t position);
 

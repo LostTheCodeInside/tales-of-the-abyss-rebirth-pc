@@ -5,6 +5,10 @@
 #include "runtime/gs/ps2_gs_psmt4.h"
 #include "runtime/gs/ps2_gs_psmt8.h"
 
+#include <array>
+#include <bit>
+#include <cstdlib>
+#include <type_traits>
 #include <algorithm>
 #include <cstring>
 
@@ -367,6 +371,25 @@ namespace toa::render
         return latest;
     }
 
+    namespace
+    {
+        // pageruns-1224: pagesOf sets a row's pages as one run of bits, and rows that touch as one. PS2X_NATIVE_PAGE_RUNS=0: page by page, as before (A/B).
+        const bool g_pageRuns = [] { const char *v = std::getenv("PS2X_NATIVE_PAGE_RUNS"); return !v || *v != '0'; }();
+
+        void setRun(std::array<uint64_t, 8> &words, uint32_t first, uint64_t count) // pages first.. (mod 512)
+        {
+            count = std::min<uint64_t>(count, 512u);
+            while (count)
+            {
+                first &= 511u;
+                const uint32_t bit = first & 63u, n = static_cast<uint32_t>(std::min<uint64_t>(count, 64u - bit));
+                words[first >> 6] |= (~0ull >> (64u - n)) << bit;
+                first += n;
+                count -= n;
+            }
+        }
+    }
+
     std::bitset<512> GSMemory::pagesOf(uint8_t psm, uint32_t block, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
     {
         // Pages are 64 x 32 (32-bit), 64 x 64 (16-bit), 128 x 64 (8-bit) or 128 x 128 (4-bit) pixels, bw / (page width
@@ -396,6 +419,21 @@ namespace toa::render
             return pages;
         const uint32_t perRow = std::max<uint32_t>(std::max<uint32_t>(bw, 1u) * 64u / pw, 1u);
         const uint32_t base = block >> 5, extra = (block & 31u) ? 1u : 0u; // a buffer not on a page spills over
+        if (g_pageRuns)
+        {
+            std::array<uint64_t, 8> words{};
+            static_assert(sizeof(words) == sizeof(pages) && std::is_trivially_copyable_v<std::bitset<512>>);
+            const uint32_t row0 = y / ph, row1 = (y + h - 1) / ph, col0 = x / pw, col1 = (x + w - 1) / pw;
+            if (row1 < row0 || col1 < col0)
+                return pages;
+            const uint64_t across = static_cast<uint64_t>(col1 - col0) + 1u + extra;
+            if (perRow <= across)
+                setRun(words, base + row0 * perRow + col0, static_cast<uint64_t>(row1 - row0) * perRow + across);
+            else
+                for (uint32_t row = row0; row <= row1; ++row)
+                    setRun(words, base + row * perRow + col0, across);
+            return std::bit_cast<std::bitset<512>>(words);
+        }
         for (uint32_t row = y / ph; row <= (y + h - 1) / ph; ++row)
             for (uint32_t col = x / pw; col <= (x + w - 1) / pw; ++col)
                 for (uint32_t e = 0; e <= extra; ++e)
@@ -561,6 +599,71 @@ namespace toa::render
         for (uint64_t k = 0; k < n;)
         {
             const uint32_t y = (dy + m_transferY) & 2047u;
+            if constexpr (Psm == GS_PSM_CT32 || Psm == GS_PSM_CT16 || Psm == GS_PSM_CT16S)
+            {
+                constexpr uint32_t W = L::Group, Bpp = 32u / W; // a block: 8 x 8 pixels of 4 bytes, 16 x 8 of 2
+                if (m_uploadBlocks && m_transferX == 0u && ((dx | w) & (W - 1u)) == 0u && (y & 7u) == 0u && n - k >= static_cast<uint64_t>(w) * 8u && dx + w <= 2048u)
+                {
+                    // Eight whole rows: each block is 256 bytes in a row. CT32: its pixels two by two in the format's own order; 16 bit:
+                    // 8 bytes hold pixels i, i + 8, i + 1, i + 9 of a row.
+                    bool captured = false;
+                    for (uint32_t bx = 0; bx < w && !captured; bx += W)
+                        captured = m_capturePages[L::byteOf(addressOf<Psm>(block, bw, dx + bx, y)) >> 13];
+                    if (!captured)
+                    {
+                        const uint8_t *from = data + k * Bpp;
+                        const size_t pitch = static_cast<size_t>(w) * Bpp;
+                        for (uint32_t bx = 0; bx < w; bx += W)
+                        {
+                            const uint32_t at = L::byteOf(addressOf<Psm>(block, bw, dx + bx, y));
+                            uint64_t was[32], now[32], other = 0u;
+                            std::memcpy(was, vram + at, sizeof(was));
+                            for (uint32_t r = 0; r < 8u; ++r)
+                            {
+                                const uint8_t *row = from + r * pitch + bx * Bpp;
+                                for (uint32_t c = 0; c < 4u; ++c)
+                                    if constexpr (Bpp == 4u)
+                                        std::memcpy(&now[L::column(r, c * 2u) >> 3], row + c * 8u, 8u);
+                                    else
+                                    {
+                                        uint32_t left, right;
+                                        std::memcpy(&left, row + c * 4u, 4u);
+                                        std::memcpy(&right, row + 16u + c * 4u, 4u);
+                                        const auto apart = [](uint64_t v) { return (v | v << 16) & 0x0000FFFF0000FFFFull; };
+                                        now[(r >> 1) * 8u + (L::column(r, c * 2u) >> 3)] = apart(left) | apart(right) << 16;
+                                    }
+                            }
+                            for (uint32_t i = 0; i < 32u; ++i)
+                                other |= was[i] ^ now[i];
+                            if (other)
+                                std::memcpy(vram + at, now, sizeof(now));
+                            if (m_sameWrites)
+                            {
+                                if (!other)
+                                    same += W * 8u;
+                                else
+                                    for (uint32_t i = 0; i < 32u; ++i)
+                                        for (uint32_t bit = 0; bit < 64u; bit += Bpp * 8u)
+                                            same += static_cast<uint32_t>((was[i] ^ now[i]) >> bit << (64u - Bpp * 8u) >> (64u - Bpp * 8u)) ? 0u : 1u;
+                            }
+                            if (!m_sameWrites || other)
+                            {
+                                const uint32_t page = at >> 13;
+                                moved[page] = true;
+                                lo = std::min(lo, page);
+                                hi = std::max(hi, page);
+                            }
+                        }
+                        const uint64_t pixels = static_cast<uint64_t>(w) * 8u;
+                        writes += pixels;
+                        groups += pixels / L::Group;
+                        m_blocksStored += w / W;
+                        k += pixels;
+                        m_transferY += 8u;
+                        continue;
+                    }
+                }
+            }
             const uint64_t rowEnd = k + std::min<uint64_t>(n - k, w - m_transferX); // this row's pixels in the run
             while (k < rowEnd)
             {

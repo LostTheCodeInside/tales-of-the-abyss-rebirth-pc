@@ -47,6 +47,7 @@ namespace
     // panel "off" and the EE taking a pending "on" can never cross (compare-exchange): autosave never starts in the
     // middle of a map (sq-markers-070 Game tab).
     std::atomic<Mode> g_mode{Mode::Off};
+    std::atomic<bool> g_iconShown{true}; // setIcon(); the presents ask on their own thread
     bool active(Mode m) { return m == Mode::On || m == Mode::Log; }
 
     struct State
@@ -224,7 +225,7 @@ void install(const std::string &setting)
     // Bound also when off: the panel can turn it on for the next map change (the tick only follows the map while off).
     ps2x::savestate::registerFieldHook(&tick);
     // the save icon while the card write runs (the runtime's icon also covers its own state writes, F5)
-    ps2x::savestate::setIconSource(&writing);
+    ps2x::savestate::setIconSource([] { return g_iconShown.load(std::memory_order_relaxed) && writing(); });
     if (mode == Mode::Off)
     {
         std::fprintf(stderr, "[autosave] off\n");
@@ -262,6 +263,12 @@ bool livePending() { return g_mode.load(std::memory_order_acquire) == Mode::Pend
 void setWriter(const Writer &writer)
 {
     g_writer = writer;
+}
+
+void setIcon(bool shown)
+{
+    if (g_iconShown.exchange(shown, std::memory_order_relaxed) != shown)
+        std::fprintf(stderr, "[autosave] save icon %s\n", shown ? "on" : "off");
 }
 
 bool writing()

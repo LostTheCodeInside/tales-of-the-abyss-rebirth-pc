@@ -56,6 +56,7 @@ namespace toa_region_jp
     };
     inline constexpr AddressPair kAddresses[] = {
         {0x005D780Cu, 0x005D99D4u}, // autosave / Continue
+        {0x005D7A30u, 0x005D9BF8u}, // widescreen: the texture raster (RenderStateSet 0x1A6518 / JP 0x1B4838)
         {0x00615300u, 0x0064C1C0u}, // autosave / Continue
         {0x00615660u, 0x0064C530u}, // autosave / Continue
         {0x005D68ACu, 0x005D7780u}, // autosave / Continue
@@ -246,7 +247,10 @@ namespace toa_region_jp
         {0x00202058u, 0x00210378u}, // reloc src/cri_audio/cri_audio.cpp
         {0x00203128u, 0x00211448u}, // order src/cri_audio/rna_native.cpp
         {0x00204CC0u, 0x00212FE0u}, // reloc src/cri_audio/cri_audio.cpp
+        {0x00209760u, 0x00217A80u}, // reloc src/field60.cpp
         {0x0020A6A0u, 0x002189C0u}, // reloc src/field60.cpp
+        {0x00214A90u, 0x00222DE0u}, // reloc src/field60.cpp
+        {0x002113E0u, 0x0021F730u}, // reloc src/field60.cpp (camera follow)
         {0x00215910u, 0x00223C60u}, // reloc src/cutscene_skip.cpp
         {0x00215A30u, 0x00223D80u}, // reloc src/cutscene_skip.cpp
         {0x00216A80u, 0x00224DD0u}, // reloc src/autosave_card.cpp
@@ -257,6 +261,10 @@ namespace toa_region_jp
         {0x00233048u, 0x00241358u}, // same tools/gen_local.py
         {0x00260AC0u, 0x0026EB60u}, // manual src/cutscene_skip.cpp (native 0x40F, map/main.csv)
         {0x00269D94u, 0x00277E30u}, // reloc src/autosave_card.cpp
+        {0x0026DBA0u, 0x0027BDF0u}, // reloc src/field60.cpp
+        {0x0026DBC0u, 0x0027BE10u}, // reloc src/field60.cpp
+        {0x0026DBE0u, 0x0027BE30u}, // reloc src/field60.cpp
+        {0x0026DC20u, 0x0027BE70u}, // reloc src/field60.cpp
         {0x00281D28u, 0x0028FF18u}, // same src/ee_native.cpp
         {0x00281D30u, 0x0028FF20u}, // same src/ee_native.cpp
         {0x00281D40u, 0x0028FF30u}, // same src/ee_native.cpp
@@ -281,6 +289,7 @@ namespace toa_region_jp
         {0x00281F98u, 0x00290188u}, // same src/ee_native.cpp
         {0x00289C40u, 0x00297E30u}, // arte use src/mult_cheats.cpp
         {0x0028B570u, 0x00299760u}, // src/extra_artes.cpp
+        {0x0028DBB0u, 0x0029BDA0u}, // same src/field60.cpp
         {0x0028DDB0u, 0x0029BFA0u}, // reloc src/field60.cpp
         {0x0028E3E0u, 0x0029C5D0u}, // reloc src/npc_unstick.cpp
         {0x0028EC00u, 0x0029CDF0u}, // reloc src/field60.cpp
@@ -432,6 +441,7 @@ namespace toa_region_jp
         {0x005D65BCu, 0x005D86FCu}, // pair15 src/fast_load.cpp
         {0x005D66ECu, 0x005D8A20u}, // pair src/cutscene_skip.cpp (movie skip byte, addr_pairs gp)
         {0x005D68CCu, 0x005D77A4u}, // pair4 wm_music.cpp main BGM ADX id
+        {0x005D7B70u, 0x005D9D38u}, // achievements.cpp, item table object (its word is read by the same functions)
         {0x005D7808u, 0x005D99D0u}, // pair1003 src/fast_load.cpp
         {0x005D7834u, 0x005D99FCu}, // interp(5D782C..5D7848) src/skip_intro.cpp
         {0x005D7838u, 0x005D9A00u}, // interp(5D782C..5D7848) src/skip_intro.cpp
@@ -440,6 +450,10 @@ namespace toa_region_jp
         {0x005D79ACu, 0x005D9B74u}, // pair36 src/widescreen.h
         {0x005D79B0u, 0x005D9B78u}, // pair49 src/widescreen.h
         {0x005D7AE0u, 0x005D9CA8u}, // pair17 src/fast_load.cpp
+        {0x005D7B00u, 0x005D9CC8u}, // pair src/field60.cpp (camera follow: got there, eye)
+        {0x005D7B04u, 0x005D9CCCu}, // pair src/field60.cpp (camera follow: got there, aim)
+        {0x005F4F70u, 0x005F7870u}, // pair src/field60.cpp (camera follow: eye)
+        {0x005F4F80u, 0x005F7880u}, // pair src/field60.cpp (camera follow: aim)
         {0x005D7AE4u, 0x005D9CACu}, // pair src/cutscene_skip.cpp (field map object, addr_pairs gp)
         {0x005D7B10u, 0x005D9CD8u}, // pair9 src/side_quests.cpp (map table pointer)
         {0x005D7BC0u, 0x005D9D88u}, // pair5 src/field60.cpp
@@ -496,6 +510,11 @@ namespace toa_region_jp
         {0x0068DED8u, 0x00690838u}, // ovl-btl src/se_bank_guard.cpp
         {0x006951A0u, 0x00697AD8u}, // BTL Grade call src/mult_cheats.cpp
         {0x0069DFA0u, 0x006A0290u}, // ovl-field src/field60.cpp
+        {0x00682A10u, 0x00684E50u}, // ovl-field src/field60.cpp (the world map camera on foot)
+        {0x00694230u, 0x00696510u}, // ovl-field src/field60.cpp (its view)
+        {0x00695520u, 0x00697830u}, // ovl-field src/field60.cpp (how it follows)
+        {0x006BB5D0u, 0x006BD000u}, // ovl-field src/field60.cpp (an angle towards another)
+        {0x006BB9C0u, 0x006BD3F0u}, // ovl-field src/field60.cpp (a value towards another)
         {0x006A0A40u, 0x006A2D30u}, // ovl-field src/field60.cpp
         {0x006AD320u, 0x006AF9D0u}, // src/l2_switch.cpp
         {0x006BC100u, 0x006BDB30u}, // ovl-field src/field60.cpp
@@ -520,6 +539,7 @@ namespace toa_region_jp
         {0x00349840u, 0x002CBE30u}, // dialogue log
         {0x00368580u, 0x002EAC10u}, // dialogue log
         {0x005E55F0u, 0x005E7F00u}, // dialogue log
+        {0x00652570u, 0x00654D70u}, // battle camera shake
         {0x00652AD0u, 0x00655050u}, // dialogue log
         {0x002A4C80u, 0x002B2E40u}, // dialogue log
         {0x002A4D20u, 0x002B2EE0u}, // dialogue log
@@ -542,6 +562,23 @@ namespace toa_region_jp
         {0x002B7B20u, 0x003528E0u}, // dialogue log, windows of the map
         {0x0031BAE0u, 0x003B87F0u}, // dialogue log, windows of the map
         {0x0031B0C0u, 0x003B7DD0u}, // skit replay and Extras page
+        {0x00317A10u, 0x003B4A70u}, // idle skits (skit_fix)
+        {0x0037FDE0u, 0x003021D0u}, // Config > Sound (sound_menu)
+        {0x003801B0u, 0x003025A0u}, // Config > Sound (sound_menu)
+        {0x0037F9A0u, 0x00301D90u}, // Config > Sound (sound_menu)
+        {0x0037FC30u, 0x00302020u}, // Config > Sound (sound_menu)
+        {0x00380130u, 0x00302520u}, // Config > Sound (sound_menu)
+        {0x0037B0A0u, 0x002FD4B0u}, // Config > Sound (sound_menu)
+        {0x0037E770u, 0x00300B60u}, // Config > Sound (sound_menu)
+        {0x00328440u, 0x003C7330u}, // Config > Sound (sound_menu)
+        {0x00346650u, 0x002C8C40u}, // Config > Sound (sound_menu)
+        {0x00368530u, 0x002EABC0u}, // Config > Sound (sound_menu)
+        {0x0033CF60u, 0x002BEFB0u}, // Config > Sound (sound_menu)
+        {0x00551D80u, 0x0054FDB0u}, // Config > Sound (sound_menu)
+        {0x00552380u, 0x005503B0u}, // Config > Sound (sound_menu)
+        {0x005D6998u, 0x005D88E0u}, // Config > Sound (sound_menu)
+        {0x00615C68u, 0x0064CB38u}, // Config > Sound (sound_menu)
+        {0x005BAC00u, 0x00585180u}, // Config > Sound (sound_menu)
         {0x0033D4B0u, 0x002BF500u}, // skit replay and Extras page
         {0x00340910u, 0x002C2BB0u}, // skit replay and Extras page
         {0x00340CE0u, 0x002C30E0u}, // skit replay and Extras page
@@ -602,9 +639,72 @@ namespace toa_region_jp
         {0x001BD2A8u, 0x001CB5C8u}, // map main (28 words) src/sq_map_marks.cpp
         {0x0055E430u, 0x0055C480u}, // pair14 src/sq_map_marks.cpp town table
         {0x0055E434u, 0x0055C484u}, // pair13 src/sq_map_marks.cpp dungeon table
+        {0x00660B10u, 0x00662F50u}, // map field src/field60.cpp
         {0x0066ACF0u, 0x0066D130u}, // map field (5769 words) src/sq_map_marks.cpp
         {0x00673A20u, 0x00675E60u}, // map field src/sq_map_marks.cpp
         {0x00674488u, 0x006768D0u}, // manual src/sq_map_marks.cpp return address of the call in sub_00673A20
+        {0x0032B340u, 0x001182F0u}, // same (every word) src/ee_native.cpp the allocator
+        {0x0032B3B0u, 0x00118360u}, // same src/ee_native.cpp
+        {0x0032B430u, 0x001183E0u}, // same src/ee_native.cpp
+        {0x0032B460u, 0x00118410u}, // same src/ee_native.cpp
+        {0x0032B4E0u, 0x00118490u}, // same src/ee_native.cpp
+        {0x0032B640u, 0x001185F0u}, // same src/ee_native.cpp
+        {0x00335178u, 0x001221C8u}, // same src/ee_native.cpp return address in sub_00335100
+        {0x0067F5F0u, 0x00681A30u}, // map field src/wm_tiles.cpp
+        {0x006B21E0u, 0x006B4530u}, // map field src/wm_tiles.cpp
+        {0x0067F7E4u, 0x00681C24u}, // manual src/ee_native.cpp return address of the call at 0x67F7DC (field)
+        {0x006BA014u, 0x006BBE6Cu}, // manual src/ee_native.cpp return address of the call at 0x6BA00C (field)
+        {0x0037C270u, 0x002FE680u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x0037C430u, 0x002FE840u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x0037C0A0u, 0x002FE4B0u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x00328060u, 0x003C6F50u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x00346730u, 0x002C8D20u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x005BA830u, 0x00584D40u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x00550A00u, 0x0054EA30u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x00551100u, 0x0054F130u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x005D6920u, 0x005D8868u}, // Config > Battle Difficulty (battle_difficulty)
+        {0x006678F0u, 0x0066A030u}, // Chaos in a fight (battle_difficulty)
+        {0x0068BF2Cu, 0x0068E8ACu}, // Chaos in a fight (battle_difficulty)
+        {0x0067E650u, 0x00680ED0u}, // Chaos in a fight (battle_difficulty)
+        {0x0065DCD4u, 0x00660564u}, // Chaos in a fight (battle_difficulty)
+        {0x00690530u, 0x00692DE0u}, // Chaos in a fight (battle_difficulty)
+        {0x003A75E0u, 0x003290B0u}, // Chaos in a fight (battle_difficulty)
+        {0x00694F58u, 0x00697878u}, // Chaos in a fight (battle_difficulty)
+        {0x00100270u, 0x00100270u}, // src/ee_native.cpp
+        {0x0022C1E0u, 0x0023A4F0u}, // src/ee_native.cpp
+        {0x0022C1F4u, 0x0023A504u}, // src/ee_native.cpp
+        {0x0022C200u, 0x0023A510u}, // src/ee_native.cpp
+        {0x0022C220u, 0x0023A530u}, // src/ee_native.cpp
+        {0x0022C228u, 0x0023A538u}, // src/ee_native.cpp
+        {0x0022C254u, 0x0023A564u}, // src/ee_native.cpp
+        {0x0022C25Cu, 0x0023A56Cu}, // src/ee_native.cpp
+        {0x0022C26Cu, 0x0023A57Cu}, // src/ee_native.cpp
+        {0x0022C278u, 0x0023A588u}, // src/ee_native.cpp
+        {0x0022C294u, 0x0023A5A4u}, // src/ee_native.cpp
+        {0x0022C2B0u, 0x0023A5C0u}, // src/ee_native.cpp
+        {0x0022C2C0u, 0x0023A5D0u}, // src/ee_native.cpp
+        {0x0022C2C8u, 0x0023A5D8u}, // src/ee_native.cpp
+        {0x00292250u, 0x002A0440u}, // src/ee_native.cpp
+        {0x002924D8u, 0x002A06C8u}, // src/ee_native.cpp
+        {0x00292660u, 0x002A0850u}, // src/ee_native.cpp
+        {0x002927E0u, 0x002A09D0u}, // src/ee_native.cpp
+        {0x002928A4u, 0x002A0A94u}, // src/ee_native.cpp
+        {0x00292928u, 0x002A0B18u}, // src/ee_native.cpp
+        {0x0022CC40u, 0x0023AF50u}, // src/ee_native.cpp
+        {0x0022CCA4u, 0x0023AFB4u}, // src/ee_native.cpp
+        {0x0022CCB8u, 0x0023AFC8u}, // src/ee_native.cpp
+        {0x0022CCC0u, 0x0023AFD0u}, // src/ee_native.cpp
+        {0x0022CCC8u, 0x0023AFD8u}, // src/ee_native.cpp
+        {0x0022CCE0u, 0x0023AFF0u}, // src/ee_native.cpp
+        {0x0022CDBCu, 0x0023B0CCu}, // src/ee_native.cpp
+        {0x0022CDC4u, 0x0023B0D4u}, // src/ee_native.cpp
+        {0x0022CE0Cu, 0x0023B11Cu}, // src/ee_native.cpp
+        {0x0022CE14u, 0x0023B124u}, // src/ee_native.cpp
+        {0x0022CE70u, 0x0023B180u}, // src/ee_native.cpp
+        {0x0022CE84u, 0x0023B194u}, // src/ee_native.cpp
+        {0x0022CEC0u, 0x0023B1D0u}, // src/ee_native.cpp
+        {0x00291F58u, 0x002A0148u}, // src/ee_native.cpp
+        {0x00291F70u, 0x002A0160u}, // src/ee_native.cpp
     };
     consteval uint32_t address(uint32_t usa)
     {
@@ -771,6 +871,15 @@ namespace toa_region_jp
 #define sub_0037D090_0x37d090 sub_002FF4A0_0x2ff4a0
 #define sub_00340E90_0x340e90 sub_002C3290_0x2c3290
 #define sub_0031B0C0_0x31b0c0 sub_003B7DD0_0x3b7dd0
+#define sub_00317A10_0x317a10 sub_003B4A70_0x3b4a70
+#define sub_0037FDE0_0x37fde0 sub_003021D0_0x3021d0
+#define sub_003801B0_0x3801b0 sub_003025A0_0x3025a0
+#define sub_0037F9A0_0x37f9a0 sub_00301D90_0x301d90
+#define sub_0037FC30_0x37fc30 sub_00302020_0x302020
+#define sub_00380130_0x380130 sub_00302520_0x302520
+#define sub_0037B0A0_0x37b0a0 sub_002FD4B0_0x2fd4b0
+#define sub_0037E770_0x37e770 sub_00300B60_0x300b60
+#define sub_00328440_0x328440 sub_003C7330_0x3c7330
 #define sub_00340910_0x340910 sub_002C2BB0_0x2c2bb0
 #define sub_00340CE0_0x340ce0 sub_002C30E0_0x2c30e0
 #define sub_0034C040_0x34c040 sub_002CE630_0x2ce630
@@ -786,3 +895,10 @@ namespace toa_region_jp
 #define sub_00340E50_0x340e50 sub_002C3250_0x2c3250
 #define sub_00308900_0x308900 sub_003A5940_0x3a5940
 #define sub_00308D60_0x308d60 sub_003A5DA0_0x3a5da0
+#define sub_0037C270_0x37c270 sub_002FE680_0x2fe680
+#define sub_0037C430_0x37c430 sub_002FE840_0x2fe840
+#define sub_0037C0A0_0x37c0a0 sub_002FE4B0_0x2fe4b0
+#define sub_00328060_0x328060 sub_003C6F50_0x3c6f50
+#define sub_0022C1E0_0x22c1e0 sub_0023A4F0_0x23a4f0
+#define sub_00292250_0x292250 sub_002A0440_0x2a0440
+#define sub_0022CC40_0x22cc40 sub_0023AF50_0x23af50

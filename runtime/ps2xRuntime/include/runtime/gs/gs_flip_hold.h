@@ -2,7 +2,11 @@
 
 #include <cstdint>
 
-// cutgone-1220: the flip hold (PS2X_FLIP_HOLD, default on; =0 off). A game that flips in its vblank handler can flip a
+// map-off-1223: off where DISPFB1 travels in band (PS2X_GS_FLIP_INBAND bit 2, set for the native renderer on Windows, Linux and macOS). The rule below
+// takes finished pictures for early ones: the game queues its flips, so frame N+1 can wait, finished, for its vblank while the EE is still in frame N+2,
+// and two flips then come without a finished frame in between. It happens where a tick takes about the length of its vblanks (the world map: one picture in
+// four was never shown). In band a flip reaches the GS side behind every draw of its picture, so there is nothing to hold.
+// cutgone-1220: the flip hold (PS2X_FLIP_HOLD: =1 on, =0 off; default see above). A game that flips in its vblank handler can flip a
 // second time while its next frame is still being drawn (a frame that takes more than a field, e.g. at a battle camera
 // cut): DISPFB1 then names the buffer the EE draws into, with the 3D in and the 2D (captions, counters) not yet. A
 // renderer that reads the display registers and VRAM at the present's own time shows that half-drawn buffer. The game
@@ -16,6 +20,8 @@
 namespace ps2x::fliphold
 {
     constexpr uint64_t kHeldBit = 1ull << 63;
+    // The default and the switch, apart from the environment (unit test).
+    inline bool wanted(const char *knob, bool flipsInBand) noexcept { return knob && *knob ? *knob != '0' : !flipsInBand; }
     bool enabled() noexcept;                    // PS2X_FLIP_HOLD (logged once)
     void noteFrameShown() noexcept;             // EE thread: the game finished a frame
     void noteDispfb1(uint32_t value) noexcept;  // EE thread: DISPFB1 changed (its low word), before the copy or the queue has it

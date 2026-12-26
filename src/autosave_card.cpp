@@ -11,6 +11,7 @@
 #include "save_thumb.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -788,12 +789,55 @@ namespace
             {
                 const uint64_t now = runtime->eeScheduler().currentVSyncTick();
                 static bool testLost = std::getenv("TOA_AUTOSAVE_TEST_NO_CONTROL") != nullptr; // tests: the first one finds no control
-                const bool control = !std::exchange(testLost, false) && toa::autosave::playerHasControl(g_rdram);
+                // A door's script has named the next map already (g_Game + 0x3C4) while the old one still stands.
+                const uint32_t game = rd32(kGamePtr);
+                const bool leaves = game != 0u && rd32(game + 0x3C4u) != rd32(kCurMap);
+                const bool control = !std::exchange(testLost, false) && !leaves && toa::autosave::playerHasControl(g_rdram);
                 std::fprintf(stderr, "[autosave-card] the save's data is built %llu frames after the request%s\n",
                              static_cast<unsigned long long>(now >= g_requestTick ? now - g_requestTick : 0u),
                              control ? "" : ", the player has no control any more: dropped, the one before stays");
                 if (!control)
                     g_noData = true;
+                // The builder's first call (sub_002C85C0) puts the leader's place and the map's state into g_Game, for the
+                // save. A door's script has put the place on the next map into the same words (+0x3CC) until that map reads
+                // it: written over, the party comes out at the old map's numbers there, off the floor (GitHub issue 41). On
+                // the PS2 only a save screen does that. So g_Game gets them back once the block is built.
+                struct Part
+                {
+                    uint32_t at, size;
+                };
+                static constexpr Part kParts[] = {{0x3CCu, 0x10u}, {0x4D848u, 0x300u}, {0x4DB68u, 0x10u}, {0x4DB78u, 0x10u}, {0x4DC48u, 0x84u}};
+                std::array<uint8_t, 0x3B4> kept{};
+                const auto parts = [&](bool back)
+                {
+                    uint32_t from = 0u;
+                    for (const Part &part : kParts)
+                    {
+                        if (inRam(game + part.at, part.size))
+                        {
+                            uint8_t *ram = g_rdram + ((game + part.at) & kRamMask);
+                            std::memcpy(back ? ram : kept.data() + from, back ? kept.data() + from : ram, part.size);
+                        }
+                        from += part.size;
+                    }
+                };
+                parts(false);
+                const auto done = [&]
+                {
+                    g_ps2xEeDeferBudget.store(0u, std::memory_order_relaxed); // the next checkpoint renews it
+                    parts(true);
+                };
+                try
+                {
+                    runBuilder(rdram, ctx, runtime, 0u, ~0u); // whole, before anything else of the game runs
+                }
+                catch (...)
+                {
+                    done();
+                    throw;
+                }
+                done();
+                return;
             }
             g_build(rdram, ctx, runtime);
             return;

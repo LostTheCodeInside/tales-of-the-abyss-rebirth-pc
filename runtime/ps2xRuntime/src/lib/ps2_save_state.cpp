@@ -967,6 +967,14 @@ void ps2xGsResetSignalState();                  // ps2_memory.cpp
 void ps2xGsResetAsyncReadback();                // gs/gs_threaded_backend.cpp
 void ps2xSchedulerResetGsTransientState() noexcept; // Kernel/EeScheduler.cpp
 
+// EE thread: has serviceStateRequests something to do for this field (a save, a load, a poke, the panel's hold)?
+bool ps2xStateServiceWanted(uint64_t field)
+{
+    using namespace ps2x::savestate;
+    return s_requestPending.load(std::memory_order_acquire) || s_pokePending.load(std::memory_order_acquire) ||
+           timedLoad().field <= field || timedSave().field <= field || ps2x::hold::requested();
+}
+
 bool EeScheduler::serviceStateRequests()
 {
     using namespace ps2x::savestate;

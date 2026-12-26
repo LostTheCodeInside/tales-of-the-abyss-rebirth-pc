@@ -10,12 +10,14 @@
 
 namespace toa::overlay::panel_live
 {
-    // Audio: [Audio] MusicVolume / EffectsVolume / VoiceVolume, 0-100 (ps2x::audio_volume classes Music, Effects, Voice).
-    inline constexpr int kAudioCount = 3;
-    inline constexpr const char *kAudioKeys[kAudioCount] = {"MusicVolume", "EffectsVolume", "VoiceVolume"};
-    inline constexpr const char *kAudioLabels[kAudioCount] = {"Music", "Sound effects", "Voices"};
+    // Audio: [Audio] MusicVolume / EffectsVolume / VoiceVolume / MovieVolume, 0-100 (ps2x::audio_volume classes Music, Effects,
+    // Voice, Movie).
+    inline constexpr int kAudioCount = 4;
+    inline constexpr const char *kAudioKeys[kAudioCount] = {"MusicVolume", "EffectsVolume", "VoiceVolume", "MovieVolume"};
+    inline constexpr const char *kAudioLabels[kAudioCount] = {"Music", "Sound effects", "Voices", "Movies"};
     inline constexpr const char *kAudioHints[kAudioCount] = {"Background music and short fanfares", "Footsteps, attacks, menus",
-                                                             "Spoken lines in scenes, skits and battles"};
+                                                             "Spoken lines in scenes, skits and battles",
+                                                             "Sound of the animated cutscenes"};
     inline constexpr int kVolumeStep = 5;
 
     // toa.exe's reading of a volume (audio_volume.h loadFromEnv): a whole number 0..100, anything else 100.
@@ -52,7 +54,9 @@ namespace toa::overlay::panel_live
         TitleMenu = 2,  // live: from the next title screen (title_menu.cpp setLive)
         ExtraArtes = 3, // next start
         SkipIntro = 4,  // next start
-        kGameCount = 5
+        BattleSubs = 5, // live: 0 off, 1 Mystic Artes and victory, 2 all (battle_subs.cpp setLive)
+        AutosaveIcon = 6, // live: the save icon while an autosave writes (autosave.cpp setIcon)
+        kGameCount = 7
     };
     struct GameItem
     {
@@ -69,10 +73,13 @@ namespace toa::overlay::panel_live
         {"TitleMenu", "on", "off", true, false, true, "TOA_TITLE_MENU", "Title menu extras", "Continue and New Game+ on the title screen"},
         {"ExtraArtes", "1", "0", false, true, false, "PS2X_EXTRA_ARTES", "Second artes page", "L1 in battle opens more artes"},
         {"SkipIntro", "1", "0", false, true, false, "PS2X_SKIP_INTRO", "Skip intro", "Skips the logos at start-up"},
+        {"BattleSubs", "1", "0", true, false, true, "PS2X_BATTLE_SUBS", "Battle subtitles", "Text for victory talks, Mystic Artes and more"},
+        {"AutosaveIcon", "1", "0", true, false, true, "TOA_AUTOSAVE_ICON", "Autosave icon", "Off only hides the icon, autosave goes on"},
     };
     // The rows the Game tab shows, in order (row -> item). Autosave is not shown (default ON): toa.ini
     // Autosave=off and TOA_AUTOSAVE still work; the panel never changes it, so the save on close never writes it.
-    inline constexpr int kGameShown[] = {L2Switch, TitleMenu, ExtraArtes, SkipIntro};
+    // TitleMenu is not shown either and always on: main.cpp does not read the key.
+    inline constexpr int kGameShown[] = {L2Switch, BattleSubs, AutosaveIcon, ExtraArtes, SkipIntro};
     inline constexpr int kGameShownCount = int(sizeof(kGameShown) / sizeof(kGameShown[0]));
     inline constexpr int gameItemOfRow(int row) { return row >= 0 && row < kGameShownCount ? kGameShown[row] : -1; }
     inline constexpr const char *kNextStart = "applies on next start";
@@ -86,8 +93,29 @@ namespace toa::overlay::panel_live
         const std::string_view v(value);
         if (g.onlyOne)
             return v == "1";
-        return !(v == "0" || v == "off");
+        return !(v == "0" || (v == "off" && item != AutosaveIcon)); // AutosaveIcon: 0 is off, anything else on
     }
 
-    inline const char *gameValue(int item, bool on) { return on ? kGame[item].on : kGame[item].off; }
+    // The choices of a Game row: Off / On, and the quick switch's second way (l2-direct-1224).
+    inline constexpr int gameChoices(int item) { return item == L2Switch || item == BattleSubs ? 3 : 2; }
+    inline int gameChoice(int item, const char *value)
+    {
+        return (item == L2Switch || item == BattleSubs) && value != nullptr && std::string_view(value) == "2" ? 2 : gameOn(item, value) ? 1 : 0;
+    }
+    inline const char *gameValue(int item, int choice)
+    {
+        return choice == 2 && (item == L2Switch || item == BattleSubs) ? "2" : choice != 0 ? kGame[item].on : kGame[item].off;
+    }
+    inline const char *gameChoiceLabel(int item, int choice)
+    {
+        constexpr const char *kSwitch[] = {"Off", "Previous / next", "One direction each"};
+        constexpr const char *kSubs[] = {"Off", "Mystic Artes and victory", "All"};
+        return item == L2Switch ? kSwitch[choice] : item == BattleSubs ? kSubs[choice] : choice != 0 ? "On" : "Off";
+    }
+    inline const char *gameHint(int item, int choice)
+    {
+        if (item == BattleSubs)
+            return choice == 2 ? "Text for every battle voice that has one" : choice == 1 ? "Text for these battle voices only" : "Text for battle voices";
+        return item == L2Switch && choice == 2 ? "L2 + up, right, down, left: 1st to 4th" : kGame[item].hint;
+    }
 }

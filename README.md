@@ -23,8 +23,8 @@
 Luke, Tear and the rest of the party, on your PC: *Tales of the Abyss* (PlayStation 2, 2006) as a native 64-bit
 program for Windows, Linux and macOS. The game's program is recompiled to C++ ahead of time, so there is no emulator
 and no BIOS in between. Story, battles and world are the ones you know. The picture is sharper, places load faster, and
-it picked up a few comforts from later Tales games: autosave, a dialogue log, and a list of the side quests you can
-still miss.
+it picked up a few comforts from later Tales games: achievements, autosave, a dialogue log, and a list of the side quests
+you can still miss.
 
 > [!IMPORTANT]
 > Bring your own disc: you need a disc image of the **USA release (SLUS-21386)** or the
@@ -49,7 +49,7 @@ still miss.
 | <img src="docs/images/tile-picture.svg" width="36" alt=""><br>**Picture** | 640×448 | Up to 8x that, or matched to your monitor |
 | <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | 4:3 | 16:9, 21:9, 3440×1440 and 32:9, showing more of the world (experimental) |
 | <img src="docs/images/tile-upscaling.svg" width="36" alt=""><br>**Textures** | As on the disc | Sharpened with xBRZ, with AI on Windows, or replaced by a texture pack in PCSX2's format |
-| <img src="docs/images/tile-framerate.svg" width="36" alt=""><br>**Frame&nbsp;rate** | 60 in battle, 30 in towns, dungeons and on the world map | 60 there too, or up to 240 with in-between frames (both experimental) |
+| <img src="docs/images/tile-framerate.svg" width="36" alt=""><br>**Frame&nbsp;rate** | 60 in battle, 30 in towns, dungeons and on the world map | 60 everywhere; a place that is too heavy for your PC goes back to 30. Up to 240 with in-between frames (experimental) |
 | <img src="docs/images/tile-sound.svg" width="36" alt=""><br>**Sound** | SPU2 at 48 kHz | HD audio, and a volume each for music, effects, voices and movies |
 | <img src="docs/images/tile-controllers.svg" width="36" alt=""><br>**Controller** | DualShock 2 | Xbox, DualSense, DualShock 4 and more, or the keyboard, with matching button icons |
 | <img src="docs/images/tile-saves.svg" width="36" alt=""><br>**Saves** | 8 MB memory card | One file per save, save states (F5, F9), and your saves from PCSX2 |
@@ -59,13 +59,17 @@ still miss.
 <table>
 <tr><td align="center" width="130"><img src="docs/images/tile-quests.svg" width="36" alt=""><br><b>Side quests</b></td>
 <td>The F1 panel lists 77 of them: what is open, in which town, and what closes soon. On the world map
-<img src="docs/images/mark-open.svg" height="16" alt="a gold mark"> is an open quest,
-<img src="docs/images/mark-last.svg" height="16" alt="an orange mark"> your last chance, and
+<img src="docs/images/mark-open.svg" height="18" alt="a gold pin"> is an open quest,
+<img src="docs/images/mark-last.svg" height="18" alt="an orange pin"> your last chance, and
 <img src="docs/images/mark-story.svg" height="16" alt="a white star"> where the story goes next.</td></tr>
+<tr><td align="center"><img src="docs/images/tile-achievements.svg" width="36" alt=""><br><b>Achievements</b></td>
+<td>52 of them, for the story, bosses, battles, the party and collecting. Your old saves count for most of them.</td></tr>
+<tr><td align="center"><img src="docs/images/tile-chaos.svg" width="36" alt=""><br><b>Chaos</b></td>
+<td>A fifth difficulty above Unknown: enemies have far more health, hit harder and attack more often.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-log.svg" width="36" alt=""><br><b>Dialogue log</b></td>
 <td>Missed a line? SELECT (or F6) during a message or a skit brings back the last 200, your answers included. The scene waits.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-subtitles.svg" width="36" alt=""><br><b>Battle subtitles</b></td>
-<td>Chants, Mystic Artes and victory talks have words on the screen: English, or romaji on the Japanese disc.</td></tr>
+<td>Mystic Artes and victory talks have words on the screen, and all the other battle voices if you like: English, or romaji on the Japanese disc.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-autosave.svg" width="36" alt=""><br><b>Autosave</b></td>
 <td>The game saves by itself in new areas and before cutscenes and boss fights, in a slot of its own. Continue on the title menu picks it up.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-intro.svg" width="36" alt=""><br><b>Skip</b></td>
@@ -73,25 +77,20 @@ still miss.
 <tr><td align="center"><img src="docs/images/tile-newgame.svg" width="36" alt=""><br><b>New Game+</b></td>
 <td>From the title menu, without finishing the game first: 10,000 Grade to spend and every difficulty open.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-battle.svg" width="36" alt=""><br><b>In battle</b></td>
-<td>A second page of artes on L1, and a character switch on L2 with left or right (once you have the Moon Selector). Both are off until you turn them on.</td></tr>
+<td>A second page of artes on L1, and a character switch on L2: left and right, or one direction per character (once you have the Moon Selector). Both are off until you turn them on.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-extras.svg" width="36" alt=""><br><b>Extras</b></td>
 <td>In the camp menu's Library: replay the skits you have seen, and listen to the music.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-cheats.svg" width="36" alt=""><br><b>Cheats</b></td>
 <td>Up to 16x EXP, Gald and arte usage, no encounters, a built-in list, and your own .pnach files.</td></tr>
 </table>
 
-F1, or SELECT + START held for a second, changes picture, sound and game options while you play. The launcher has those and
-the rest: controls, texture packs, save backups and cheats.
+F1, or SELECT + START held for a second, changes picture, sound, controls and game options while you play. The launcher has
+those and the rest: texture packs, save backups, achievements and cheats. It works with a gamepad, and besides Light and Dark
+it has two themes of its own, The Abyss and Yulia's Score.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-settings-dark.png">
-    <img src="docs/images/launcher-settings-light.png" width="49%" alt="The launcher's Settings page: display mode, widescreen shapes, frame rate and 60 FPS in towns and dungeons">
-  </picture>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/images/launcher-cheats-dark.png">
-    <img src="docs/images/launcher-cheats-light.png" width="49%" alt="The launcher's Cheats page: multipliers for experience, Gald and arte usage">
-  </picture>
+  <img src="docs/images/launcher-achievements-abyss.png" width="49%" alt="The launcher's Achievements page in the theme The Abyss: what you have earned and what comes next">
+  <img src="docs/images/launcher-settings-score.png" width="49%" alt="The launcher's Settings page in the theme Yulia's Score, with tabs for Screen, Graphics, Game and Sound">
 </p>
 
 ## Getting started

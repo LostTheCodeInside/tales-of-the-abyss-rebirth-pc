@@ -34,6 +34,7 @@ namespace toa::render
         constexpr uint32_t kMaxUnpacked = 96u << 20;   // the largest size an LZSS header may give
         constexpr int kMaxDepth = 4;                   // nesting of packed blobs and archives below a file
         constexpr int kMaxDirDepth = 32;
+        constexpr uint32_t kRwClutBlock = 0x3000u;     // where a RenderWare raster's CLUT goes when its data names no place
         constexpr uint32_t kTim2ClutBlock = 0x3000u;   // where a TIM2 picture's CLUT goes (its texels start at block 0)
 
         uint16_t le16(const uint8_t *p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
@@ -222,6 +223,7 @@ namespace toa::render
         struct GifUpload
         {
             uint32_t dbp = 0, dbw = 1, dpsm = 0, x = 0, y = 0, w = 0, h = 0;
+            bool place = false; // a BITBLTBUF came: dbp, dbw and dpsm are the data's own
             Bytes data;
             bool fresh = true; // A+D data came since the IMAGE before: a new transfer (else it goes on with the open one)
         };
@@ -250,6 +252,7 @@ namespace toa::render
                             state.dbp = static_cast<uint32_t>((v >> 32) & 0x3FFFu);
                             state.dbw = static_cast<uint32_t>((v >> 48) & 0x3Fu);
                             state.dpsm = static_cast<uint32_t>((v >> 56) & 0x3Fu);
+                            state.place = true;
                             break;
                         case 0x51u:
                             state.x = static_cast<uint32_t>((v >> 32) & 0x7FFu);
@@ -276,6 +279,26 @@ namespace toa::render
                 }
                 else
                     break;
+            }
+        }
+
+        // A RenderWare raster on the disc has no BITBLTBUF: the game writes it when it loads the texture. The format follows from the
+        // bytes a pixel (T8 texels go up as CT32 of half the size each way, T4 texels as CT16), the width from the texture's TBW.
+        // Without this only textures of one page's width in the upload's format came out right (disc-place-1223).
+        void placeUploads(std::vector<GifUpload> &list, uint32_t psm, uint32_t tbw)
+        {
+            for (size_t i = 0; i < list.size(); ++i)
+            {
+                GifUpload &u = list[i];
+                if (!u.fresh || u.place || u.w == 0u || u.h == 0u)
+                    continue;
+                uint64_t bytes = u.data.n; // with the IMAGE packets that go on with it
+                for (size_t k = i + 1u; k < list.size() && !list[k].fresh; ++k)
+                    bytes += list[k].data.n;
+                const uint64_t bits = bytes * 8u / (static_cast<uint64_t>(u.w) * u.h);
+                u.dpsm = bits >= 32u ? GS_PSM_CT32 : bits >= 16u ? GS_PSM_CT16 : bits >= 8u ? GS_PSM_T8 : GS_PSM_T4;
+                const bool swizzled = (psm == GS_PSM_T8 || psm == GS_PSM_T4) && u.dpsm != psm;
+                u.dbw = std::max(1u, swizzled ? tbw / 2u : tbw);
             }
         }
 
@@ -485,7 +508,9 @@ namespace toa::render
 
             bool cvm(Reader &in, const std::string &name, Extent extent, std::string &error)
             {
-                m_cvm = name;
+                const size_t slash = name.find('/');
+                m_cvm = name.substr(0, slash);
+                const std::string only = slash == std::string::npos ? std::string() : name.substr(slash + 1u);
                 const uint64_t image = extent.begin + kCvmImage;
                 uint32_t rootLba = 0, rootSize = 0;
                 if (!isoRoot(in, image, extent, rootLba, rootSize, error))
@@ -502,7 +527,7 @@ namespace toa::render
                 {
                     if (m_stop)
                         return true;
-                    if (skippedKind(file.path))
+                    if (skippedKind(file.path) || (!only.empty() && !sameName(file.path.substr(file.path.rfind('/') + 1u), only)))
                         continue;
                     uint64_t bytes = file.size;
                     const uint64_t at = image + file.offset;
@@ -771,7 +796,19 @@ namespace toa::render
                 const bool indexed = reg.psm == GS_PSM_T8 || reg.psm == GS_PSM_T4;
                 if (!uploadFormat(reg.psm) || reg.tw > 10u || reg.th > 10u || (uploads.empty() && clut.empty()))
                     return false;
-                if (indexed && !clut.empty())
+                placeUploads(uploads, reg.psm, reg.tbw);
+                if (indexed && !clut.empty() && !clut.front().place)
+                {
+                    // Nor has the CLUT a place of its own then: a block behind any texture, in its upload's order.
+                    placeUploads(clut, GS_PSM_CT32, 1u);
+                    for (GifUpload &c : clut)
+                    {
+                        c.dbp = kRwClutBlock;
+                        c.x = c.y = 0u;
+                    }
+                    reg.cbp = kRwClutBlock;
+                }
+                else if (indexed && !clut.empty())
                 {
                     // RW leaves TEX0.CBP 0: the CLUT sits where its upload put it (after the texels).
                     const GifUpload &c = clut.front();
@@ -943,7 +980,7 @@ namespace toa::render
             // The picture's data uploaded linearly at block 0 (TBW from TW, T4 at an even TBW of 2 or more), its CLUT
             // (CT32, CT16, or CT24 as CT32 with alpha 0x80; 8x2 or 16x16; `swapped`: the 256 entries in the other order)
             // at kTim2ClutBlock, then decoded. Alpha above 0x80 anywhere: TIM2 alpha is 0..255 on disc and the game
-            // uploads 0..0x80, so every alpha is halved (rounded up).
+            // uploads 0..0x80, so every alpha is halved as the game does it: rounded down, 255 to 0x80 (tim2-alpha-1224; rounded up, a prepared copy was never found).
             bool decodeTim2(const Tim2Picture &pic, bool swapped, std::vector<uint32_t> &texels)
             {
                 if (pic.tw > 10u || pic.th > 10u)
@@ -1005,7 +1042,7 @@ namespace toa::render
                     alpha = std::max(alpha, c >> 24);
                 if (alpha > 0x80u)
                     for (uint32_t &c : texels)
-                        c = (c & 0x00FFFFFFu) | ((((c >> 24) + 1u) >> 1) << 24);
+                        c = (c & 0x00FFFFFFu) | ((c >> 24 == 255u ? 0x80u : c >> 25) << 24);
                 return true;
             }
         };
@@ -1074,7 +1111,7 @@ namespace toa::render
             {
                 Reader in;
                 Extent extent;
-                if (!openCvm(path, folder, name, in, extent, error))
+                if (!openCvm(path, folder, name.substr(0, name.find('/')), in, extent, error))
                     return false;
                 if (!walker.cvm(in, name, extent, error))
                     return false;

@@ -89,6 +89,9 @@ namespace toa::render
             ColClamp = 1u << 2,
             Zmsk = 1u << 3,
             Ct24 = 1u << 4,    // 24-bit frame buffer: the stored alpha stays
+            Early = 1u << 5,   // PipelineKey::add: a pixel that adds nothing ends before its texture is read (PS2X_NATIVE_ADD_EARLY)
+            Weak = 1u << 6,    // with Early: MODULATE with the texture's alpha, no fog: the vertex colour and alpha say so too
+            Bounds = 1u << 7,  // with Weak: and Texture::bounds; its cells are 1 << bits 10-13 texels wide and 1 << bits 14-17 high
         };
     }
 
@@ -136,12 +139,16 @@ namespace toa::render
         bool exact = false; // ps_exact on R32U targets: the other fields are unused
         bool vu1 = false;   // level B: vs_vu1 pulls a triangle strip's vertices from VU memory (Draw::vu)
         bool own = false;   // exact: the texel is the frame buffer's own pixel (ownPixelSupported), no texture
+        bool add = false;   // exact: only adds to the colour, no alpha or Z write (GSRenderer::addsOnly); the device may blend it itself (addBlendSupported)
+        bool lean = false;  // add: the shader made for most of these draws (Vulkan, PS2X_NATIVE_ADD_LEAN; the device sets it)
+        uint8_t cull = 0;   // level B (Vulkan): 0 both sides drawn, 1 only triangles that turn clockwise on the screen, 2 only the others
+        bool cut = false;   // level B (Vulkan): vs_vu1_cut, a triangle list cut at the near plane
 
         uint32_t packed() const
         {
-            const uint32_t vertex = vu1 ? 1u << 17 : 0u;
+            const uint32_t vertex = (vu1 ? 1u << 17 : 0u) | static_cast<uint32_t>(cull & 3u) << 19 | (cut ? 1u << 21 : 0u);
             if (exact)
-                return 1u << 16 | vertex | (own ? 1u << 18 : 0u);
+                return 1u << 16 | vertex | (own ? 1u << 18 : 0u) | (add ? 1u << 22 : 0u) | (lean ? 1u << 23 : 0u);
             return (blend ? 1u : 0u) | (static_cast<uint32_t>(src) << 1) | (static_cast<uint32_t>(dst) << 4) |
                    (static_cast<uint32_t>(op) << 7) | (static_cast<uint32_t>(colorMask) << 9) |
                    (static_cast<uint32_t>(depthTest) << 13) | (depthWrite ? 1u << 15 : 0u) | vertex;
@@ -182,6 +189,7 @@ namespace toa::render
         uint32_t groups[3] = {1, 1, 1};
     };
 
+    struct AddTable; // gs_add_boxes.h
     class Texture
     {
     public:
@@ -189,11 +197,21 @@ namespace toa::render
         uint32_t width = 0, height = 0;
         Format format = Format::RGBA8;
         uint32_t levels = 1; // mip levels (createTextureLevels; every other texture has 1)
+        // addearly-1225: at most 64 x 64 cells over its texels, each the largest colour x alpha (red * 256 + green) a texture read there can give; null: not known
+        std::unique_ptr<Texture> bounds;
+        std::shared_ptr<AddTable> table; // addbox-1225, a bounds texture's own: what it holds, for the CPU
     };
 
     struct Rect
     {
         int32_t x0, y0, x1, y1; // x1/y1 exclusive
+    };
+
+    // addbox-1225: a run of a draw's vertices with a scissor of its own.
+    struct DrawBox
+    {
+        uint32_t first = 0, count = 0;
+        Rect scissor{};
     };
 
     struct Draw
@@ -205,6 +223,8 @@ namespace toa::render
         const GpuVertex *vertices = nullptr; // triangle list (level A)
         uint32_t vertexCount = 0;           // level B: the strip's vertices, pulled from `vu`
         const Buffer *vu = nullptr;         // level B (pipeline.vu1)
+        const DrawBox *boxes = nullptr;     // addbox-1225 (Vulkan, pipeline.add, level A): draw these runs of the vertices in place of all of them
+        uint32_t boxCount = 0;
     };
 
     struct DeviceOptions
@@ -221,6 +241,9 @@ namespace toa::render
         // filters (gs_draw.hlsl GS_ANISO), which act on the draws flagged with DrawFlag::AnisoShift, HdText or MagCubic; off: the
         // shaders as they always were.
         bool anisotropy = false;
+        // PS2X_NATIVE_ADD_BLEND (Vulkan only, wmgpu-1225): long exact draws that only add to the colour go through the card's own blending; the
+        // fewest vertices of such a draw (a change of scope costs two barriers), 0: off.
+        uint32_t addBlend = 0;
     };
 
     // The host window a device presents on (attachPresent): its native handles.
@@ -361,6 +384,9 @@ namespace toa::render
         // PS2X_NATIVE_FXAA=1 (Vulkan only, gs_fxaa.hlsl): the merged picture's edges smoothed before the window, the warp's ring
         // and the read-back. Not for a picture that is compared with the CPU merge.
         bool fxaa = false;
+        // The cells of the picture (32 x 28) the smoothing leaves as they are: text, HUD and menus are there.
+        bool fxaaKeepUi = false;
+        uint32_t uiCells[28] = {};
         // PS2X_MOVIE_UPSCALE (anime4k-build-1219, Vulkan only, movie_upscale.h): a movie picture of width/2 x height/2 (its own
         // 1x size) upscaled by Anime4K mode A into the width x height picture; set only after Device::movieUpscaleReady said
         // yes for that size. FXAA is not applied to it.
@@ -577,6 +603,10 @@ namespace toa::render
         {
             return count == 1u ? createTexture(width, height, levels[0], false) : nullptr;
         }
+        // title-esrgan-1224: the same texture without its texels, and `rows` rows from `y` on of one level, uploaded as createTexture does: a large copy over several
+        // pictures. It is drawn once every level is whole. Null: not here (createTextureLevels then).
+        virtual std::unique_ptr<Texture> beginTextureLevels(uint32_t /*width*/, uint32_t /*height*/, uint32_t /*count*/) { return nullptr; }
+        virtual bool uploadRows(Texture & /*texture*/, uint32_t /*level*/, uint32_t /*y*/, uint32_t /*rows*/, const void * /*texels*/) { return false; }
         virtual bool textureLevelsSupported() const { return false; }
         virtual uint32_t copySamplerTaps() const { return 0u; } // afsamp-1222: the anisotropy of the draws' samplers (0: none, DrawFlag::AnisoSampler is not drawn)
         // Level B: read-only data for the vertex shader.
@@ -599,6 +629,10 @@ namespace toa::render
         // it uses goes; Direct3D 12 keeps such resources until then) - a GPU round trip costs far more on a real GPU
         // than on lavapipe.
         virtual bool beginFrame(Texture &color, Texture &depth) = 0;
+        // PS2X_NATIVE_SUBMIT_CHUNK_MS: false sends the fields whole from here on, true in pieces again. Any time, no wait; nothing without the knob.
+        virtual void setSubmitChunks(bool /*on*/) {}
+        // The buffers whole fields write their vertices to, made now instead of at the first change in play. False: no memory for them, nothing was made.
+        virtual bool warmVertexBuffers(uint32_t /*bytes each*/) { return false; }
         virtual void draw(const Draw &draw) = 0;
         virtual bool endFrame() = 0;
 
@@ -642,6 +676,7 @@ namespace toa::render
         virtual bool clearTargetSupported() const { return false; }
         // PipelineKey::own can be drawn (Vulkan, gs_draw.hlsl -D OWN_PIXEL).
         virtual bool ownPixelSupported() const { return false; }
+        virtual bool addBlendSupported() const { return false; } // PipelineKey::add
         // grow-keep (PS2X_NATIVE_GROW_KEEP, seam-1126): `count` rectangles `areas` (each inside both targets, in their own
         // pixels) of target `from` into the same place of target `to`, pixel for pixel; both exact-mode targets (Format::R32U).
         // In order with the draws; not inside a frame. targetCopySupported: the device has it (Vulkan); else nobody asks.

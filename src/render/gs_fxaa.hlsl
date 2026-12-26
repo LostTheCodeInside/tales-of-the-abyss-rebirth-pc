@@ -9,7 +9,8 @@
 
 struct Constants
 {
-    int4 size; // width, height (output pixels)
+    int4 size; // width, height (output pixels), z: 1 = the cells below are kept as they are
+    uint4 ui[7]; // 28 rows of 32 cells over the whole picture: text, HUD and menus (GSRenderer::noteUi)
 };
 [[vk::push_constant]] ConstantBuffer<Constants> pc : register(b0);
 [[vk::binding(0, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<unorm float4> picture : register(u0);
@@ -112,6 +113,15 @@ void cs_fxaa(uint3 id : SV_DispatchThreadID)
     if (p.x >= pc.size.x || p.y >= pc.size.y)
         return;
     const float4 whole = picture[p];
+    if (pc.size.z != 0)
+    {
+        const uint2 cell = uint2(p) * uint2(32u, 28u) / uint2(pc.size.xy);
+        if (((pc.ui[cell.y >> 2u][cell.y & 3u] >> cell.x) & 1u) != 0u)
+        {
+            outimg[p] = whole;
+            return;
+        }
+    }
     const float3 P = whole.rgb;
     const float3 N = at(p + int2(0, -1)), S = at(p + int2(0, 1)), W = at(p + int2(-1, 0)), E = at(p + int2(1, 0));
     const float brightest = max(largest(P), max(max(largest(N), largest(S)), max(largest(W), largest(E))));

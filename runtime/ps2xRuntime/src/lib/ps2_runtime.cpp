@@ -46,6 +46,7 @@ void ps2xRequestVu1Trace(uint32_t fields); // vu/ps2_vu1_core.cpp: F8 debug capt
 #include <limits>
 #include <chrono>
 #include <atomic>
+#include <map>
 #include <mutex>
 #include <unordered_set>
 #include <thread>
@@ -690,6 +691,87 @@ namespace
     thread_local DispatchHistory g_dispatchHistory;
     thread_local uint64_t g_guestJumpSerial = 0u;
 
+    // PS2X_EE_LEAN_CALLS (default on, =0 off): the bookkeeping of a guest call without its cache misses. Guest code runs
+    // on the EE thread only, so the last targets and the jump count need no thread-local storage; and the function
+    // table has a slot for every guest word, so each function in use sits on a cache line and a page of its own: the
+    // ones called lately are kept together here. Only the main table's (an overlay's depend on what is in memory now),
+    // and only while the table stands: whoever changes it calls ps2xFunctionTableChanged.
+    struct LeanEntry
+    {
+        uint32_t pc = 0u; // 0: empty (no function starts there)
+        PS2Runtime::RecompiledFunction fn = nullptr;
+    };
+    constexpr uint32_t kLeanEntries = 1024u;
+    alignas(64) LeanEntry g_leanEntries[kLeanEntries];
+    uint32_t g_leanHistory[64] = {};
+    uint32_t g_leanHistoryNext = 0u; // calls so far; the slot is its low bits
+    uint64_t g_leanJumpSerial = 0u;
+    int g_leanCalls = -1;
+
+    // PS2X_EE_TAILS (default on, =0 off, =count with a table every million; needs the lean calls): guest code that a call
+    // leaves somewhere else than at its return address goes on here instead of in EeScheduler::run. The recompiler ends a
+    // function where the next one starts in its map: a branch over that end, or a jump to another function, sets the pc
+    // and returns, and every host call above unwound to run(), which then took the tail and each caller in a pass of its
+    // own (fights: 35-40 % of 7000 passes a tick). A pass is charged for each of them as before: g_leanJumpSerial's upper
+    // part counts the tails, and a call during which it moved is one that run() would have resumed after.
+    constexpr uint64_t kTailSerial = 1ull << 40;
+    constexpr uint32_t kTailsPerCall = 256u; // then back to run(): a tail that never returns must not stay in here
+    int g_eeTails = -1;
+    struct TailCount
+    {
+        uint64_t runs = 0u, back = 0u, unwound = 0u;
+    };
+    std::map<uint32_t, TailCount> g_tailCounts; // =count
+    uint64_t g_tailEvents = 0u;
+
+    void printTailCounts()
+    {
+        for (const auto &[pc, n] : g_tailCounts)
+            std::fprintf(stderr, "[ee-tail] %08x runs %llu back %llu unwound %llu\n", pc, static_cast<unsigned long long>(n.runs),
+                         static_cast<unsigned long long>(n.back), static_cast<unsigned long long>(n.unwound));
+        std::fprintf(stderr, "[ee-tail] table end, %llu events\n", static_cast<unsigned long long>(g_tailEvents));
+    }
+
+    // One bit per table entry: the function there is another one than at the entry before, so it starts here. Taken from
+    // the tables as generated, before the port's own functions replace entries.
+    std::vector<bool> functionStarts(PS2Runtime::RecompiledFunction *table, uint32_t slots)
+    {
+        std::vector<bool> starts(slots, false);
+        PS2Runtime::RecompiledFunction before = nullptr;
+        for (uint32_t slot = 0u; slot < slots; ++slot)
+            if (table[slot] && table[slot] != before)
+            {
+                starts[slot] = true;
+                before = table[slot];
+            }
+        return starts;
+    }
+    std::vector<bool> g_functionStarts;
+
+    void noteFunctionStarts()
+    {
+        if (g_functionStarts.empty())
+            g_functionStarts = functionStarts(g_ps2RecompiledFunctionTable, g_ps2RecompiledFunctionTableSlotCount);
+    }
+
+    bool readEeTails()
+    {
+        const char *value = std::getenv("PS2X_EE_TAILS");
+        const std::string_view mode = value ? value : "1";
+        g_eeTails = mode == "0" ? 0 : mode == "count" ? 2 : 1;
+        std::fprintf(stderr, "[ee] cut functions: %s (PS2X_EE_TAILS)\n", g_eeTails == 0 ? "through the scheduler" : "run on");
+        return g_eeTails != 0;
+    }
+
+    bool readLeanCalls()
+    {
+        const char *value = std::getenv("PS2X_EE_LEAN_CALLS");
+        const std::string_view mode = value ? value : "1";
+        g_leanCalls = mode == "0" ? 0 : mode == "verify" ? 2 : 1; // verify: every kept function against the table
+        std::fprintf(stderr, "[ee] guest calls: %s (PS2X_EE_LEAN_CALLS)\n", g_leanCalls == 2 ? "lean, checked" : g_leanCalls ? "lean" : "as before");
+        return g_leanCalls != 0;
+    }
+
     struct BranchEvent
     {
         uint32_t kind;
@@ -828,7 +910,14 @@ namespace
 
     std::string formatDispatchHistory()
     {
-        const DispatchHistory &h = g_dispatchHistory;
+        DispatchHistory lean;
+        if (g_leanCalls > 0)
+        {
+            std::copy(std::begin(g_leanHistory), std::end(g_leanHistory), lean.pcs.begin());
+            lean.next = g_leanHistoryNext & 63u;
+            lean.wrapped = g_leanHistoryNext >= 64u;
+        }
+        const DispatchHistory &h = g_leanCalls > 0 ? lean : g_dispatchHistory;
         const uint32_t count = h.wrapped ? static_cast<uint32_t>(h.pcs.size()) : h.next;
         if (count == 0u)
         {
@@ -1130,6 +1219,7 @@ static void UploadFrame(HostLegacyTexture &tex, PS2Runtime *rt, uint32_t &outWid
 
 PS2Runtime::PS2Runtime()
 {
+    noteFunctionStarts(); // before anything replaces a table entry
     m_iopHost = std::make_unique<PS2IopHostAdapter>(*this);
     m_iopSubsystem = std::make_unique<ps2x::iop::IopSubsystem>(*m_iopHost);
 
@@ -1884,6 +1974,7 @@ namespace
         uint32_t base;
         uint32_t end;
         PS2Runtime::RecompiledFunction *table;
+        std::vector<bool> starts; // see functionStarts
     };
     // Set up before the guest runs, read-only afterwards.
     uint32_t g_overlayLo = 0u;
@@ -1949,6 +2040,28 @@ namespace
     }
 }
 
+// Is this the first instruction of a recompiled function? (The table's words as generated: see functionStarts.)
+static bool startsFunction(const uint8_t *rdram, uint32_t address)
+{
+    uint32_t slot = 0u;
+    if (generatedFunctionTableSlot(address, slot))
+        return slot < g_functionStarts.size() && g_functionStarts[slot];
+    if (!g_overlaySelector || !rdram || (address & 3u) != 0u || address < g_overlayLo || address >= g_overlayHi)
+        return false;
+    const uint32_t id = g_overlaySelector(rdram);
+    for (const OverlayTable &overlay : g_overlayTables)
+        if (overlay.id == id && address >= overlay.base && address < overlay.end)
+            return overlay.starts[(address - overlay.base) >> 2];
+    return false;
+}
+
+// For code that writes a slot of the function table itself instead of calling replaceFunction.
+void ps2xFunctionTableChanged() noexcept
+{
+    for (LeanEntry &entry : g_leanEntries)
+        entry = {};
+}
+
 void PS2Runtime::setOverlayRange(uint32_t lo, uint32_t hi, OverlaySelector selector)
 {
     g_overlayLo = lo;
@@ -1958,7 +2071,7 @@ void PS2Runtime::setOverlayRange(uint32_t lo, uint32_t hi, OverlaySelector selec
 
 void PS2Runtime::addOverlayTable(uint32_t id, uint32_t base, uint32_t end, RecompiledFunction *table)
 {
-    g_overlayTables.push_back({id, base, end, table});
+    g_overlayTables.push_back({id, base, end, table, functionStarts(table, (end - base) >> 2)});
 }
 
 void PS2Runtime::addOverlayReportWord(uint32_t address)
@@ -1979,6 +2092,7 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
     }
 
     g_ps2RecompiledFunctionTable[slot] = func;
+    ps2xFunctionTableChanged();
     return true;
 }
 
@@ -2263,6 +2377,77 @@ extern std::atomic<uint64_t> g_ps2xEeDeferBudget;
 // every guest call.
 static bool g_ps2xEeDispatchFastPath = true;
 
+// A function that is not put into its caller: its registers are saved only when it runs.
+#if defined(_MSC_VER)
+#define PS2X_OWN_FRAME __declspec(noinline)
+#else
+#define PS2X_OWN_FRAME __attribute__((noinline))
+#endif
+
+// A call came back, but not to its return address, or a tail ran in here since it was made (see g_eeTails): what run()
+// would do from here on, until the return address is reached (true) or something waits for the scheduler (false).
+PS2X_OWN_FRAME static bool runEeTails(PS2Runtime *runtime, EeScheduler &scheduler, uint8_t *rdram, R5900Context *ctx,
+                                      uint32_t fallthroughPc, uint32_t sp, uint64_t serial)
+{
+    if (g_leanCalls <= 0 || g_eeTails == 0 || (g_eeTails < 0 && !readEeTails()))
+        return ctx->pc == fallthroughPc;
+    TailCount *count = nullptr;
+    for (uint32_t n = 0u;; ++n)
+    {
+        const bool back = ctx->pc == fallthroughPc;
+        if (back && ((serial ^ g_leanJumpSerial) & ~(kTailSerial - 1u)) == 0u)
+            return true;
+        PS2Runtime::RecompiledFunction fn = nullptr;
+        if (!back)
+        {
+            const uint32_t pc = ctx->pc;
+            LeanEntry &kept = g_leanEntries[(pc >> 2) & (kLeanEntries - 1u)];
+            if (kept.pc == pc && pc != 0u)
+                fn = kept.fn;
+            else if (const PS2Runtime::RecompiledFunction *entry = pc != 0u ? functionTableEntry(rdram, pc) : nullptr)
+            {
+                fn = *entry;
+                uint32_t slot = 0u;
+                if (fn && generatedFunctionTableSlot(pc, slot))
+                    kept = {pc, fn};
+            }
+        }
+        // Another stack pointer at the return address is another call's return (a recursion, a longjmp): not decided here.
+        if (n == kTailsPerCall || (back ? static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0)) != sp : fn == nullptr))
+        {
+            scheduler.unwindToRun();
+            return false;
+        }
+        // The call was the last instruction of its function: that returns right away, and its caller (or run()) finds the
+        // same pc and charges the pass.
+        if (back && startsFunction(rdram, fallthroughPc))
+            return true;
+        if (g_eeTails == 2) [[unlikely]]
+        {
+            count = &g_tailCounts[ctx->pc];
+            if (++g_tailEvents % 1000000u == 0u)
+                printTailCounts();
+        }
+        if (!scheduler.passInPlace(*ctx))
+        {
+            if (count)
+                ++count->unwound;
+            return false;
+        }
+        if (count)
+            ++(back ? count->back : count->runs);
+        if (back)
+            return true;
+        g_leanJumpSerial += kTailSerial;
+        g_leanHistory[g_leanHistoryNext & 63u] = ctx->pc;
+        if (++g_leanHistoryNext == 0u)
+            g_leanHistoryNext = 64u;
+        fn(rdram, ctx, runtime);
+        if (scheduler.transferPending() || scheduler.unwinding() || runtime->isStopRequested() || ctx->pc == 0u)
+            return false;
+    }
+}
+
 bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      R5900Context *ctx,
                                      uint32_t targetPc,
@@ -2271,99 +2456,168 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
                                      GuestBranchKind kind,
                                      const char *debugName)
 {
-    ctx->pc = targetPc;
-    const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
-
-    // Every inter-function transfer is also a deterministic EE safe point.
-    // Backward edges inside generated functions use eeCheckpointDue(), while
-    // this charge bounds straight-line call chains that have no local loop.
-    // The deferred-checkpoint budget first, as eeCheckpointDue does: inside it a call only adds its cycles, which is
-    // what EeScheduler::checkpointDue's deferred path does too, without the out-of-line call (that call from here was
-    // most of checkpointDue's ~3% of the EE thread in fights on the PC).
-    const uint64_t deferred = g_ps2xEeDeferred + EeScheduler::kGuestDispatchCycles;
-    if (g_ps2xEeCycleStats) [[unlikely]]
+    // The usual call stays in this function, so that it saves only the registers it needs itself: a call (no jump) inside
+    // the scheduler's budget, to a function that was called lately. Everything else is Other::run, which starts afresh.
+    struct Other
     {
-        ++g_ps2xEeCycleStatsCalls; // PS2X_EE_CYCLE_STATS
-        ps2xEeCycleStatsSite(targetPc | 0x80000000u);
-    }
-    if (g_ps2xEeDispatchFastPath && deferred < g_ps2xEeDeferBudget.load(std::memory_order_relaxed))
-    {
-        g_ps2xEeDeferred = deferred;
-    }
-    else if (m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
-    {
-        return false;
-    }
-
-    if (!isCall)
-    {
-        pushBranchEvent(2u, sourcePc, targetPc, ctx, 0u);
-        ++g_guestJumpSerial;
-        if (!hasFunction(targetPc))
-        {
-            reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
-        }
-
-        ctx->pc = targetPc;
-        return false;
-    }
-
-    static int s_singleLookup = -1; // plain global, not a guarded static (checked on every call)
-    if (s_singleLookup < 0)
-    {
-        const char *setting = std::getenv("PS2X_EE_SINGLE_LOOKUP");
-        s_singleLookup = (!setting || std::string_view(setting) != "0") ? 1 : 0;
-    }
-    const bool singleLookup = s_singleLookup != 0;
-    RecompiledFunction targetFn = nullptr;
-    if (singleLookup)
-    {
-        if (const RecompiledFunction *entry = functionTableEntry(rdram, targetPc))
-            targetFn = *entry;
-    }
-    else if (hasFunction(targetPc))
-        targetFn = lookupFunction(targetPc);
-    if (!targetFn)
-    {
-        reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
-
-        const MissingFunctionPolicy policy = missingFunctionPolicy();
-
-        if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
-        {
-            ctx->pc = fallthroughPc;
-            return true;
-        }
-
-        if (policy == MissingFunctionPolicy::ContinueToTarget)
+        PS2X_OWN_FRAME static bool run(PS2Runtime *self,
+                                       uint8_t *rdram,
+                                       R5900Context *ctx,
+                                       uint32_t targetPc,
+                                       uint32_t sourcePc,
+                                       uint32_t fallthroughPc,
+                                       GuestBranchKind kind,
+                                       const char *debugName)
         {
             ctx->pc = targetPc;
-            // if you need the app to keep open to open debug pannel change this to false
-            return false;
+            const bool isCall = (kind == GuestBranchKind::DirectCall || kind == GuestBranchKind::IndirectCall);
+
+            // Every inter-function transfer is also a deterministic EE safe point.
+            // Backward edges inside generated functions use eeCheckpointDue(), while
+            // self charge bounds straight-line call chains that have no local loop.
+            // The deferred-checkpoint budget first, as eeCheckpointDue does: inside it a call only adds its cycles, which is
+            // what EeScheduler::checkpointDue's deferred path does too, without the out-of-line call (that call from here was
+            // most of checkpointDue's ~3% of the EE thread in fights on the PC).
+            const uint64_t deferred = g_ps2xEeDeferred + EeScheduler::kGuestDispatchCycles;
+            if (g_ps2xEeCycleStats) [[unlikely]]
+            {
+                ++g_ps2xEeCycleStatsCalls; // PS2X_EE_CYCLE_STATS
+                ps2xEeCycleStatsSite(targetPc | 0x80000000u);
+            }
+            if (g_ps2xEeDispatchFastPath && deferred < g_ps2xEeDeferBudget.load(std::memory_order_relaxed))
+            {
+                g_ps2xEeDeferred = deferred;
+            }
+            else if (self->m_eeScheduler && self->m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles))
+            {
+                return false;
+            }
+
+            if (!isCall)
+            {
+                pushBranchEvent(2u, sourcePc, targetPc, ctx, 0u);
+                g_leanCalls > 0 ? ++g_leanJumpSerial : ++g_guestJumpSerial;
+                if (!self->hasFunction(targetPc))
+                {
+                    self->reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+                }
+
+                ctx->pc = targetPc;
+                return false;
+            }
+
+            static int s_singleLookup = -1; // plain global, not a guarded static (checked on every call)
+            if (s_singleLookup < 0)
+            {
+                const char *setting = std::getenv("PS2X_EE_SINGLE_LOOKUP");
+                s_singleLookup = (!setting || std::string_view(setting) != "0") ? 1 : 0;
+            }
+            const bool singleLookup = s_singleLookup != 0;
+            RecompiledFunction targetFn = nullptr;
+            const bool lean = singleLookup && (g_leanCalls > 0 || (g_leanCalls < 0 && readLeanCalls()));
+            if (lean)
+            {
+                LeanEntry &kept = g_leanEntries[(targetPc >> 2) & (kLeanEntries - 1u)];
+                if (kept.pc == targetPc && targetPc != 0u) [[likely]]
+                {
+                    targetFn = kept.fn;
+                    if (g_leanCalls == 2) [[unlikely]]
+                    {
+                        static uint64_t s_hits = 0u, s_wrong = 0u;
+                        const RecompiledFunction *entry = functionTableEntry(rdram, targetPc);
+                        if (!entry || *entry != targetFn)
+                            std::fprintf(stderr, "[ee] lean calls: STALE function for %08x (%llu)\n", targetPc, static_cast<unsigned long long>(++s_wrong));
+                        if ((++s_hits & 0x3FFFFFFu) == 0u)
+                            std::fprintf(stderr, "[ee] lean calls: %llu hits checked, %llu stale\n", static_cast<unsigned long long>(s_hits), static_cast<unsigned long long>(s_wrong));
+                    }
+                }
+                else if (const RecompiledFunction *entry = functionTableEntry(rdram, targetPc))
+                {
+                    targetFn = *entry;
+                    uint32_t slot = 0u;
+                    if (targetFn && generatedFunctionTableSlot(targetPc, slot))
+                        kept = {targetPc, targetFn};
+                }
+            }
+            else if (singleLookup)
+            {
+                if (const RecompiledFunction *entry = functionTableEntry(rdram, targetPc))
+                    targetFn = *entry;
+            }
+            else if (self->hasFunction(targetPc))
+                targetFn = self->lookupFunction(targetPc);
+            if (!targetFn)
+            {
+                self->reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
+
+                const MissingFunctionPolicy policy = self->missingFunctionPolicy();
+
+                if (policy == MissingFunctionPolicy::SkipCallDebug && isCall)
+                {
+                    ctx->pc = fallthroughPc;
+                    return true;
+                }
+
+                if (policy == MissingFunctionPolicy::ContinueToTarget)
+                {
+                    ctx->pc = targetPc;
+                    // if you need the app to keep open to open debug pannel change self to false
+                    return false;
+                }
+
+                return false;
+            }
+
+            if (lean)
+            {
+                g_leanHistory[g_leanHistoryNext & 63u] = targetPc;
+                if (++g_leanHistoryNext == 0u)
+                    g_leanHistoryNext = 64u;
+            }
+            else if (singleLookup)
+                pushDispatchPc(targetPc);
+            const uint32_t entryPc = ctx->pc;
+            const uint64_t jumpSerial = lean ? g_leanJumpSerial : g_guestJumpSerial;
+            const uint32_t sp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0));
+            pushBranchEvent(0u, sourcePc, targetPc, ctx, fallthroughPc);
+            targetFn(rdram, ctx, self);
+            pushBranchEvent(1u, targetPc, ctx->pc, ctx, fallthroughPc);
+
+            if (self->m_eeScheduler->transferPending() || self->m_eeScheduler->unwinding() || self->isStopRequested() || ctx->pc == 0u)
+            {
+                return false;
+            }
+
+            if (ctx->pc == entryPc && jumpSerial == (lean ? g_leanJumpSerial : g_guestJumpSerial))
+            {
+                ctx->pc = fallthroughPc;
+            }
+
+            return lean ? runEeTails(self, *self->m_eeScheduler, rdram, ctx, fallthroughPc, sp, jumpSerial) : ctx->pc == fallthroughPc;
         }
+    };
+    const LeanEntry &kept = g_leanEntries[(targetPc >> 2) & (kLeanEntries - 1u)];
+    const uint64_t deferred = g_ps2xEeDeferred + EeScheduler::kGuestDispatchCycles;
+    if ((kind != GuestBranchKind::DirectCall && kind != GuestBranchKind::IndirectCall) || kept.pc != targetPc || targetPc == 0u ||
+        g_leanCalls != 1 || !g_ps2xEeDispatchFastPath || deferred >= g_ps2xEeDeferBudget.load(std::memory_order_relaxed) ||
+        g_ps2xEeCycleStats || g_branchTraceSize != 0u) [[unlikely]]
+        return Other::run(this, rdram, ctx, targetPc, sourcePc, fallthroughPc, kind, debugName);
 
-        return false;
-    }
-
-    if (singleLookup)
-        pushDispatchPc(targetPc);
-    const uint32_t entryPc = ctx->pc;
-    const uint64_t jumpSerial = g_guestJumpSerial;
-    pushBranchEvent(0u, sourcePc, targetPc, ctx, fallthroughPc);
-    targetFn(rdram, ctx, this);
-    pushBranchEvent(1u, targetPc, ctx->pc, ctx, fallthroughPc);
-
+    g_ps2xEeDeferred = deferred;
+    ctx->pc = targetPc;
+    g_leanHistory[g_leanHistoryNext & 63u] = targetPc;
+    if (++g_leanHistoryNext == 0u)
+        g_leanHistoryNext = 64u;
+    const uint64_t jumpSerial = g_leanJumpSerial;
+    const uint32_t sp = static_cast<uint32_t>(_mm_extract_epi32(ctx->r[29], 0));
+    kept.fn(rdram, ctx, this);
     if (m_eeScheduler->transferPending() || m_eeScheduler->unwinding() || isStopRequested() || ctx->pc == 0u)
-    {
         return false;
-    }
-
-    if (ctx->pc == entryPc && jumpSerial == g_guestJumpSerial)
-    {
+    if (ctx->pc == targetPc && jumpSerial == g_leanJumpSerial)
         ctx->pc = fallthroughPc;
-    }
-
-    return ctx->pc == fallthroughPc;
+    if (ctx->pc == fallthroughPc && ((jumpSerial ^ g_leanJumpSerial) & ~(kTailSerial - 1u)) == 0u) [[likely]]
+        return true;
+    return runEeTails(this, *m_eeScheduler, rdram, ctx, fallthroughPc, sp, jumpSerial);
 }
 
 void PS2Runtime::SignalException(R5900Context *ctx, PS2Exception exception)
@@ -3342,31 +3596,44 @@ extern uint32_t g_ps2xEeLoopCap;
 // <cycles>: the loop's length in instructions, from the generated code (32 from code generated before it passed one).
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
-    if (g_ps2xEeCycleStats) [[unlikely]] // PS2X_EE_CYCLE_STATS: the back-edge's guest pc
-        if (R5900Context *context = m_eeScheduler->currentContext())
-            ps2xEeCycleStatsSite(context->pc & 0x7FFFFFFFu);
-    // PS2X_EE_LOOP_CYCLES (Kernel/EeScheduler.cpp): a fixed charge per backward branch (default 16), or under auto
-    // (g_ps2xEeLoopCycles 0) the loop path's weighted cost, capped.
-    cycles = g_ps2xEeLoopCycles ? g_ps2xEeLoopCycles : std::min(cycles, g_ps2xEeLoopCap);
-    const uint64_t deferred = g_ps2xEeDeferred + cycles;
-    if (deferred < g_ps2xEeDeferBudget.load(std::memory_order_relaxed))
+    // Inside the budget a loop only adds its cycles, without a register saved. Everything else is Other::run, which
+    // starts afresh.
+    struct Other
     {
-        g_ps2xEeDeferred = deferred;
-        return false;
-    }
-    static bool s_reported = false; // EE thread only; constant-initialized, so no guard
-    if (!s_reported) [[unlikely]]
-    {
-        s_reported = true;
-        if (const char *v = std::getenv("PS2X_EE_LOOP_CYCLES"); v && *v)
-            std::cerr << "[ee] PS2X_EE_LOOP_CYCLES=" << v << ": "
-                      << (g_ps2xEeLoopCycles ? std::to_string(g_ps2xEeLoopCycles) + " cycles per loop"
-                                             : "weighted loop cost, at most " + std::to_string(g_ps2xEeLoopCap))
-                      << std::endl;
-    }
-    if (ps2x::ee_idle::g_enabled) [[unlikely]]
-        ps2x::ee_idle::atCheckpoint(*this); // PS2X_EE_IDLE: the game's idle loops
-    return m_eeScheduler->checkpointDue(cycles);
+        PS2X_OWN_FRAME static bool run(PS2Runtime *self, uint32_t cycles) noexcept
+        {
+            if (g_ps2xEeCycleStats) [[unlikely]] // PS2X_EE_CYCLE_STATS: the back-edge's guest pc
+                if (R5900Context *context = self->m_eeScheduler->currentContext())
+                    ps2xEeCycleStatsSite(context->pc & 0x7FFFFFFFu);
+            // PS2X_EE_LOOP_CYCLES (Kernel/EeScheduler.cpp): a fixed charge per backward branch (default 16), or under auto
+            // (g_ps2xEeLoopCycles 0) the loop path's weighted cost, capped.
+            cycles = g_ps2xEeLoopCycles ? g_ps2xEeLoopCycles : std::min(cycles, g_ps2xEeLoopCap);
+            const uint64_t deferred = g_ps2xEeDeferred + cycles;
+            if (deferred < g_ps2xEeDeferBudget.load(std::memory_order_relaxed))
+            {
+                g_ps2xEeDeferred = deferred;
+                return false;
+            }
+            static bool s_reported = false; // EE thread only; constant-initialized, so no guard
+            if (!s_reported) [[unlikely]]
+            {
+                s_reported = true;
+                if (const char *v = std::getenv("PS2X_EE_LOOP_CYCLES"); v && *v)
+                    std::cerr << "[ee] PS2X_EE_LOOP_CYCLES=" << v << ": "
+                              << (g_ps2xEeLoopCycles ? std::to_string(g_ps2xEeLoopCycles) + " cycles per loop"
+                                                     : "weighted loop cost, at most " + std::to_string(g_ps2xEeLoopCap))
+                              << std::endl;
+            }
+            if (ps2x::ee_idle::g_enabled) [[unlikely]]
+                ps2x::ee_idle::atCheckpoint(*self); // PS2X_EE_IDLE: the game's idle loops
+            return self->m_eeScheduler->checkpointDue(cycles);
+        }
+    };
+    const uint64_t deferred = g_ps2xEeDeferred + (g_ps2xEeLoopCycles ? g_ps2xEeLoopCycles : std::min(cycles, g_ps2xEeLoopCap));
+    if (deferred >= g_ps2xEeDeferBudget.load(std::memory_order_relaxed) || g_ps2xEeCycleStats) [[unlikely]]
+        return Other::run(this, cycles);
+    g_ps2xEeDeferred = deferred;
+    return false;
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)
@@ -3629,6 +3896,7 @@ void PS2Runtime::run()
     bool hadHash = false;
     ps2_host_display::FpsOverlay fpsOverlay;
     bool panelOpen = false; // the settings panel, as of the last host frame
+    bool panelMoves = false;
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         if (hostWindowMinimized())
@@ -3680,8 +3948,9 @@ void PS2Runtime::run()
         {
             static uint64_t lastPresentedField = 0u;
             const auto waitStart = std::chrono::steady_clock::now();
+            const auto waitMost = std::chrono::milliseconds(panelMoves ? 16 : 50); // no field comes while the game is held
             while (eeScheduler().currentVSyncTick() == lastPresentedField && !isStopRequested() &&
-                   std::chrono::steady_clock::now() - waitStart < std::chrono::milliseconds(50))
+                   std::chrono::steady_clock::now() - waitStart < waitMost)
             {
                 m_gs.latchDeclinedPresent(); // this field's present was declined after its latch
                 std::this_thread::sleep_for(std::chrono::microseconds(250));
@@ -3822,7 +4091,7 @@ void PS2Runtime::run()
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - iconClock).count();
             ps2_save_icon::layout(hostWindowWidth(), hostWindowHeight(), seconds,
                                   [](int x0, int y0, int x1, int y1, uint32_t rgb, float alpha)
-                                  { hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, rgb == 0u ? HostColor::Black : HostColor::White, alpha); });
+                                  { hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, hostRgb(rgb), alpha); });
         }
         }
         const auto swapStart = tracingFrames ? PresentClock::now() : presentStart;
@@ -3889,6 +4158,7 @@ void PS2Runtime::run()
         // keys below that act on the game wait.
         const ps2x::hold::PanelResult panel = ps2x::hold::panelFrame(fpsOverlay.visible);
         panelOpen = panel.open;
+        panelMoves = panel.moves;
         if (panel.fps >= 0 && fpsOverlay.visible != (panel.fps != 0))
         {
             fpsOverlay.visible = panel.fps != 0;

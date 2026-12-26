@@ -39,4 +39,7 @@ namespace ps2_widescreen
         const float r = ratio(mode);
         return r > 0.0f ? r / kGameRatio : 1.0f;
     }
+
+    // How much narrower the last 2D call that is not as wide as the screen was drawn; 1 for as the game has it. EE thread only.
+    inline float g_squeeze2d = 1.0f;
 }

@@ -59,6 +59,9 @@ namespace toa::render
         // capture check per group of a block row's pixels (8, 16 or 32 by format) instead of per pixel; the same stores,
         // counters, page versions and masks as n5-1's loop.
         void setUploadSpan(bool on) { m_uploadSpan = on; }
+        // upload-1224 (with setUploadSpan): CT32, CT16 and CT16S on whole blocks go a block at a time, the same bytes and versions (the game sends nearly all textures so).
+        void setUploadBlocks(bool on) { m_uploadBlocks = on; }
+        uint64_t uploadBlocks() const { return m_blocksStored; }
         uint64_t uploadSpanGroups() const { return m_spanGroups; } // groups the n6-1 loop stored
         // n5-2 (PS2X_NATIVE_PALETTE_CACHE, default off): paletteHash() keeps its latest results per CLUT version and
         // the registers it reads, and a CLUT load that leaves every entry as it was keeps clutVersion() (the draw
@@ -199,6 +202,8 @@ namespace toa::render
         bool m_fastUpload = false;                 // n5-1
         uint64_t m_fastPixels = 0;
         bool m_uploadSpan = false;                 // n6-1
+        bool m_uploadBlocks = true;                // upload-1224
+        uint64_t m_blocksStored = 0;
         uint64_t m_spanGroups = 0;
         bool m_paletteCache = false;               // n5-2
         uint64_t m_clutLoads = 0, m_clutSame = 0;

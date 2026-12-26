@@ -39,7 +39,10 @@
 #include "runtime/gs/gs_flip_hold.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include "whole_call.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -333,11 +336,13 @@ namespace detail
     inline void setViewWindow(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         g_rdram = rdram;
-        const bool entry = ctx->pc == kSetViewWindow;
-        const uint32_t ra = GPR_U32(ctx, 31), cam = GPR_U32(ctx, 4);
+        static Whole<uint32_t> call; // the camera
+        if (ctx->pc == kSetViewWindow)
+            call.begin(ctx, GPR_U32(ctx, 4));
         sub_00194358_0x194358(rdram, ctx, runtime);
-        if (!entry || ctx->pc != ra) // a resume inside, or the call did not finish here: leave it
+        if (!call.ended(ctx)) // it stopped half way: the rest comes later
             return;
+        const uint32_t ra = call.ra, cam = call.keep;
         const bool mainCam = cam == mainCamera(rdram, ctx, runtime);
         bool widened = false;
         if (mainCam && g_k != 1.0f)
@@ -754,6 +759,59 @@ namespace detail
         return slots;
     }
 
+    // The changes into and out of a battle draw over the whole picture in pieces, each its own Im2D call, so the size of
+    // a call does not tell: none of them is squeezed.
+    // In: the battle overlay copies the last picture (raster at work +8) and lets it break into pieces (0x6A8370) that
+    // tumble away. The copy is already the wide picture. A piece's u, v is where it was cut from; the game turned it as
+    // if the frame were 4:3, so the share of x that comes from v (and of y from u) is put right for the wide frame and
+    // a turning piece keeps its shape. A piece that has not turned stays exactly where it is.
+    // Out: 480 black lines (vertex buffer work +0x80D00, 0x68F010) grow from the left edge.
+    constexpr uint32_t kBattleWork = TOA_A(0x5D86E0u), kTexRaster = TOA_A(0x5D7A30u);
+    inline bool battleChange(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t verts, uint32_t n)
+    {
+        const uint32_t game = READ32(kGamePtr), work = READ32(kBattleWork);
+        if (!game || !work || (READ32(ADD32(game, 0x3ACu)) & 0xFFFu) != 8u)
+            return false;
+        if (verts == work + 0x80D00u)
+            return true;
+        const uint32_t raster = READ32(kTexRaster);
+        if (!raster || raster != READ32(ADD32(work, 8u)))
+            return false;
+        if (n != 3u && n != 4u)
+            return true;
+        float x[4], y[4], u[4], v[4], mx = 0.0f, my = 0.0f, mu = 0.0f, mv = 0.0f;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const uint32_t p = verts + i * 0x40u;
+            x[i] = asFloat(READ32(p)), y[i] = asFloat(READ32(p + 4u)), u[i] = asFloat(READ32(p + 0x10u)), v[i] = asFloat(READ32(p + 0x14u));
+            mx += x[i], my += y[i], mu += u[i], mv += v[i];
+        }
+        const float part = 1.0f / static_cast<float>(n);
+        mx *= part, my *= part, mu *= part, mv *= part;
+        // x = mx + a u + b v, y = my + c u + d v over the piece (least squares; exact, a turn is linear)
+        float uu = 0.0f, uv = 0.0f, vv = 0.0f, xu = 0.0f, xv = 0.0f, yu = 0.0f, yv = 0.0f;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const float du = u[i] - mu, dv = v[i] - mv, dx = x[i] - mx, dy = y[i] - my;
+            uu += du * du, uv += du * dv, vv += dv * dv, xu += dx * du, xv += dx * dv, yu += dy * du, yv += dy * dv;
+        }
+        const float det = uu * vv - uv * uv;
+        if (!(det > 1e-4f * uu * vv))
+            return true; // no area
+        const float b = (xv * uu - xu * uv) / det, c = (yu * vv - yv * uv) / det;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            // The vertices are the game's own scratch for this one call: nothing reads them later.
+            const float ex = b * (v[i] - mv) * (1.0f / g_kNow - 1.0f), ey = c * (u[i] - mu) * (g_kNow - 1.0f);
+            if (std::fabs(ex) > 0.01f || std::fabs(ey) > 0.01f)
+            {
+                WRITE32(verts + i * 0x40u, asBits(x[i] + ex));
+                WRITE32(verts + i * 0x40u + 4u, asBits(y[i] + ey));
+            }
+        }
+        return true;
+    }
+
     // Im2D primitive handler wrapper: (a0 pipe, a1 0, a2 vertices, a3 count) or, indexed, (a2 vertices, a3 indices
     // u16, t0 index count).
     template <uint32_t kEntry, void (*kOrig)(uint8_t *, R5900Context *, PS2Runtime *), bool kIndexed>
@@ -797,7 +855,10 @@ namespace detail
         const uint32_t ra = GPR_U32(ctx, 31), sp = GPR_U32(ctx, 29);
         Pending *rec = takeRecord(kEntry, ra, sp, false, verts, nullptr, n);
         if (!rec)
+        {
+            ps2_widescreen::g_squeeze2d = 1.0f;
             return kOrig(rdram, ctx, runtime);
+        }
         uint32_t *saved = rec->saved;
         float lo = 1e30f, hi = -1e30f;
         for (uint32_t i = 0; i < n; ++i)
@@ -812,13 +873,16 @@ namespace detail
         const float c = 0.5f * static_cast<float>(w);
         // A call wholly outside the 4:3 frame is something the game keeps out of sight (labels parked off the screen):
         // squeezed, it would land in the wide side bands. It is drawn where the game put it, and the frame cuts it off.
-        const bool wide = hi - lo >= 0.95f * static_cast<float>(w) || hi <= 0.0f || lo >= static_cast<float>(w);
+        const bool wide = battleChange(rdram, ctx, runtime, verts, n) || hi - lo >= 0.95f * static_cast<float>(w) || hi <= 0.0f || lo >= static_cast<float>(w);
         const uint32_t gen = rec->gen;
         if (wide)
             rec->used = false;
         else
+        {
+            ps2_widescreen::g_squeeze2d = g_kNow;
             for (uint32_t i = 0; i < n; ++i)
                 WRITE32(verts + i * 0x40u, asBits(c + (asFloat(saved[i]) - c) / g_kNow));
+        }
         kOrig(rdram, ctx, runtime);
         if (!wide)
             finishCall(rdram, ctx, runtime, rec, gen);
@@ -1005,11 +1069,15 @@ namespace detail
 
     inline void toolkitCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const bool entry = ctx->pc == kToolkitCamera;
-        const uint32_t ra = GPR_U32(ctx, 31), cam = GPR_U32(ctx, 4);
+        static Whole<uint32_t> call; // the camera
+        if (ctx->pc == kToolkitCamera)
+            call.begin(ctx, GPR_U32(ctx, 4));
         sub_00308900_0x308900(rdram, ctx, runtime);
         g_portrait = {};
-        if (!entry || ctx->pc != ra || cam == 0u || g_k == 1.0f || cam != mainCamera(rdram, ctx, runtime) || !inSkit(rdram, ctx, runtime))
+        if (!call.ended(ctx))
+            return;
+        const uint32_t cam = call.keep;
+        if (cam == 0u || g_k == 1.0f || cam != mainCamera(rdram, ctx, runtime) || !inSkit(rdram, ctx, runtime))
             return;
         const float h = asFloat(READ32(kToolkitWindow + 4u)), w = h * (4.0f / 3.0f);
         if (!(h > 0.0f) || !(asFloat(READ32(kToolkitWindow)) > w))
@@ -1044,10 +1112,18 @@ namespace detail
 
     inline void toolkitMatrix(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t ra = GPR_U32(ctx, 31), shape = GPR_U32(ctx, 18);
-        const bool ours = ctx->pc == kToolkitMatrix && ra == kShapeRa;
+        static Whole<uint32_t> call; // the shape
+        if (ctx->pc == kToolkitMatrix)
+        {
+            call.open = false;
+            if (GPR_U32(ctx, 31) == kShapeRa)
+                call.begin(ctx, GPR_U32(ctx, 18));
+        }
         sub_00308D60_0x308d60(rdram, ctx, runtime);
-        if (!ours || ctx->pc != ra || g_kNow == 1.0f || !inSkit(rdram, ctx, runtime))
+        if (!call.ended(ctx))
+            return;
+        const uint32_t shape = call.keep;
+        if (g_kNow == 1.0f || !inSkit(rdram, ctx, runtime))
             return;
         const float page = asFloat(READ32(kToolkitWindow)) * asFloat(READ32(kToolkitDepth)); // its width in camera space
         Span span;
@@ -1145,6 +1221,7 @@ inline void install(PS2Runtime &runtime)
     const char *mode = std::getenv("PS2X_WIDESCREEN");
     g_k = parseK(mode);
     g_kNow = g_k;
+    ps2_widescreen::g_squeeze2d = g_k;
     const char *probe = std::getenv("PS2X_WIDESCREEN_PROBE");
     g_probe = probe && !std::strcmp(probe, "1");
     if (mode && *mode && g_k == 1.0f && std::strcmp(mode, "off") && std::strcmp(mode, "0"))
@@ -1163,7 +1240,7 @@ inline void install(PS2Runtime &runtime)
         std::fprintf(stderr, "[gs] flip hold: the show-raster hook is not bound: off\n");
     if (g_k == 1.0f && !g_probe)
         return;
-    bool bound = runtime.replaceFunction(kSetViewWindow, &setViewWindow);
+    bool bound = bindEntries(runtime, kSetViewWindow, &setViewWindow);
     bound = runtime.replaceFunction(kTransform, &transformPoint) && bound;
     bound = runtime.replaceFunction(kViewBuildPersp, &viewBuild<kViewBuildPersp, &sub_00193658_0x193658, true>) && bound;
     bound = runtime.replaceFunction(kViewBuildPar, &viewBuild<kViewBuildPar, &sub_00193D70_0x193d70, false>) && bound;
@@ -1178,8 +1255,8 @@ inline void install(PS2Runtime &runtime)
     bound = runtime.replaceFunction(kFrameEnd, &frameEnd) && bound; // census counters; the logo check
     bound = runtime.replaceFunction(TOA_A(0x1BACF0u), &im2dPtrHandler<TOA_A(0x1BACF0u), &sub_001BACF0_0x1bacf0, 2>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BAE58u), &im2dPtrHandler<TOA_A(0x1BAE58u), &sub_001BAE58_0x1bae58, 3>) && bound;
-    bound = runtime.replaceFunction(kToolkitCamera, &toolkitCamera) && bound;
-    bound = runtime.replaceFunction(kToolkitMatrix, &toolkitMatrix) && bound;
+    bound = bindEntries(runtime, kToolkitCamera, &toolkitCamera) && bound;
+    bound = bindEntries(runtime, kToolkitMatrix, &toolkitMatrix) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB008u), &im2dHandler<TOA_A(0x1BB008u), &sub_001BB008_0x1bb008, false>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB398u), &im2dHandler<TOA_A(0x1BB398u), &sub_001BB398_0x1bb398, false>) && bound;
     bound = runtime.replaceFunction(TOA_A(0x1BB730u), &im2dHandler<TOA_A(0x1BB730u), &sub_001BB730_0x1bb730, false>) && bound;

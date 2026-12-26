@@ -158,31 +158,33 @@ namespace
     }
 }
 
-void installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
+bool installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
 {
     g_exp = factor(section, TOA_S("ExpMultiplier"));
     g_gald = factor(section, TOA_S("GaldMultiplier"));
     g_arte = factor(section, TOA_S("ArteUsageMultiplier"));
     if (g_exp == 1 && g_gald == 1 && g_arte == 1)
-        return;
+        return false;
     const bool win = (g_exp == 1 && g_gald == 1) || runtime.replaceFunction(kGradeAdd, &gradeAdd);
     const bool arte = g_arte == 1 || runtime.replaceFunction(kArteAdd, &arteAdd);
     std::fprintf(stderr, "[cheats] multipliers: exp x%d, gald x%d, arte usage x%d%s\n", g_exp, g_gald, g_arte,
                  win && arte ? "" : " (could not bind every one: the game's own numbers stay there)");
+    return true;
 }
 
-void installNoEncounters(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
+bool installNoEncounters(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
 {
     const char *key = TOA_S("NoEncounters");
     const auto it = section.find(key);
     if (it == section.end() || it->second.empty() || it->second == "0")
-        return;
+        return false;
     if (it->second != "1")
     {
         std::fprintf(stderr, "[cheats] toa.ini [Cheats] %s is not 0 or 1: 0 used\n", key);
-        return;
+        return false;
     }
     const bool bound = runtime.replaceFunction(kSymbolContact, &symbolContact);
     std::fprintf(stderr, "[cheats] no encounters in towns and dungeons%s\n", bound ? "" : " (could not bind it: off)");
+    return bound;
 }
 }

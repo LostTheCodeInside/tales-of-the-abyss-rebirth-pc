@@ -18,6 +18,17 @@ namespace ps2x::iop::detail
     // both mixes stay equal with the knob on. No makeup gain: the limited mix is within 0.3 dB of the clamped one.
     inline constexpr bool kSpuHeadroomDefault = true; // the default when PS2X_SPU2_HEADROOM is unset (user 11-16: ON)
 
+    // spumix-1225: PS2X_SPU2_FASTMIX=0 mixes with the loops as they were (SndEngine::render); the output is the same either way.
+    inline bool spuFastMix()
+    {
+        static const bool on = []
+        {
+            const char *v = std::getenv("PS2X_SPU2_FASTMIX");
+            return !v || *v != '0';
+        }();
+        return on;
+    }
+
     inline bool spuHeadroom()
     {
         static const bool on = []
@@ -61,7 +72,61 @@ namespace ps2x::iop::detail
             return {out(d[0]), out(d[1])};
         }
 
+        // spumix-1225: process() for `frames` frames, the same output and state bit for bit. The minimum and the average
+        // of the look-ahead window are only worked out while the window holds a frame over the ceiling (else both are
+        // exactly 1), and the rounding (half away from zero, as std::lround) is done in place.
+        void processBlock(const int32_t *left, const int32_t *right, int16_t *out, size_t frames)
+        {
+            const auto loud = [](const std::array<double, kLook> &a) { return static_cast<size_t>(std::count_if(a.begin(), a.end(), [](double v) { return v < 1.0; })); };
+            size_t loudNeed = loud(m_need);
+            size_t loudHold = loud(m_hold);
+            size_t pos = m_pos;
+            double gain = m_gain;
+            const auto round = [](double v)
+            {
+                const int32_t whole = static_cast<int32_t>(v);
+                const double rest = v - whole; // exact
+                const int32_t r = whole + (rest >= 0.5 ? 1 : 0) - (rest <= -0.5 ? 1 : 0);
+                return static_cast<int16_t>(std::clamp(r, -32768, 32767));
+            };
+            for (size_t i = 0u; i < frames; ++i)
+            {
+                const int32_t peak = std::max(std::abs(left[i]), std::abs(right[i]));
+                const double need = peak > static_cast<int32_t>(kCeiling) ? kCeiling / peak : 1.0;
+                loudNeed = loudNeed + (need < 1.0 ? 1u : 0u) - (m_need[pos] < 1.0 ? 1u : 0u);
+                m_need[pos] = need;
+                const double hold = loudNeed != 0u ? lowest(m_need) : 1.0;
+                loudHold = loudHold + (hold < 1.0 ? 1u : 0u) - (m_hold[pos] < 1.0 ? 1u : 0u);
+                m_hold[pos] = hold;
+                double target = 1.0;
+                if (loudHold != 0u)
+                {
+                    double sum = 0.0;
+                    for (double v : m_hold)
+                        sum += v; // in this order: the rounding is part of the output
+                    target = sum / static_cast<double>(kLook);
+                }
+                gain = target < gain ? target : gain + (target - gain) * kRelease;
+                m_delay[pos] = {static_cast<double>(left[i]), static_cast<double>(right[i])};
+                pos = pos + 1u == kLook ? 0u : pos + 1u;
+                const std::array<double, 2> &d = m_delay[pos];
+                out[i * 2u] = round(d[0] * gain);
+                out[i * 2u + 1u] = round(d[1] * gain);
+            }
+            m_pos = pos;
+            m_gain = gain;
+        }
+
     private:
+        static double lowest(const std::array<double, kLook> &a)
+        {
+            std::array<double, 8> m{1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+            for (size_t i = 0u; i < kLook; i += 8u)
+                for (size_t k = 0u; k < 8u; ++k)
+                    m[k] = a[i + k] < m[k] ? a[i + k] : m[k];
+            return *std::min_element(m.begin(), m.end());
+        }
+
         static constexpr double kCeiling = 31650.0; // -0.3 dBFS
         static constexpr double kRelease = 1.0 / 2880.0; // ~60 ms time constant at 48 kHz (1 - exp(-1/2880) ~ 1/2880)
         std::array<double, kLook> m_need = filled(1.0);

@@ -43,7 +43,7 @@ button { font: inherit; }
   text-decoration: none;
   border-radius: var(--md-sys-shape-corner-medium);
 }
-.rail__item:focus-visible { outline-offset: -2px; }
+.rail__item:is(:focus-visible, .pad-focus) { outline-offset: -2px; }
 .rail__indicator {
   position: relative;
   display: grid;
@@ -117,7 +117,7 @@ button { font: inherit; }
 .rail-update > .icon { width: 20px; height: 20px; margin-bottom: 2px; }
 .rail-update__title { font: var(--md-sys-typescale-title-small); font-weight: 700; }
 .rail-update__line { font: var(--md-sys-typescale-label-small); letter-spacing: 0; }
-.rail-update__line--muted { opacity: 0.8; }
+.rail-update__line--muted { opacity: 0.9; }
 .rail-update .progress {
   width: 100%;
   margin: 6px 0 2px;
@@ -185,6 +185,7 @@ button { font: inherit; }
   overflow: auto;
   scrollbar-gutter: stable;
 }
+.pad-focus { scroll-margin: 72px 0; }
 .page {
   max-width: 1040px;
   padding: 36px 40px 48px;
@@ -394,6 +395,7 @@ button { font: inherit; }
   overflow-wrap: anywhere;
   user-select: text;
 }
+.log:is(:focus-visible, .pad-focus) { outline-offset: -3px; } /* its card cuts off what is outside */
 .log:empty { height: auto; }
 .log:empty::before {
   content: "toa.exe writes here while it runs. The whole log is kept in logs\\last_run.log.";
@@ -435,20 +437,6 @@ button { font: inherit; }
 .banner__lead { margin-top: 8px; max-width: 52ch; color: var(--md-sys-color-on-surface-variant); }
 .banner__actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 18px; }
 @media (max-width: 860px) { .banner { grid-template-columns: minmax(0, 1fr); } }
-
-.jump { display: flex; gap: 4px; flex-wrap: wrap; margin: 18px 0 0 -12px; }
-.jump__item {
-  height: 36px;
-  padding: 0 12px;
-  border: none;
-  border-radius: var(--md-sys-shape-corner-full);
-  background: transparent;
-  color: var(--md-sys-color-primary);
-  font: var(--md-sys-typescale-label-large);
-  cursor: pointer;
-}
-.jump__item:hover { background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent); }
-.jump__item:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
 
 .preview { display: grid; gap: 10px; justify-items: start; }
 .preview__screen {
@@ -607,7 +595,7 @@ button { font: inherit; }
 /* the window's minimum width (860): the pad's padding and gaps shrink so it fits the pane (no sideways scroll) */
 @media (max-width: 960px) {
   .padmap__top { padding: 0 32px; }
-  .padmap__body { gap: 14px 12px; padding: 22px 24px 26px; }
+  .padmap__body { gap: 14px 12px; padding: 22px 20px 26px; }
   .padmap__middle { flex-direction: column; }
 }
 .padmap__stick-label { font: var(--md-sys-typescale-label-small); color: var(--md-sys-color-on-surface-variant); text-align: center; }
@@ -640,7 +628,7 @@ button { font: inherit; }
 .key[data-face="Circle"] { color: var(--toa-face-circle); }
 .key[data-face="Cross"] { color: var(--toa-face-cross); }
 .key[data-face="Square"] { color: var(--toa-face-square); }
-.key.is-unbound { background: transparent; box-shadow: inset 0 0 0 1px var(--md-sys-color-outline-variant); color: var(--md-sys-color-outline); }
+.key.is-unbound { background: transparent; box-shadow: inset 0 0 0 1px var(--md-sys-color-outline-variant); color: var(--md-sys-color-on-surface-variant); }
 .key.is-selected { box-shadow: inset 0 0 0 2px var(--md-sys-color-primary); }
 /* Pressed on the gamepad or keyboard right now: the live input check. */
 .key.is-live {
@@ -716,7 +704,7 @@ button { font: inherit; }
   isolation: isolate;
 }
 .bind__caps { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; min-width: 0; }
-.bind__none { color: var(--md-sys-color-outline); font: var(--md-sys-typescale-body-medium); }
+.bind__none { color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-body-medium); }
 .bind__clear { opacity: 0; }
 .bind:hover .bind__clear,
 .bind:focus-within .bind__clear { opacity: 1; }
@@ -785,7 +773,7 @@ button { font: inherit; }
 .mc__slot { position: relative; font: 700 32px/1 var(--md-ref-typeface-brand); color: var(--md-sys-color-on-surface); mix-blend-mode: difference; }
 .mc.is-empty::before { background: var(--md-sys-color-outline-variant); }
 .mc.is-empty .mc__body { background: transparent; box-shadow: inset 0 0 0 2px var(--md-sys-color-outline-variant); }
-.mc.is-empty .mc__slot { color: var(--md-sys-color-outline); mix-blend-mode: normal; }
+.mc.is-empty .mc__slot { color: var(--md-sys-color-on-surface-variant); mix-blend-mode: normal; }
 .mc.is-bad .mc__body { box-shadow: inset 0 0 0 2px var(--md-sys-color-error); }
 .mc--small { --mc-w: 36px; --mc-h: 44px; }
 .mc--small .mc__body { border-radius: 5px 5px 8px 8px; }
@@ -936,7 +924,9 @@ button { font: inherit; }
 .tree__control { display: inline-flex; align-items: center; gap: 2px; }
 
 .appearance { display: grid; gap: 14px; padding: 16px 20px 20px; }
-.themes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.themes { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.theme { grid-column: span 2; }
+.theme:nth-child(n + 4) { grid-column: span 3; } /* the two looks of their own, under system, light and dark */
 .theme {
   display: grid;
   gap: 8px;
@@ -972,6 +962,15 @@ button { font: inherit; }
 }
 .mini--light { --mini-surface: #f6faf8; --mini-rail: #dfe3e2; --mini-primary: #006a64; --mini-line: #b9c0be; }
 .mini--dark { --mini-surface: #101414; --mini-rail: #1c2020; --mini-primary: #8ce4dc; --mini-line: #3f4947; }
+/* the two looks (abyss.css, score.css), in fixed colours: each is shown while another one is on */
+.mini--abyss { --mini-surface: linear-gradient(#69500e, #69500e) 100% 8px / 76% 9px no-repeat, linear-gradient(#efead2, #efead2) 100% 17px / 76% 28px no-repeat, #d8c68d; --mini-primary: #8c1c22; --mini-line: #a58a45; }
+.mini--abyss .mini__rail { inset: 8px auto 7px 5%; border-radius: 3px; background: repeating-linear-gradient(#ece5c6 0 5px, transparent 5px 8px) 50% 4px / 72% 29px no-repeat, #4e3223; }
+.mini--abyss .mini__bar { left: 32%; top: 23px; height: 7px; border-radius: 1px; }
+.mini--abyss .mini__line { left: 32%; top: 35px; right: 8%; height: 2px; border-radius: 0; }
+.mini--score { --mini-surface: radial-gradient(circle, transparent 12px, #efebde 12px 13.5px, transparent 13.5px) 100% 50% / 48px 48px no-repeat, #2b1837; --mini-primary: #efebde; --mini-line: #d7a7f3; }
+.mini--score .mini__rail { width: 19px; left: 7%; background: repeating-linear-gradient(to right, #775f86 0 1px, transparent 1px 3px); }
+.mini--score .mini__bar { top: 18px; width: 30%; height: 11px; }
+.mini--score .mini__line { top: 38px; right: 42%; height: 2px; }
 .mini__rail { position: absolute; inset: 0 auto 0 0; width: 18%; background: var(--mini-rail); }
 .mini__bar { position: absolute; left: 28%; top: 24%; width: 38%; height: 9px; border-radius: 5px; background: var(--mini-primary); }
 .mini__line { position: absolute; left: 28%; top: 58%; right: 12%; height: 5px; border-radius: 3px; background: var(--mini-line); }
@@ -1073,15 +1072,46 @@ button { font: inherit; }
 .cache-size__custom .field { width: 88px; height: 40px; padding: 0 12px; border-radius: var(--md-sys-shape-corner-extra-small); border: 1px solid var(--md-sys-color-outline);
   background: transparent; color: inherit; font: inherit; }
 .cache-size__custom .field:disabled { border-color: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent); color: color-mix(in srgb, var(--md-sys-color-on-surface) 38%, transparent); }
-.cache-size__custom .field:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 0; border-color: var(--md-sys-color-primary); }
+.cache-size__custom .field:is(:focus-visible, .pad-focus) { outline: 2px solid var(--md-sys-color-primary); outline-offset: 0; border-color: var(--md-sys-color-primary); }
 .cache-size__usage, .cache-size__warn { min-height: 20px; }
 .cache-size__warn { color: var(--md-sys-color-tertiary); }
 
 /* ---- Wide windows (launcher-wide-1203) ---------------------------------------------------------------------
    From 1200 px the page group is centred instead of hugging the rail. Play splits into the hero and a supporting
-   column from 1440 px; Settings gets its sections as a sticky tab column beside the cards. Below 1200 px nothing
-   here applies. */
-.side-tabs { display: none; }
+   column from 1440 px. The tabs of Settings, a row over the card, become a column beside it. */
+.side-tabs {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 0;
+  background: var(--md-sys-color-surface-container-low);
+}
+.side-tabs__item {
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 16px;
+  border: none;
+  border-radius: var(--md-sys-shape-corner-full);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  font: var(--md-sys-typescale-label-large);
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
+}
+.side-tabs__item:hover { background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent); }
+.side-tabs__item:is(:focus-visible, .pad-focus) { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
+.side-tabs__item[aria-current] {
+  background: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+.side-tabs ~ .card-header { margin-top: 8px; }
+@media (prefers-reduced-motion: reduce) { .side-tabs__item { transition: none; } }
+@media (max-width: 1199.98px) { .pane:has(#page-settings:not([hidden])) { scroll-padding-top: 72px; } } /* a focused control never ends up under the tabs */
 @media (min-width: 1200px) {
   .page { max-width: 1280px; margin-inline: auto; }
 
@@ -1093,8 +1123,7 @@ button { font: inherit; }
   }
   #page-settings > * { grid-column: 2; }
   #page-settings > .banner { grid-column: 1 / -1; }
-  #page-settings > .banner + .side-tabs + .card-header { margin-top: 12px; } /* the banner's 16 px no longer folds in */
-  #page-settings .banner .jump { display: none; }
+  #page-settings > .side-tabs ~ .card-header { margin-top: 12px; } /* the banner's 16 px no longer folds in */
   #page-settings > .side-tabs {
     grid-column: 1;
     grid-row: 2 / -1;
@@ -1105,26 +1134,7 @@ button { font: inherit; }
     gap: 2px;
     padding-top: 12px;
   }
-  .side-tabs__item {
-    display: flex;
-    align-items: center;
-    height: 48px;
-    padding: 0 16px;
-    border: none;
-    border-radius: var(--md-sys-shape-corner-full);
-    background: transparent;
-    color: var(--md-sys-color-on-surface-variant);
-    font: var(--md-sys-typescale-label-large);
-    text-align: start;
-    cursor: pointer;
-    transition: background-color var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
-  }
-  .side-tabs__item:hover { background: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent); }
-  .side-tabs__item:focus-visible { outline: 2px solid var(--md-sys-color-primary); outline-offset: 2px; }
-  .side-tabs__item[aria-current] {
-    background: var(--md-sys-color-secondary-container);
-    color: var(--md-sys-color-on-secondary-container);
-  }
+  .side-tabs__item { height: 48px; }
 }
 @media (min-width: 1440px) {
   .page { max-width: 1440px; }
@@ -1138,7 +1148,6 @@ button { font: inherit; }
   #page-play > .art { grid-column: 1 / -1; }
   #page-play > .hero { grid-column: 1; grid-row: span 3; align-self: start; }
 }
-@media (min-width: 1200px) and (prefers-reduced-motion: reduce) { .side-tabs__item { transition: none; } }
 /* Stop asked: the disc stops turning while the launcher waits for the game to end. */
 .hero.is-closing .disc.is-spinning .disc__label { animation-play-state: paused; }
 .hero__actions { display: flex; flex-wrap: wrap; gap: 4px 8px; margin-left: -12px; }
@@ -1148,3 +1157,29 @@ button { font: inherit; }
 .import-list .item { min-height: 56px; padding: 8px 0; }
 .import-list .item:first-child { border-top: 0; }
 .import-list .item__title { color: var(--md-sys-color-on-surface); }
+
+/* ---- Achievements ---- */
+.feat { grid-template-columns: 36px minmax(0, 1fr) auto; gap: 4px 16px; }
+.seal { position: relative; width: 32px; height: 32px; border-radius: 50%; background: conic-gradient(var(--md-sys-color-primary) calc(var(--part) * 360deg), var(--md-sys-color-outline-variant) 0);
+  -webkit-mask: radial-gradient(circle, transparent 0 12px, #000 12.5px); }
+.seal.is-got { background: var(--md-sys-color-primary); -webkit-mask: none; }
+.seal.is-got::after { content: ""; position: absolute; inset: 8px 10px; background: var(--md-sys-color-on-primary); clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%); }
+.seal--hidden { background: repeating-conic-gradient(var(--md-sys-color-outline) 0 20deg, transparent 0 40deg); }
+.feat__end { min-width: 96px; text-align: right; font: var(--md-sys-typescale-body-medium); font-variant-numeric: tabular-nums; color: var(--md-sys-color-on-surface-variant); }
+.feat__end b { font: var(--md-sys-typescale-title-medium); color: var(--md-sys-color-on-surface); }
+.feat-head { position: relative; padding-right: 96px; }
+.feat-head__count { position: absolute; right: 16px; bottom: 0; font: var(--md-sys-typescale-title-medium); font-variant-numeric: tabular-nums; }
+:root[data-look="abyss"] .feat-head__count { right: 20px; bottom: calc(50% - 12px); }
+.rail__item[data-page="achievements"] .rail__label { font-size: 11px; }
+.feat-map { display: flex; flex-wrap: wrap; gap: 12px 24px; margin-top: 16px; }
+.feat-map__group { display: grid; gap: 6px; color: var(--md-sys-color-on-surface-variant); font: var(--md-sys-typescale-label-large); padding: 0; border: 0; background: none; text-align: left; cursor: pointer; }
+.feat-map__group:is(:focus-visible, .pad-focus) { outline: 2px solid var(--md-sys-color-primary); outline-offset: 6px; }
+.feat-map__ticks { display: flex; gap: 4px; height: 22px; align-items: flex-end; }
+.feat-map__ticks i { width: 8px; height: 8px; box-shadow: inset 0 0 0 1.5px var(--md-sys-color-outline); }
+.feat-map__ticks i.is-got { height: 22px; background: var(--md-sys-color-primary); box-shadow: none; }
+@media (max-width: 1100px) { /* one row in the smallest window too */
+  .feat-map { gap: 12px 14px; }
+  .feat-map__group { font-size: 12px; letter-spacing: 0; }
+  .feat-map__ticks { gap: 3px; }
+  .feat-map__ticks i { width: 6px; }
+}

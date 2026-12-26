@@ -13,6 +13,9 @@
 # TOA_GAME_CPUS=<count or list> (opt-in, --run): pin the command and its game to those CPUs, a PC-like core cap.
 # Usage: sh tools/locked.sh [--run] [-l label] <command> [args...]
 set -u
+# No file larger than 8 GB (512-byte blocks in dash): one looping test wrote 70 GB of log and filled the disk (2026-12-25).
+# TOA_MAX_FILE=<blocks> or "unlimited" for a job that needs more.
+ulimit -f "${TOA_MAX_FILE:-16777216}" 2>/dev/null || :
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 LOCK="$ROOT/build/remote/lock"

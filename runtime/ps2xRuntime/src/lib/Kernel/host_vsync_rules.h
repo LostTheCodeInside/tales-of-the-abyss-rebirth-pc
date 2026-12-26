@@ -53,6 +53,43 @@ namespace ps2x::hostvsync
         return periodNs;
     }
 
+    // While a machine is busy the thread that waits for the vblanks wakes late now and then: long intervals are ignored, the short ones
+    // after them count, and a fixed 60 Hz display measures as 61 to 62 Hz. That went back and forth over the 2 % edge, and the lock
+    // with it, several times a second (GitHub issue 40). The times of the vblanks are as wrong as the rate then, so nothing is pulled
+    // before the rate has fitted for a second again. The first second on a display is as it comes: the measurement settles there.
+    class LockHold
+    {
+    public:
+        // One field: fits = the measured rate is a multiple of the field rate. True: the field may be pulled.
+        bool field(bool fits) noexcept
+        {
+            if (!fits)
+                m_wait = m_fitted >= kFields ? kFields : 0;
+            else if (m_wait > 0)
+                --m_wait;
+            else
+            {
+                m_fitted = std::min(m_fitted + 1, kFields);
+                return true;
+            }
+            return false;
+        }
+        bool waiting() const noexcept { return m_wait > 0; }
+
+    private:
+        static constexpr int kFields = 60;
+        int m_wait = 0, m_fitted = 0;
+    };
+
+    // What a field is longer or shorter on a display of this mode (exact; 0 = unknown), without a look at the vblanks: it keeps the
+    // game's place in the refresh while LockHold waits.
+    inline int64_t modeStepNs(double modeHz) noexcept
+    {
+        const int64_t refreshNs = modeHz >= 20.0 ? static_cast<int64_t>(1e9 / modeHz) : 0;
+        const int64_t multiple = refreshNs != 0 ? refreshesPerField(refreshNs) : 0;
+        return multiple != 0 ? multiple * refreshNs - kEmulatedFieldNs : 0;
+    }
+
     // Variable refresh displays (G-Sync, FreeSync) refresh when we present: their vblanks follow the game, and a game clock locked to
     // them chases itself. It ran up to 1.5 % slow or fast, and the sound queue ran dry. Windows has no call that tells whether
     // variable refresh is active for a window, but the display's mode does not move, so two rules on it are enough:

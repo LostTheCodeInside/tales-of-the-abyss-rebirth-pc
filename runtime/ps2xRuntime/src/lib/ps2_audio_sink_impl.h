@@ -175,6 +175,8 @@ namespace ps2_audio_sink
             uint32_t triedPeriod = 0u; // the period of that request ("Trying IAudioClient3_...(actualPeriodInFrames=N)")
             uint32_t enginePeriod = 0u; // the engine's default period (frames), as miniaudio logs it
             uint32_t minPeriod = 0u;   // the driver's minimum period for IAudioClient3
+            uint32_t stepPeriod = 0u;  // its fundamental period: every period is a multiple of it
+            uint32_t maxPeriod = 0u;
             uint32_t rate = 0u;
             bool floatFormat = true;
         };
@@ -341,8 +343,20 @@ namespace ps2_audio_sink
                 s.enginePeriod = v;
             if (const uint32_t v = numberAfter("minPeriodInFrames="))
                 s.minPeriod = v;
+            if (const uint32_t v = numberAfter("fundamentalPeriodInFrames="))
+                s.stepPeriod = v;
+            if (const uint32_t v = numberAfter("maxPeriodInFrames="))
+                s.maxPeriod = v;
             if (level <= MA_LOG_LEVEL_DEBUG && !text.empty())
                 std::fprintf(stderr, "[audio] miniaudio: %s\n", text.c_str());
+        }
+
+        // The asked period rounded UP to what the driver can do. Its minimum instead (128 frames = 2.7 ms on many onboard
+        // chips) leaves the game no time: each late refill plays the last 128 frames twice, a pop (GitHub issue 37).
+        uint32_t steppedPeriod(uint32_t asked, uint32_t step, uint32_t least, uint32_t most)
+        {
+            const uint32_t up = step != 0u ? (asked + step - 1u) / step * step : least;
+            return std::max(most != 0u ? std::min(up, most) : up, least);
         }
 
         // One device with `periodFrames` asked; false + why. The device is started.
@@ -408,20 +422,20 @@ namespace ps2_audio_sink
         // below the request: 240 frames on a driver with a 32-frame fundamental period, 7.5 steps, silently falls back to
         // the legacy 10 ms engine period). A request is also refused when the endpoint's engine period is held by another
         // shared client (the b8 run 07 on an INZONE headset: 384 frames taken in run 04, refused after PCSX2 ran). The
-        // ladder never repeats a request that was made: (a) no request made (asked below the multiple) -> the driver's
-        // minimum; (b) request refused -> the engine's default period once (it matches a held engine); (c) otherwise back
+        // ladder never repeats a request that was made: (a) no request made (asked below the multiple) -> the next
+        // multiple up; (b) request refused -> the engine's default period once (it matches a held engine); (c) otherwise back
         // to the asked period on the legacy path. PS2X_AUDIO_SINK_MINPERIOD=0 keeps the asked period only.
         if (opened && s.context.backend == ma_backend_wasapi && !s.client3 && envLong("PS2X_AUDIO_SINK_MINPERIOD", 1, 0, 1) != 0)
         {
             const bool wasRefused = s.refused;
             const uint32_t tried = s.triedPeriod;
             // No numbers logged (no IAudioClient3 at all, or the engine period query failed): nothing different to ask.
-            const uint32_t next = wasRefused ? s.enginePeriod : s.minPeriod;
+            const uint32_t next = wasRefused ? s.enginePeriod : s.minPeriod != 0u ? steppedPeriod(s.askedPeriod, s.stepPeriod, s.minPeriod, s.maxPeriod) : 0u;
             std::fprintf(stderr, "[audio] lowlat sink: WASAPI did not take IAudioClient3 with %u frames (%s%u frames; miniaudio does not report the HRESULT); ", s.askedPeriod,
                          wasRefused ? "request refused: " : "no request made: ", wasRefused ? tried : s.minPeriod);
             if (next != 0u && next != tried && next != s.askedPeriod)
             {
-                std::fprintf(stderr, "asking for %s %u frames\n", wasRefused ? "the engine's default period" : "the driver's minimum period", next);
+                std::fprintf(stderr, "asking for %s %u frames\n", wasRefused ? "the engine's default period" : "the driver's next period up,", next);
                 ma_device_uninit(&s.device);
                 s.deviceReady = false;
                 std::string why2;

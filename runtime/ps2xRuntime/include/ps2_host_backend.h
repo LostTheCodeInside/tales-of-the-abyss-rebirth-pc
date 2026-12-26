@@ -158,13 +158,16 @@ struct HostLegacyTexture
     int height = 0;
 };
 
-enum class HostColor : uint8_t
+enum class HostColor : uint32_t
 {
     Black,
     White,
     RayWhite, // (245, 245, 245)
     Maroon    // (190, 33, 55)
+    // or any colour: hostRgb
 };
+constexpr HostColor hostRgb(uint32_t rgb) { return static_cast<HostColor>(0x1000000u | (rgb & 0xFFFFFFu)); } // 0xRRGGBB
+constexpr bool hostIsRgb(HostColor color) { return (static_cast<uint32_t>(color) & 0x1000000u) != 0u; }
 
 // (Re)creates tex at width x height (RGBA8, bilinear) when its size changes, then uploads rgba into it.
 void hostLegacyUploadFrame(HostLegacyTexture &tex, const uint8_t *rgba, uint32_t width, uint32_t height);

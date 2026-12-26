@@ -12,6 +12,7 @@
 namespace toa::render
 {
     struct DiscTexture;
+    class TexDiskCache;
 
     // The stop handshake of a helper thread that makes a handle (the background bake's tray window) and then waits for a
     // close request (esrall-af-1202: a bake that ended before the tray's window existed posted no WM_CLOSE and joined the
@@ -42,7 +43,16 @@ namespace toa::render
     // ways, not a font's name, esrgan's texel rules as at run time).
     std::vector<std::string> prebakeTierCvms(int tier);
     bool prebakeInScope(const DiscTexture &t, uint32_t width, uint32_t height);
+    // Is the texture made ahead of play, and under which key? The world map's ground (gs_tex_world.h, with `worldOn`) is, whatever the rules say: `world`, its own
+    // key. Both bakes make it first, pinned and counted with tier 1.
+    bool prebakeKey(const DiscTexture &t, uint32_t width, uint32_t height, bool worldOn, uint64_t &hash, bool &world, bool titleOn = false, bool *title = nullptr);
+    // What both bakes make before anything else, as forEachDiscTexture takes it: the title's logo (gs_tex_title.h), the world map's ground.
+    std::vector<std::string> prebakeFirstFiles(bool titleOn, bool worldOn);
     constexpr uint64_t kPrebakeTier2Percent = 90u;
+    // How far the pinned files may grow: their share of the cap (TexDiskCache::pinnedCap) and, with `worldOn`, the world map's ground on top of it: a cache that the first
+    // tier just filled (3 GB at Scale 4) still takes it all. At most kPrebakeGroundPercent of the cap, so they stay under kPinnedOverPercent, where a start makes room again.
+    constexpr uint64_t kPrebakeGroundPercent = 8u;
+    uint64_t prebakePinnedLimit(const TexDiskCache &disk, uint32_t scale, bool worldOn);
     // "TO7SE.CVM" -> "SE": the pinned pack's tag.
     std::string prebakeTag(const std::string &cvm);
     struct PrebakeOptions
@@ -76,7 +86,7 @@ namespace toa::render
     constexpr const char *kPrebakeProgressFile = "prebake-progress.txt";
     constexpr const char *kPrebakeControlFile = "prebake-control.txt";
 
-    // Runs the bake at a low priority: tier 1 in the order SE, NPC, EV, FIELD, then tier 2 (BTL, ROOT); the ones on disk
+    // Runs the bake at a low priority: the world map's ground, tier 1 in the order SE, NPC, EV, FIELD, then tier 2 (BTL, ROOT); the ones on disk
     // already are skipped (a stopped bake resumes), pinned packs of another scale are unpinned first. Progress goes to
     // stdout as "prebake <event> key=value ..." lines (one per texture at most every 250 ms), details to stderr.
     int prebakeTextures(const PrebakeOptions &options);

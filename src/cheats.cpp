@@ -56,6 +56,13 @@ std::vector<std::string> environmentFiles(const char *value)
 }
 }
 
+namespace
+{
+    bool g_anyOn = false;
+}
+
+bool anyOn() { return g_anyOn; }
+
 void install(PS2Runtime &runtime, const Section *section, const fs::path &dataDir)
 {
     namespace pnach = ps2x::pnach;
@@ -71,13 +78,14 @@ void install(PS2Runtime &runtime, const Section *section, const fs::path &dataDi
         TOA_CHEATS_ENV_SET(files) const size_t count = pnach::loadFromEnvironment();
         pnach::watch([files] { return TOA_CHEATS_ENV_RELOAD(files); });
         pnach::applyOnce(runtime.memory().getRDRAM());
+        g_anyOn = count != 0u;
         std::fprintf(stderr, "[cheats] PS2X_PNACH: %zu file(s), %zu patch lines (toa.ini [Cheats] not used)\n", files.size(), count);
         return;
     }
     if (!section)
         return;
-    installMultipliers(runtime, *section); // not patches: on their own, also with both lists empty
-    installNoEncounters(runtime, *section);
+    g_anyOn = installMultipliers(runtime, *section); // not patches: on their own, also with both lists empty
+    g_anyOn = installNoEncounters(runtime, *section) || g_anyOn;
     const auto value = [section](const char *key)
     {
         const auto it = section->find(key);
@@ -181,6 +189,7 @@ void install(PS2Runtime &runtime, const Section *section, const fs::path &dataDi
     // one, run them here once. Never both: increment and XOR lines would apply twice.
     if (!grouped)
         pnach::applyOnce(runtime.memory().getRDRAM());
+    g_anyOn = g_anyOn || !on.empty() || !accepted.empty();
     std::fprintf(stderr, "[cheats] built-in: %s; files: %s\n", joined(on).c_str(), joined(accepted).c_str());
     if (!ignored.empty())
         std::fprintf(stderr, "[cheats] ignored ids (not an id, unknown, or a second pick of one choice): %s\n", joined(ignored).c_str());

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 
 class PS2Runtime;
@@ -15,4 +16,8 @@ void setLearnFile(const std::filesystem::path &path);
 // EE thread. sceneOn: field60 is on and an event / dialogue holds the field; at60: this field tick is a 60-rate tick.
 bool sceneOn();
 bool at60();
+// npcfast-1224. walkSpeeds30: a character's walk speed (+0x6C0) is the step of a 30-rate tick at every rate, and a tick at 60 walks
+// half of it; wholeStep(actor): it goes the whole step in this tick (npc_unstick.cpp).
+bool walkSpeeds30();
+void wholeStep(uint32_t actor);
 }

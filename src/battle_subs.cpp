@@ -6,6 +6,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -85,13 +86,15 @@ namespace
     constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D00u;
     constexpr uint32_t kActorName = 0x28u, kActorChar = 0x24Cu, kActorPlace = 0x2850u;
     constexpr uint32_t kActorChannel = 0x2B80u, kActorAsked = 0x2BBCu; // its voice channel; steps since a voice was asked for
+    constexpr uint32_t kFightSteps = 0x2244u; // steps of the fight: it stands still in the fight's menu
 #else
     constexpr uint32_t kManager = 0x1F70u, kPhase = 0x2270u, kCount = 0x2290u, kOrder = 0x2292u;
     constexpr uint32_t kActors = 0x99070u, kActorSize = 0x2D10u;
     constexpr uint32_t kActorName = 0x28u, kActorChar = 0x24Cu, kActorPlace = 0x2860u;
     constexpr uint32_t kActorChannel = 0x2B90u, kActorAsked = 0x2BCCu; // its voice channel; steps since a voice was asked for
+    constexpr uint32_t kFightSteps = 0x224Cu; // steps of the fight: it stands still in the fight's menu
 #endif
-    constexpr uint32_t kFightSteps = 0x224Cu, kFighting = 2u;        // steps of the fight: it stands still in the fight's menu; its phase
+    constexpr uint32_t kFighting = 2u;                               // the fight's phase
     constexpr uint32_t kSlot = 10u;                                  // and 11
     constexpr uint32_t kLinger = 20u, kShortest = 60u;               // steps (60 per second)
     constexpr uint32_t kScratch = 0x2000u;                           // strings: this far below the stack pointer
@@ -99,6 +102,8 @@ namespace
     Table g_table;
     PS2Runtime::RecompiledFunction g_update = nullptr;
     bool g_log = false;
+    std::atomic<int> g_mode{kMain};   // which lines are shown (any thread); one on screen that is no longer wanted goes as at its end
+    std::atomic<bool> g_bound{false}; // there is a text and the game's functions were found
 
     // EE thread only
     struct Line
@@ -120,9 +125,9 @@ namespace
     // After a fight: the results screen's own message bar starts at y 313 (pictures 12-19), so the victory
     // talk's lowest line ends at y 302, centred; a second line grows upward (place = middle).
     constexpr float kTalkBottom = 302.0f;
-    // Text size in the game's 480 lines (16; the game's windows have 18). Its lines are size * 30 / 23 + 1
-    // apart (0x33B980): 21 here, 24 in the game's size.
-    uint32_t g_textSize = 16u;          // PS2X_BATTLE_SUBS_SIZE
+    // Text size in the game's 480 lines (15; the game's windows have 18). Its lines are size * 30 / 23 + 1
+    // apart (0x33B980): 20 here, 24 in the game's size.
+    uint32_t g_textSize = 15u;          // PS2X_BATTLE_SUBS_SIZE
     float lineHeight() { return static_cast<float>(g_textSize * 30u / 23u + 1u); }
     constexpr uint32_t kMenuOpen = TOA_A(0x638A04u);                     // not 0 while a full-screen menu is up: the scene is not drawn (0x215910)
     constexpr uint32_t kDraw = TOA_A(0x2A1560u);                         // draws a window of the fixed-place kind
@@ -225,6 +230,7 @@ namespace
         }
     }
 
+    const char *modeName(int mode) { return mode == kOff ? "off" : mode == kAll ? "on, all" : "on, Mystic Artes and victory"; }
     bool victory(uint32_t clip) { return afterFight(clip); }
     // Which of two lines stays: a victory or boss talk before a Mystic Arte line, that before a battle's opening lines
     // (816-836, 1496-1531), the short two-person talks in it (1594-1634, whose first line can be 231) and the party's
@@ -292,7 +298,8 @@ namespace
             uint32_t first = 0u, last = 0u;
             g_table.find(clip, first, last);
             const uint32_t battle = load32(rdram, kBattle) & 0x1FFFFFFFu;
-            if (first != last && battle != 0u && inRam(battle, kActors) && inRam(actor, kActorSize))
+            // A line that is not wanted counts as a voice without a text: it never takes the place of another speaker's line.
+            if (wanted(g_mode.load(std::memory_order_relaxed), clip) && first != last && battle != 0u && inRam(battle, kActors) && inRam(actor, kActorSize))
             {
                 // One caption at a time: the higher rank stays; between equals the newer line wins.
                 if (!g_line.on || g_line.actor == actor || rank(clip) >= rank(g_line.clip))
@@ -413,6 +420,12 @@ namespace
             g_loads = loads, g_battle = battle, g_open = 0u, g_typing = 0u, g_toPlace = 0u, g_middle = 0u, g_fixed = 0u,
             g_paint = 0u, g_paintName = 0u, g_shadowName = 0u, g_leaving = 0u;
             g_fades.reset();
+        }
+        if (g_line.on && !wanted(g_mode.load(std::memory_order_relaxed), g_line.clip)) // switched in the middle of a line
+        {
+            if (g_log)
+                std::fprintf(stderr, "[subs] clip %u: switched off\n", g_line.clip);
+            g_line.on = false, leave(g_open);
         }
         if (!g_line.on && g_close == 0u && g_open == 0u && g_leaving == 0u)
             return false;
@@ -1029,12 +1042,9 @@ namespace
 
 void install(PS2Runtime &runtime)
 {
-    const char *value = std::getenv("PS2X_BATTLE_SUBS");
-    if (value && std::strcmp(value, "0") == 0)
-    {
-        std::fprintf(stderr, "[subs] off\n");
-        return;
-    }
+    // Bound when switched off too: the panel can turn it on, and a state saved with a line on screen gets its window closed.
+    const int mode = modeOf(std::getenv("PS2X_BATTLE_SUBS"));
+    g_mode.store(mode, std::memory_order_relaxed);
     const char *from = "";
     try
     {
@@ -1105,6 +1115,15 @@ void install(PS2Runtime &runtime)
             *entry = &update;
     const char *log = std::getenv("PS2X_BATTLE_SUBS_LOG");
     g_log = log && std::strcmp(log, "1") == 0;
-    std::fprintf(stderr, "[subs] on: %zu line(s), %s\n", g_table.cues.size(), from);
+    g_bound.store(true, std::memory_order_release);
+    std::fprintf(stderr, "[subs] %s: %zu line(s), %s\n", modeName(mode), g_table.cues.size(), from);
 }
+
+void setLive(int mode)
+{
+    g_mode.store(mode, std::memory_order_relaxed);
+    std::fprintf(stderr, "[subs] live: %s%s\n", modeName(mode), available() ? "" : " (no text: no effect)");
+}
+
+bool available() { return g_bound.load(std::memory_order_acquire); }
 }

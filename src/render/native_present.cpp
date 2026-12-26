@@ -131,7 +131,7 @@ namespace toa::render
         }
 
         // The save icon (ps2_save_icon.h) over the list, while a state file is written. It moves, so it is
-        // built for each present (twelve dots, a few hundred bytes) and not kept.
+        // built for each present (some thousand small rectangles) and not kept.
         constexpr uint64_t kSaveIconTextureId = (uint64_t(1) << 63) | 0x534156u;
         std::shared_ptr<const OverlayList> withSaveIcon(const std::shared_ptr<const OverlayList> &host, uint32_t areaWidth,
                                                         uint32_t areaHeight)

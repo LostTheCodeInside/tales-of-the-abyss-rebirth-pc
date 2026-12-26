@@ -371,7 +371,7 @@ namespace toa::render
 #undef TOA_ESR_LOAD
             vkGetDeviceQueue(device, family, 0, &queue);
 
-            const VkDeviceSize side2 = VkDeviceSize{kEsrganTile} * kEsrganTile * sizeof(float);
+            const VkDeviceSize side2 = VkDeviceSize{side} * side * sizeof(float);
             if (!makeBuffer(weights, VkDeviceSize{kEsrganFloats} * sizeof(float), false) || !makeBuffer(actA, 64u * side2, false) ||
                 !makeBuffer(actB, 64u * side2, false) || !makeBuffer(input, 3u * side2, false) || !makeBuffer(output, 48u * side2, false) ||
                 !makeBuffer(staging, std::max<VkDeviceSize>(VkDeviceSize{kEsrganFloats} * sizeof(float), 48u * side2), true))
@@ -480,6 +480,7 @@ namespace toa::render
             vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
 
+        uint32_t side = kEsrganTile; // the largest run the buffers hold
         uint64_t waitNs = 10'000'000'000ull; // submitWait's limit: 10 s, more for a large run (run())
 
         // Records `body` into the command buffer, submits it and waits for this device's fence (worker thread only).
@@ -602,12 +603,13 @@ namespace toa::render
                     pace.spent(ms);
                 return true;
             };
+            const uint32_t band = w > kEsrganTile ? kEsrganBand / 2u : kEsrganBand; // a wide run (EsrganBorder): no slice gets longer
             for (uint32_t i = 0; i < 18u; ++i)
             {
                 const uint32_t set = i == 0u ? 0u : i == 17u ? 1u : (i % 2u == 1u ? 1u : 2u);
-                for (uint32_t y0 = 0; y0 < h; y0 += kEsrganBand)
+                for (uint32_t y0 = 0; y0 < h; y0 += band)
                 {
-                    const uint32_t rows = std::min(kEsrganBand, h - y0);
+                    const uint32_t rows = std::min(band, h - y0);
                     if (!slice(static_cast<double>(w) * rows * L[i].inC * L[i].outC, [&] {
                             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, conv);
                             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &sets[set], 0, nullptr);
@@ -701,10 +703,10 @@ namespace toa::render
     EsrganNet::~EsrganNet() = default;
     const std::string &EsrganNet::device() const { return m_impl->name; }
 
-    std::unique_ptr<EsrganNet> EsrganNet::create(const std::string &path, std::string &why)
+    std::unique_ptr<EsrganNet> EsrganNet::create(const std::string &path, std::string &why, uint32_t tile)
     {
 #if !TOA_ESRGAN_VULKAN
-        (void)path;
+        (void)path, (void)tile;
         why = "not on this platform";
         return nullptr;
 #else
@@ -736,13 +738,16 @@ namespace toa::render
         }
         std::vector<float> w(kEsrganFloats);
         std::memcpy(w.data(), blob.data() + 12, w.size() * sizeof(float)); // little-endian float32, as every target here
-        auto impl = std::make_unique<Impl>();
-        if (!impl->init() || !impl->upload(w))
+        for (uint32_t side = std::clamp(tile, kEsrganTile, kEsrganBorderTile);; side = kEsrganTile)
         {
+            auto impl = std::make_unique<Impl>();
+            impl->side = side;
+            if (impl->init() && impl->upload(w))
+                return std::unique_ptr<EsrganNet>(new EsrganNet(std::move(impl)));
             why = "Vulkan: " + impl->error;
-            return nullptr;
+            if (side == kEsrganTile)
+                return nullptr;
         }
-        return std::unique_ptr<EsrganNet>(new EsrganNet(std::move(impl)));
 #endif
     }
 
@@ -756,34 +761,59 @@ namespace toa::render
     }
 
     bool EsrganNet::scale4x(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &out,
-                            const std::function<void()> &between, const EsrganPace *pace)
+                            const std::function<void()> &between, const EsrganPace *pace, const EsrganBorder *border)
     {
 #if !TOA_ESRGAN_VULKAN
-        (void)texels, (void)width, (void)height, (void)out, (void)between, (void)pace;
+        (void)texels, (void)width, (void)height, (void)out, (void)between, (void)pace, (void)border;
         return false;
 #else
         Impl &m = *m_impl;
         m.paceStopped = false;
         if (m.broken || width == 0u || height == 0u || width > kEsrganMaxSide || height > kEsrganMaxSide)
             return false;
-        const size_t n = static_cast<size_t>(width) * height, N = 16u * n;
+        // EsrganBorder: the picture the network sees is W x H, the texture with its other side around it (padU / padV texels each side).
+        const uint32_t padU = border && (border->wrap & 1u) ? kEsrganHalo : 0u, padV = border && (border->wrap & 2u) ? kEsrganHalo : 0u;
+        const uint32_t W = width + 2u * padU, H = height + 2u * padV;
+        std::vector<uint32_t> around;
+        if (padU || padV)
+        {
+            around.resize(static_cast<size_t>(W) * H);
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                    around[static_cast<size_t>(y) * W + x] =
+                        texels[static_cast<size_t>((y + height * kEsrganHalo - padV) % height) * width + (x + width * kEsrganHalo - padU) % width];
+        }
+        const uint32_t *seen = around.empty() ? texels : around.data();
+        const size_t n = static_cast<size_t>(W) * H, N = 16u * static_cast<size_t>(width) * height;
         std::vector<float> rgb, alphaIn(3u * n), rgbOut, alphaOut;
-        esrganFill(texels, width, height, rgb);
+        esrganFill(seen, W, H, rgb);
         for (size_t i = 0; i < n; ++i)
         {
-            const uint32_t a = std::min(255u, (texels[i] >> 24) * 2u); // GS alpha (0x80 opaque) to 0..255
+            const uint32_t a = std::min(255u, (seen[i] >> 24) * 2u); // GS alpha (0x80 opaque) to 0..255
             alphaIn[i] = alphaIn[n + i] = alphaIn[2u * n + i] = static_cast<float>(a) / 255.0f;
         }
+        const uint32_t alpha0 = texels[0] >> 24;
+        const bool oneAlpha = border && std::all_of(texels, texels + static_cast<size_t>(width) * height, [alpha0](uint32_t c) { return c >> 24 == alpha0; });
         // PS2X_NATIVE_ESRGAN_TILE (tests): a smaller largest run, 40..kEsrganTile, so a small texture goes in tiles.
-        static const uint32_t tile = [] {
+        static const uint32_t tileAsked = [] {
             const char *v = std::getenv("PS2X_NATIVE_ESRGAN_TILE");
             const long t = v && *v ? std::strtol(v, nullptr, 10) : 0;
             return t >= 40 && t <= static_cast<long>(kEsrganTile) ? static_cast<uint32_t>(t) : kEsrganTile;
         }();
+        const uint32_t tile = border && tileAsked == kEsrganTile ? m.side : tileAsked;
         const auto pass = [&](const std::vector<float> &in, std::vector<float> &planes) {
-            if (width <= tile && height <= tile)
+            if (W <= tile && H <= tile)
             {
-                const bool ok = m.run(in, width, height, planes, pace);
+                std::vector<float> whole;
+                const bool ok = m.run(in, W, H, around.empty() ? planes : whole, pace);
+                if (ok && !around.empty()) // the border goes
+                {
+                    planes.resize(3u * N);
+                    for (uint32_t c = 0; c < 3u; ++c)
+                        for (uint32_t y = 0; y < 4u * height; ++y)
+                            std::memcpy(planes.data() + c * N + static_cast<size_t>(y) * 4u * width,
+                                        whole.data() + c * 16u * n + static_cast<size_t>(y + 4u * padV) * 4u * W + 4u * padU, 4u * width * sizeof(float));
+                }
                 if (ok && between)
                     between();
                 return ok;
@@ -795,28 +825,30 @@ namespace toa::render
                 for (uint32_t x0 = 0; x0 < width; x0 += core)
                 {
                     const uint32_t x1 = std::min(width, x0 + core), y1 = std::min(height, y0 + core);
-                    const uint32_t wx0 = x0 > kEsrganHalo ? x0 - kEsrganHalo : 0u, wy0 = y0 > kEsrganHalo ? y0 - kEsrganHalo : 0u;
-                    const uint32_t wx1 = std::min(width, x1 + kEsrganHalo), wy1 = std::min(height, y1 + kEsrganHalo);
+                    // x0.. are the texture's, wx0.. the seen picture's.
+                    const uint32_t sx0 = x0 + padU, sy0 = y0 + padV;
+                    const uint32_t wx0 = sx0 > kEsrganHalo ? sx0 - kEsrganHalo : 0u, wy0 = sy0 > kEsrganHalo ? sy0 - kEsrganHalo : 0u;
+                    const uint32_t wx1 = std::min(W, x1 + padU + kEsrganHalo), wy1 = std::min(H, y1 + padV + kEsrganHalo);
                     const uint32_t ww = wx1 - wx0, wh = wy1 - wy0;
                     const size_t wn = static_cast<size_t>(ww) * wh;
                     crop.resize(3u * wn);
                     for (uint32_t c = 0; c < 3u; ++c)
                         for (uint32_t y = wy0; y < wy1; ++y)
-                            std::memcpy(crop.data() + c * wn + static_cast<size_t>(y - wy0) * ww, in.data() + c * n + static_cast<size_t>(y) * width + wx0,
+                            std::memcpy(crop.data() + c * wn + static_cast<size_t>(y - wy0) * ww, in.data() + c * n + static_cast<size_t>(y) * W + wx0,
                                         ww * sizeof(float));
                     if (!m.run(crop, ww, wh, res, pace))
                         return false;
                     for (uint32_t c = 0; c < 3u; ++c)
                         for (uint32_t y = 4u * y0; y < 4u * y1; ++y)
                             std::memcpy(planes.data() + c * N + static_cast<size_t>(y) * 4u * width + 4u * x0,
-                                        res.data() + c * 16u * wn + static_cast<size_t>(y - 4u * wy0) * 4u * ww + 4u * (x0 - wx0),
+                                        res.data() + c * 16u * wn + static_cast<size_t>(y + 4u * padV - 4u * wy0) * 4u * ww + 4u * (sx0 - wx0),
                                         4u * (x1 - x0) * sizeof(float));
                     if (between)
                         between();
                 }
             return true;
         };
-        if (!pass(rgb, rgbOut) || !pass(alphaIn, alphaOut))
+        if (!pass(rgb, rgbOut) || (!oneAlpha && !pass(alphaIn, alphaOut)))
         {
             m.broken = !m.paceStopped; // one failure (device lost, timeout) ends the network for this run: xbrz2 from here on
             return false;
@@ -825,7 +857,7 @@ namespace toa::render
         out.resize(N);
         for (size_t i = 0; i < N; ++i)
         {
-            const uint32_t a = (byte(alphaOut[i]) + 1u) >> 1; // back to the GS's 0..0x80
+            const uint32_t a = oneAlpha ? alpha0 : (byte(alphaOut[i]) + 1u) >> 1; // back to the GS's 0..0x80
             out[i] = byte(rgbOut[i]) | (byte(rgbOut[N + i]) << 8) | (byte(rgbOut[2u * N + i]) << 16) | (a << 24);
         }
         return true;

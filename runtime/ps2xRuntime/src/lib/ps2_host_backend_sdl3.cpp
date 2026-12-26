@@ -347,6 +347,7 @@ namespace
             case SDL_EVENT_GAMEPAD_ADDED:
             case SDL_EVENT_GAMEPAD_REMOVED:
             case SDL_EVENT_GAMEPAD_REMAPPED:
+            case SDL_EVENT_JOYSTICK_ADDED:
                 ps2_host_gamepads::handleSdlEvent(event);
                 break;
             default:

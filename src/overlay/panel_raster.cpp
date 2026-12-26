@@ -12,6 +12,7 @@
 #include <new>
 #include <unordered_map>
 
+#include "look_fonts.h"
 #include "noto_serif_ttf.h"
 #include "roboto_ttf.h"
 #if defined(TOA_REGION_JP) && TOA_REGION_JP
@@ -96,6 +97,7 @@ constexpr float kMockRowSlider = 78, kMockStripeSlider = 68, kMockSliderCy = 33,
 constexpr float kSliderFrom = 0.526f, kSliderEnd = 106.5f, kSliderH = 7, kSliderKnob = 10.7f, kSliderValueRight = 35.5f;
 constexpr float kMockRowShow = 46, kMockShowCy = 11.5f, kMockShowChipsAt = 71, kMockTextX = 12;
 
+constexpr float kBindH = 44.5f, kBindBand = 41, kBindHeadH = 54, kBindPadAt = 0.385f, kBindKeyAt = 0.695f, kBindCellW = 0.292f, kBindSize = 20.5f;
 float rowHeight(const PanelRow &r) {
     if (r.quest)
         return kQuestRowH;
@@ -106,6 +108,10 @@ float rowHeight(const PanelRow &r) {
         return kMockRowShow;
     case PanelRow::Look::Slider:
         return kMockRowSlider;
+    case PanelRow::Look::BindHead:
+        return kBindHeadH;
+    case PanelRow::Look::Bind:
+        return kBindH;
     case PanelRow::Look::M3:
         break;
     }
@@ -394,12 +400,12 @@ struct TextRun {
 // Text with characters only the Japanese font has, cut into runs of one font each (same size, same baseline); empty for
 // all other text.
 std::vector<TextRun> fontRuns(const std::vector<uint32_t> &cps, const TextStyle &st) {
-    const Font &latin = faceOf(st), &jp = st.faceId == 0 ? sansJp() : serifJp();
+    const Font &latin = faceOf(st), &jp = st.faceId == 0 || st.faceId == 8 ? sansJp() : serifJp(); // 8: The Abyss' narrow sans (panel_looks.inl)
     const auto needsJp = [&](uint32_t cp) {
         return !stbtt_FindGlyphIndex(&latin.info, int(cp)) && stbtt_FindGlyphIndex(&jp.info, int(cp));
     };
     std::vector<TextRun> runs;
-    if (st.faceId >= kJpFaceId || !jp.ok || std::none_of(cps.begin(), cps.end(), needsJp))
+    if ((st.faceId & kJpFaceId) != 0 || !jp.ok || std::none_of(cps.begin(), cps.end(), needsJp))
         return runs;
     for (const uint32_t cp : cps) {
         TextStyle face = st;
@@ -631,6 +637,111 @@ float drawChips(Canvas &cv, const PanelRow &row, float x, float cy, float s, boo
     return x;
 }
 
+// Text with the pad's shapes and arrows, which the panel's letters do not have: drawn as strokes.
+bool isShape(uint32_t c) { return (c >= 0x2190 && c <= 0x2193) || c == 0x2715 || c == 0x25CB || c == 0x25A1 || c == 0x25B3; }
+float shapeText(Canvas &cv, float x, float cy, const std::string &text, const TextStyle &st, Rgb c, bool measure = false) {
+    std::vector<uint32_t> run;
+    const float cap = capHeight(faceOf(st), st.size), r = cap * 0.5f, t = std::max(0.6f, st.size * 0.05f), adv = cap * 1.15f;
+    const auto flush = [&] {
+        if (!run.empty()) {
+            if (!measure) drawText(cv, x, cy + r, run, st, c);
+            x += textWidth(run, st);
+        }
+        run.clear();
+    };
+    for (const uint32_t u : decode(text)) {
+        if (!isShape(u)) { run.push_back(u); continue; }
+        flush();
+        const bool side = u == 0x2190 || u == 0x2192;
+        if (side) x += cap * 0.22f;
+        const float mx = x + adv * 0.5f;
+        if (!measure) {
+            if (u == 0x2715) { capsule(cv, mx - r * 0.85f, cy - r * 0.85f, mx + r * 0.85f, cy + r * 0.85f, t, c); capsule(cv, mx - r * 0.85f, cy + r * 0.85f, mx + r * 0.85f, cy - r * 0.85f, t, c); }
+            else if (u == 0x25CB) strokeCircle(cv, mx, cy, r * 1.08f, 2 * t, c);
+            else if (u == 0x25A1) strokeRRect(cv, {mx - r, cy - r, mx + r, cy + r}, 0.5f, 2 * t, c);
+            else if (u == 0x25B3) { const float g = r * 1.18f, y = cy + g * 0.2f, ax = mx, ay = y - g, bx = mx + g * 0.9f, by = y + g * 0.55f, qx = mx - g * 0.9f; capsule(cv, ax, ay, bx, by, t, c); capsule(cv, bx, by, qx, by, t, c); capsule(cv, qx, by, ax, ay, t, c); }
+            else {
+                const float dx[4] = {-1, 0, 1, 0}, dy[4] = {0, -1, 0, 1}, ux = dx[u - 0x2190], uy = dy[u - 0x2190], L = r * 1.05f, q = L * 0.75f;
+                const float ex = mx + ux * L, ey = cy + uy * L;
+                capsule(cv, mx - ux * L, cy - uy * L, ex, ey, t, c);
+                capsule(cv, ex, ey, ex - (ux + uy) * q * 0.7071f, ey - (uy - ux) * q * 0.7071f, t, c);
+                capsule(cv, ex, ey, ex - (ux - uy) * q * 0.7071f, ey - (uy + ux) * q * 0.7071f, t, c);
+            }
+        }
+        x += adv;
+    }
+    flush();
+    return x;
+}
+
+// The Controls tab: its rows start with the head line.
+bool bindTab(const PanelModel &m) { return !m.rows.empty() && m.rows[0].look == PanelRow::Look::BindHead; }
+
+// The info line of an alert, its shapes and arrows included; smaller (down to 0.8) when it is too long.
+void drawAlert(Canvas &cv, float x, float base, const std::string &text, float maxW, float s, Rgb c) {
+    TextStyle st{20.0f * s};
+    const float w = shapeText(cv, 0, 0, text, st, c, true);
+    if (w > maxW)
+        st.size *= std::max(0.8f, maxW / w);
+    shapeText(cv, x, base - capHeight(faceOf(st), st.size) * 0.5f, text, st, c);
+}
+
+struct BindInk { // the colours of the Controls rows in one look
+    Rgb ground, row, stripe, label, labelSel, text, soft, cell, cellEdge, wait, onWait, note;
+    float radius = 9;
+};
+void drawBind(Canvas &cv, const BindInk &k, const PanelRow &row, bool sel, float top, float s, float W, bool scrolls, const TextStyle &nameStyle, bool ownBand) {
+    const float x0 = (kPadX - kRowOut) * s, w = W - 2 * x0, x1 = W - x0 - (scrolls ? (kScrollW + kScrollGap) * s : 0.0f);
+    const float cell[2] = {x0 + w * kBindPadAt, x0 + w * kBindKeyAt}, cw = w * kBindCellW;
+    if (row.look == PanelRow::Look::BindHead) {
+        const float cy = top + 20 * s;
+        float x = x0 + kMockTextX * s;
+        for (size_t i = 0; i < row.options.size(); ++i) {
+            TextStyle st{kChipSize * 0.95f * s};
+            const float cwid = shapeText(cv, 0, 0, row.options[i], st, k.text, true) + 2 * 11 * s;
+            const Box b{x, cy - 15.5f * s, x + cwid, cy + 15.5f * s};
+            const bool on = sel && int(i) == row.value;
+            if (on)
+                fillRRect(cv, b, k.radius * s, k.cell);
+            strokeRRect(cv, b, k.radius * s, (on ? 2.2f : 1.2f) * s, on ? k.cellEdge : mix(k.ground, k.soft, 0.6f));
+            const bool off = row.unset >> i & 1; // nothing to do
+            shapeText(cv, x + 11 * s, cy, row.options[i], st, off ? mix(on ? k.cell : k.ground, k.soft, 0.45f) : on ? k.text : k.soft);
+            x += cwid + 12 * s;
+        }
+        TextStyle st{kInfoSize * 1.06f * s};
+        shapeText(cv, cell[0] + 12 * s, cy, "Gamepad", st, k.soft);
+        shapeText(cv, cell[1] + 12 * s, cy, "Keyboard", st, k.soft);
+        return;
+    }
+    const float cy = top + kBindBand * 0.5f * s, dim = row.dim ? 0.42f : 1.0f;
+    const Rgb under = sel ? k.row : row.stripe ? k.stripe : k.ground;
+    if (!ownBand && (sel || row.stripe))
+        fillRRect(cv, {x0, top, x1, top + kBindBand * s}, (sel ? kRowRadius * 0.5f : 1.5f) * s, under);
+    shapeText(cv, x0 + kMockTextX * s, cy, row.label, nameStyle, mix(under, sel ? k.labelSel : k.label, dim));
+    for (int i = 0; i < 2; ++i) {
+        const bool here = sel && row.value == i, wait = here && row.waiting;
+        const Box b{cell[i], cy - 16.5f * s, cell[i] + cw - 6 * s, cy + 16.5f * s};
+        if (here) {
+            fillRRect(cv, b, k.radius * s, wait ? k.wait : k.cell);
+            strokeRRect(cv, b, k.radius * s, 2.2f * s, wait ? k.wait : k.cellEdge);
+        }
+        TextStyle st{kBindSize * s};
+        const Rgb c = wait ? k.onWait : (row.unset >> i & 1) ? k.note : (row.unset >> (i + 4) & 1) ? k.soft : k.text;
+        std::string text = row.options[size_t(i)]; // a chord can be longer than the cell
+        const float room = b.x1 - b.x0 - 20 * s;
+        if (shapeText(cv, 0, 0, text, st, c, true) > room) {
+            while (!text.empty() && shapeText(cv, 0, 0, text + "\xE2\x80\xA6", st, c, true) > room) {
+                while (!text.empty() && (static_cast<unsigned char>(text.back()) & 0xC0u) == 0x80u)
+                    text.pop_back();
+                if (!text.empty())
+                    text.pop_back();
+            }
+            text += "\xE2\x80\xA6";
+        }
+        shapeText(cv, b.x0 + 12 * s, cy, text, st, mix(under, c, wait ? 1.0f : dim));
+    }
+}
+
 // A row of the mockups' look (Chips / Show / Slider): the stripe or the focus, then its parts.
 void drawMockRow(Canvas &cv, const PanelRow &row, bool sel, float top, float s, float panelW) {
     const float x0 = (kPadX - kRowOut) * s, x1 = panelW - (kPadX - kRowOut) * s, tx = x0 + kMockTextX * s;
@@ -860,6 +971,10 @@ void renderInto(Canvas &cv, const PanelModel &m, float s) {
         float h = rowHeight(m.rows[i]) * s;
         if (m.rows[i].quest)
             drawQuestRow(cv, m.rows[i], int(i) == m.selected, y, s, W, scrolls);
+        else if (m.rows[i].look == PanelRow::Look::Bind || m.rows[i].look == PanelRow::Look::BindHead) {
+            const BindInk ink{kContainer, mix(kContainer, kMockPill, 0.75f), mix(kContainer, kOn, 0.045f), kQuestText, kQuestText, kQuestText, kQuestTownC, kMockChipOn, kMockFocus, kPrimary, kOnPrimary, kMockNote};
+            drawBind(cv, ink, m.rows[i], int(i) == m.selected, y, s, W, scrolls, TextStyle{kQuestName * s}, false);
+        }
         else if (m.rows[i].look != PanelRow::Look::M3)
             drawMockRow(cv, m.rows[i], int(i) == m.selected, y, s, W);
         else
@@ -874,7 +989,7 @@ void renderInto(Canvas &cv, const PanelModel &m, float s) {
                 top += (kDivGap * 2 + kLine) * s;
             top += rowHeight(m.rows[size_t(i)]) * s;
         }
-        const float len = shown * kQuestRowH * s - (kQuestRowH - kQuestStripeH) * s, xr = W - (kPadX - kRowOut) * s, xl = xr - kScrollW * s;
+        const float each = rowHeight(m.rows.back()), len = shown * each * s - (each == kBindH ? kBindH - kBindBand : kQuestRowH - kQuestStripeH) * s, xr = W - (kPadX - kRowOut) * s, xl = xr - kScrollW * s;
         fillRRect(cv, {xl, top, xr, top + len}, kScrollW * 0.5f * s, kContainerHighest);
         const float t0 = len * float(m.list.offset) / float(m.list.total), t1 = len * float(m.list.offset + shown) / float(m.list.total);
         fillRRect(cv, {xl, top + t0, xr, top + t1}, kScrollW * 0.5f * s, kOutline);
@@ -883,16 +998,21 @@ void renderInto(Canvas &cv, const PanelModel &m, float s) {
     // Footer (below the taller tab's rows: the panel keeps its size when the tab changes); the info line just above.
     y = std::max(y + (m.info.empty() ? 0.0f : kInfoH * s), m.minRowsBottom * s);
     if (!m.info.empty()) {
-        TextStyle ist{kInfoSize * s};
-        drawText(cv, left, y - kInfoH * s + kInfoBase * s, fitText(m.info, ist, inner), ist, kInfoC);
+        if (m.alert)
+            drawAlert(cv, left, y - kInfoH * s + kInfoBase * s, m.info, inner, s, kMockNote);
+        else
+        {
+            TextStyle ist{kInfoSize * s};
+            drawText(cv, left, y - kInfoH * s + kInfoBase * s, fitText(m.info, ist, inner), ist, kInfoC);
+        }
     }
     float lineY = y + kFootGap * s;
     fillRRect(cv, {left, lineY, right, lineY + kLine * s}, 0.5f, kOutlineVar);
     float cy = lineY + (kLine + kFootPadTop + kFootItem * 0.5f) * s;
     TextStyle st{kFootSize * s};
     float x = left;
-    const char *names[3] = {"Choose", "Change", "Close"};
-    for (int i = 0; i < 3; ++i) {
+    const char *names[3] = {"Choose", bindTab(m) ? "Gamepad / keyboard" : "Change", "Close"};
+    for (int i = 0; i < (m.noKeys ? 0 : 3); ++i) {
         float kr = kFootItem * 0.5f * s, kcx = x + kr;
         fillCircle(cv, kcx, cy, kr, kContainerHighest);
         if (i == 0)
@@ -914,11 +1034,13 @@ void renderInto(Canvas &cv, const PanelModel &m, float s) {
     (void)H;
 }
 
-// ---- notice: a parchment card in the menus' gold-brown, Noto Serif, the save icon's ring centred above the text ----
+#include "panel_looks.inl"
+
+// ---- notice: a parchment card in the menus' gold-brown, Noto Serif, the save icon centred above the text ----
 constexpr Rgb kParch = hex(0xdecfa0), kParchEdge = hex(0xd4c392), kFrame = hex(0x7e5a24), kGold = hex(0xac8c42);
 constexpr Rgb kInk = hex(0x3a2816), kTitleInk = hex(0x623e12);
 constexpr float kNoticeW = 640, kNoticePad = 39, kNoticeRadius = 12, kNoticeTitleSize = 45, kNoticeBodySize = 25.5f;
-constexpr float kNoticeLine = 37.5f, kNoticeDivider = 72, kNoticeRingBlock = 75, kNoticeBodyGap = 27;
+constexpr float kNoticeLine = 37.5f, kNoticeDivider = 72, kNoticeIconBlock = 99, kNoticeIconScale = 1.5f, kNoticeBodyGap = 27;
 constexpr float kNoticeButtonW = 129, kNoticeButtonH = 51, kNoticeButtonGap = 33, kNoticeHintSize = 19.5f;
 
 TextStyle serifStyle(float size, bool bold) { return {size, 0, bold ? &serifBold() : &serif(), bold ? 2 : 1}; }
@@ -970,22 +1092,13 @@ void fillSmall(Canvas &cv, Box b, float r, Rgb c, float opacity = 1) {
     fillRRect(cv, b, r, c, opacity);
 }
 
-// The save icon's own ring (ps2_save_icon.h) at the size it has on a window as high as the notice is scaled for, in
-// the frame's brown (its white dots and shadows would not show on parchment).
-void drawRing(Canvas &cv, float cx, float cy, float s, double seconds) {
-    ps2_save_icon::ring(cx, cy, int(std::lround(1080.0f * s)), seconds, [&](int x0, int y0, int x1, int y1, uint32_t rgb, float alpha) {
-        if (rgb != ps2_save_icon::kShadowRgb)
-            fillSmall(cv, {float(x0), float(y0), float(x1), float(y1)}, 0.5f * float(x1 - x0), kFrame, alpha);
-    });
-}
-
 void diamond(Canvas &cv, float cx, float cy, float r, Rgb c) {
     const float top[6] = {cx - r, cy, cx, cy - r, cx + r, cy}, bottom[6] = {cx - r, cy, cx + r, cy, cx, cy + r};
     triangle(cv, top, c);
     triangle(cv, bottom, c);
 }
 
-float noticeBodyTop(const NoticeModel &m) { return kNoticePad + kNoticeDivider + kNoticeBodyGap + (m.ring ? kNoticeRingBlock : 0.0f); }
+float noticeBodyTop(const NoticeModel &m) { return kNoticePad + kNoticeDivider + kNoticeBodyGap + (m.icon ? kNoticeIconBlock : 0.0f); }
 
 float noticeHeight(const NoticeModel &m, std::vector<std::vector<uint32_t>> &lines, float s) {
     lines = wrapText(m.body, serifStyle(kNoticeBodySize * s, false), (kNoticeW - 2 * kNoticePad - 12) * s);
@@ -1011,7 +1124,7 @@ void parchment(Canvas &cv, float s, float radius = kNoticeRadius, float bandWidt
         }
 }
 
-void renderNoticeInto(Canvas &cv, const NoticeModel &m, const std::vector<std::vector<uint32_t>> &lines, float s, double seconds) {
+void renderNoticeInto(Canvas &cv, const NoticeModel &m, const std::vector<std::vector<uint32_t>> &lines, float s) {
     const float W = float(cv.w), H = float(cv.h), cx = W * 0.5f;
     parchment(cv, s);
     // double frame: brown outer line, thin gold inner line; ornaments on the inner corners
@@ -1039,9 +1152,7 @@ void renderNoticeInto(Canvas &cv, const NoticeModel &m, const std::vector<std::v
     fillSmall(cv, {left + 30 * s, dy - lw * 0.5f, cx - 15 * s, dy + lw * 0.5f}, 0.5f, kGold);
     fillSmall(cv, {cx + 15 * s, dy - lw * 0.5f, right - 30 * s, dy + lw * 0.5f}, 0.5f, kGold);
     diamond(cv, cx, dy, 7.5f * s, kFrame);
-    // the ring centred above the text, then the text, every line centred
-    if (m.ring)
-        drawRing(cv, cx, dy + (kNoticeBodyGap + kNoticeRingBlock * 0.5f - 6) * s, s, seconds);
+    // the text, every line centred, under the save icon's place (drawNoticeIcon)
     TextStyle bst = serifStyle(kNoticeBodySize * s, false);
     float base = noticeBodyTop(m) * s + kNoticeBodySize * 0.8f * s;
     for (const std::vector<uint32_t> &line : lines) {
@@ -1066,7 +1177,8 @@ void renderNoticeInto(Canvas &cv, const NoticeModel &m, const std::vector<std::v
 
 } // namespace
 
-PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t areaHeight, double seconds) {
+PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t areaHeight, NoticeIcon &icon) {
+    icon = {};
     PanelImage out;
     try {
         if (areaWidth < 320 || areaHeight < 240 || areaWidth > 16384 || areaHeight > 16384 || !serif().ok || !serifBold().ok)
@@ -1083,7 +1195,12 @@ PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t a
         Canvas cv;
         cv.w = pw, cv.h = ph;
         cv.px.assign(size_t(pw) * size_t(ph) * 4, 0);
-        renderNoticeInto(cv, model, lines, s, seconds);
+        renderNoticeInto(cv, model, lines, s);
+        if (model.icon) {
+            icon.cx = pw / 2;
+            icon.cy = int(std::lround((kNoticePad + kNoticeDivider + kNoticeBodyGap + kNoticeIconBlock * 0.5f - 9) * s));
+            icon.size = float(1080.0 * ps2_save_icon::kSize) * kNoticeIconScale * s;
+        }
         out.x = uint32_t(std::max(0L, std::lround((aw - float(pw)) * 0.5f)));
         out.y = uint32_t(std::max(0L, std::lround((ah - float(ph)) * 0.5f)));
         out.width = uint32_t(pw);
@@ -1095,6 +1212,30 @@ PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t a
     return out;
 }
 
+PanelImage drawNoticeIcon(const PanelImage &card, const NoticeIcon &icon, double seconds) {
+    if (!card.rgba || icon.size <= 0)
+        return card;
+    PanelImage out = card;
+    try {
+        auto px = std::make_shared<std::vector<uint8_t>>(*card.rgba);
+        const int w = int(card.width), h = int(card.height);
+        // The icon's rectangles never overlap and lie on the card's opaque part: only the colours are mixed.
+        ps2_save_icon::stone(icon.cx, icon.cy, icon.size, seconds, [&](int x0, int y0, int x1, int y1, uint32_t rgb, float alpha) {
+            const float in[3] = {float(rgb >> 16 & 0xFF), float(rgb >> 8 & 0xFF), float(rgb & 0xFF)};
+            for (int y = std::max(y0, 0); y < std::min(y1, h); ++y)
+                for (int x = std::max(x0, 0); x < std::min(x1, w); ++x) {
+                    uint8_t *p = &(*px)[(size_t(y) * size_t(w) + size_t(x)) * 4];
+                    for (int c = 0; c < 3; ++c)
+                        p[c] = uint8_t(float(p[c]) + (in[c] - float(p[c])) * alpha + 0.5f);
+                }
+        });
+        out.rgba = std::move(px);
+    } catch (...) {
+        return card;
+    }
+    return out;
+}
+
 PanelImage renderPanel(const PanelModel &model, uint32_t areaWidth, uint32_t areaHeight) {
     PanelImage out;
     try {
@@ -1102,6 +1243,9 @@ PanelImage renderPanel(const PanelModel &model, uint32_t areaWidth, uint32_t are
             return out;
         if (!font().ok)
             return out;
+        PanelLook look = model.look; // a look whose letters cannot be read is drawn plain
+        if ((look == PanelLook::Abyss && !narrow().ok) || (look == PanelLook::Score && (!schola().ok || !scholaBold().ok)))
+            look = PanelLook::Plain;
         const float aw = float(areaWidth), ah = float(areaHeight);
         const float contentH = panelHeight(model);
         float s = std::min({ah / 1080.0f, aw / (kPanelW + 2 * kPanelX), ah / (contentH + 2 * kMarginY)});
@@ -1111,8 +1255,17 @@ PanelImage renderPanel(const PanelModel &model, uint32_t areaWidth, uint32_t are
         Canvas cv;
         cv.w = pw, cv.h = ph;
         cv.px.assign(size_t(pw) * size_t(ph) * 4, 0);
-        renderInto(cv, model, s);
         out.x = uint32_t(std::lround(kPanelX * s));
+        if (look == PanelLook::Plain)
+            renderInto(cv, model, s);
+        else {
+            const float at = renderLook(cv, model, look == PanelLook::Abyss ? abyssSkin() : scoreSkin(model.tab), s);
+            if (look == PanelLook::Abyss) {
+                const int reach = std::min(int(std::lround(kNibReach * s)), int(out.x));
+                cv = withNib(cv, reach, at, s);
+                out.x -= uint32_t(reach), pw += reach;
+            }
+        }
         out.y = uint32_t(std::max(0L, std::lround((ah - float(ph)) * 0.5f)));
         out.width = uint32_t(pw);
         out.height = uint32_t(ph);
@@ -1230,6 +1383,7 @@ namespace {
 // corner, 150 high; last chance = rust title + a thin rust bar inside the frame; note 112 from the top, centred.
 // Units: 1080p.
 constexpr float kCardInset = 56, kCardH = 150, kNoteTop = 112, kCardPadL = 52, kNotePad = 56, kCardPadR = 56;
+constexpr float kSealX = 98, kSealPadL = 164; // the seal's middle, the text behind it
 constexpr float kCardTitle = 36, kCardBody = 31, kCardTitleBase = 62, kCardBodyBase = 112;
 constexpr Rgb kRust = hex(0xa4401c);
 
@@ -1260,8 +1414,8 @@ PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::
         if (areaWidth < 320 || areaHeight < 240 || areaWidth > 16384 || areaHeight > 16384 || !font().ok || !serif().ok || !serifBold().ok)
             return out;
         const float s = float(areaHeight) / 1080.0f, aw = float(areaWidth);
-        const bool note = kind == QuestCard::Note, last = kind == QuestCard::LastChance;
-        const float padL = (note ? kNotePad : kCardPadL) * s, padR = (note ? kNotePad : kCardPadR) * s;
+        const bool note = kind == QuestCard::Note, last = kind == QuestCard::LastChance, seal = kind == QuestCard::Achievement;
+        const float padL = (note ? kNotePad : seal ? kSealPadL : kCardPadL) * s, padR = (note ? kNotePad : kCardPadR) * s;
         const float maxW = aw * 0.9f - (note ? 0.0f : kCardInset * s);
         const float textMax = std::max(0.0f, maxW - padL - padR);
         TextStyle ts = serifStyle(kCardTitle * s, true), bs = serifStyle(kCardBody * s, false); // fitText may shrink them
@@ -1281,6 +1435,16 @@ PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::
         cardFrame(cv, s);
         if (last) // the one rust accent: a thin bar inside the gold line on the left
             fillSmall(cv, {11 * s + 8 * s, 30 * s, 11 * s + 13 * s, float(ph) - 30 * s}, 2 * s, kRust);
+        if (seal) { // the gold ring with seven notches around the diamond of the frame's corners
+            const float cx = kSealX * s, cy = float(ph) * 0.5f;
+            strokeCircle(cv, cx, cy, 36 * s, 3.5f * s, kFrame);
+            strokeCircle(cv, cx, cy, 28 * s, std::max(1.0f, 1.3f * s), kGold);
+            for (int i = 0; i < 7; ++i) {
+                const float a = -1.5707963f + float(i) * 6.2831853f / 7.0f;
+                diamond(cv, cx + std::cos(a) * 36 * s, cy + std::sin(a) * 36 * s, 5.5f * s, kFrame);
+            }
+            diamond(cv, cx, cy, 14 * s, kRust);
+        }
         const float tx = note ? (float(pw) - textWidth(t, ts)) * 0.5f : padL, bx = note ? (float(pw) - textWidth(b, bs)) * 0.5f : padL;
         drawText(cv, tx, kCardTitleBase * s, t, ts, last ? kRust : kTitleInk);
         drawText(cv, bx, kCardBodyBase * s, b, bs, kInk);
@@ -1296,10 +1460,11 @@ PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::
 }
 
 int panelListRowsFit(const PanelModel &head, float bottom) {
+    const float each = bindTab(head) ? kBindH : kQuestRowH;
     PanelModel m = head;
     m.minRowsBottom = 0;
     const float divider = m.dividerBefore > 0 && m.dividerBefore == int(m.rows.size()) ? kDivGap * 2 + kLine : 0.0f; // before the list
-    return std::max(0, int(std::floor((bottom - rowsBottom(m) - divider) / kQuestRowH + 1e-3f)));
+    return std::max(0, int(std::floor((bottom - rowsBottom(m) - divider) / each + 1e-3f)));
 }
 
 bool panelCovers(const std::string &utf8) {

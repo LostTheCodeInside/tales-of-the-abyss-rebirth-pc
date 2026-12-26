@@ -27,6 +27,7 @@ endif()
 find_package(Threads REQUIRED)
 add_library(toa_fmv_core STATIC
     "${toa_fmv_dir}/adx.cpp"
+    "${toa_fmv_dir}/bars.cpp"
     "${toa_fmv_dir}/disc.cpp"
     "${toa_fmv_dir}/player.cpp"
     "${toa_fmv_dir}/sfd.cpp"

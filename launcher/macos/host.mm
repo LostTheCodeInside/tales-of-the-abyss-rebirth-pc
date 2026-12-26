@@ -10,6 +10,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
 
+#include "../achievements_json.h"
 #include "../cheats_json.h"
 #include "../config.h"
 #include "../disc.h"
@@ -19,6 +20,7 @@
 #include "../release.h"
 #include "../save_import.h"
 #include "../saves.h"
+#include "../theme.h"
 #include "../util.h"
 #include "display_auto.h"
 
@@ -67,9 +69,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY", "PS2X_WIDESCREEN"};
+                                          "PS2X_NATIVE_ANISOTROPY", "PS2X_WIDESCREEN"};
 
     // What toa needs on the Mac when the environment does not say otherwise (the play copy's launch script).
     constexpr std::pair<const char *, const char *> kMacDefaults[] = {{"PS2X_HOST_WINDOW", "sdl3"},
@@ -102,6 +104,7 @@ namespace
         bool quitConfirmed = false;
         bool closeAsked = false;
         std::string theme = "system";
+        std::string page = "play"; // the open page (cmdPage)
         Value lastRun;
         std::string capturePath;
         std::string e2ePath; // test hook: TOA_LAUNCHER_E2E=<script.js>, its result to TOA_LAUNCHER_E2E_OUT
@@ -297,24 +300,23 @@ namespace
 
     // ---- Theme ----------------------------------------------------------------------------------------------------
 
-    // The page's surface colour (launcher/ui/css/tokens.css) behind the page, so no white flash on start.
+    // The page's surface colour (theme.h) behind the page, so no white flash on start.
     NSColor *surfaceColor()
     {
+        const std::string theme = g.theme, page = g.page; // the block keeps its own copies
         return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
             const bool dark = [[appearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]]
                 isEqualToString:NSAppearanceNameDarkAqua];
-            return dark ? [NSColor colorWithSRGBRed:0x10 / 255.0 green:0x14 / 255.0 blue:0x14 / 255.0 alpha:1]
-                        : [NSColor colorWithSRGBRed:0xF6 / 255.0 green:0xFA / 255.0 blue:0xF8 / 255.0 alpha:1];
+            const std::uint32_t rgb = toa::look::colours(theme, page, dark).surface;
+            return [NSColor colorWithSRGBRed:(rgb >> 16 & 0xFF) / 255.0 green:(rgb >> 8 & 0xFF) / 255.0 blue:(rgb & 0xFF) / 255.0 alpha:1];
         }];
     }
 
     void applyTheme()
     {
         NSAppearance *appearance = nil; // "system": follow macOS
-        if (g.theme == "dark")
-            appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-        else if (g.theme == "light")
-            appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
+        if (g.theme != "system")
+            appearance = [NSAppearance appearanceNamed:toa::look::colours(g.theme, g.page, false).dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
         NSApp.appearance = appearance;
         if (g.window)
             g.window.backgroundColor = surfaceColor();
@@ -561,23 +563,32 @@ namespace
         return std::string("WebKit ") + version.UTF8String;
     }
 
-    Value initJson()
+    // No Renderer key: toa starts with native-vk here (kMacDefaults), so the page shows that, not config.cpp's
+    // pcsx2. Display only: toa.ini gets the key when the user picks a renderer.
+    const char *fallbackOf(const config::Setting &setting)
     {
-        const config::Loaded ini = config::load(iniPath());
+        return std::string(setting.section) + "." + setting.key == "Display.Renderer" ? "native-vk" : setting.fallback;
+    }
+
+    // The settings as the pages show them (init, and settings: toa.ini again after the game's own panel wrote it).
+    Value settingsJson(const config::Loaded &ini)
+    {
         Value settings = Value::object();
-        Value defaults = Value::object();
         for (const config::Setting &setting : config::settings())
-        {
-            const std::string key = std::string(setting.section) + "." + setting.key;
-            // No Renderer key: toa starts with native-vk here (kMacDefaults), so the page shows that, not config.cpp's
-            // pcsx2. Display only: toa.ini gets the key when the user picks a renderer.
-            const char *fallback = key == "Display.Renderer" ? "native-vk" : setting.fallback;
-            settings.set(key, settingValue(ini, setting.section, setting.key, fallback));
-            defaults.set(key, fallback);
-        }
+            settings.set(std::string(setting.section) + "." + setting.key, settingValue(ini, setting.section, setting.key, fallbackOf(setting)));
         if (!ini.values.count("Display") || !ini.values.at("Display").count("Mode"))
             if (settingValue(ini, "Display", "Fullscreen", "0") == "1")
                 settings.set("Display.Mode", std::string("borderless"));
+        return settings;
+    }
+
+    Value initJson()
+    {
+        const config::Loaded ini = config::load(iniPath());
+        Value settings = settingsJson(ini);
+        Value defaults = Value::object();
+        for (const config::Setting &setting : config::settings())
+            defaults.set(std::string(setting.section) + "." + setting.key, fallbackOf(setting));
         Value rejected = Value::array();
         for (const std::string &entry : ini.rejected)
             rejected.push(entry);
@@ -1081,6 +1092,13 @@ namespace
         reply(id, Value::object().set("saved", requested));
     }
 
+    // toa.ini's settings and bindings again (the game's settings panel writes them while the launcher is open).
+    void cmdSettings(double id, const Value &)
+    {
+        const config::Loaded ini = config::load(iniPath());
+        reply(id, Value::object().set("settings", settingsJson(ini)).set("pad", padJson(ini, false)));
+    }
+
     void cmdSavePad(double id, const Value &args)
     {
         const Value &pad = args["pad"];
@@ -1485,6 +1503,9 @@ namespace
         reply(id, cheats::pageJson(cheatsDir(), &release() == &jpRelease()));
     }
 
+    // The Achievements page (achievements_json.h): the list and what the game wrote into achievements.json.
+    void cmdAchievements(double id, const Value &) { reply(id, achievements::pageJson(cheatsDir().parent_path())); }
+
     void cmdOpen(double id, const Value &args)
     {
         const std::string what = args["what"].string();
@@ -1602,6 +1623,15 @@ namespace
         });
     }
 
+    // The page the player opened: the theme "score" gives each page its own ground (theme.h).
+    void cmdPage(double id, const Value &args)
+    {
+        const std::string page = args["page"].string();
+        g.page = page.size() <= 16 ? page : std::string();
+        applyTheme();
+        reply(id, Value::object());
+    }
+
     void cmdKeepOpen(double id, const Value &)
     {
         g.closeAsked = false;
@@ -1664,11 +1694,11 @@ namespace
     }
 
     const std::pair<const char *, Command> kCommands[] = {
-        {"init", cmdInit},         {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad},       {"chooseIso", cmdChooseIso},
+        {"init", cmdInit},         {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad},       {"settings", cmdSettings}, {"chooseIso", cmdChooseIso},
         {"disc", cmdDisc},         {"play", cmdPlay},                 {"stop", cmdStop}, {"game", cmdGame},             {"saves", cmdSaves},
         {"backup", cmdBackup},     {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
         {"open", cmdOpen},         {"thumb", cmdThumb},               {"swapSystem", cmdSwapSystem}, {"importSaves", cmdImportSaves}, {"shortcut", cmdShortcut},
-        {"cacheInfo", cmdCacheInfo}, {"cheats", cmdCheats},           {"clearCache", cmdClearCache},   {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
+        {"cacheInfo", cmdCacheInfo}, {"achievements", cmdAchievements}, {"cheats", cmdCheats},           {"clearCache", cmdClearCache},   {"page", cmdPage}, {"keepOpen", cmdKeepOpen},     {"quit", cmdQuit},
         {"ready", cmdReady},
     };
 
@@ -1788,7 +1818,8 @@ namespace
                 {".css", "text/css; charset=utf-8"},   {".svg", "image/svg+xml"},
                 {".png", "image/png"},                 {".jpg", "image/jpeg"},
                 {".jpeg", "image/jpeg"},               {".webp", "image/webp"},
-                {".json", "application/json"},         {".woff2", "font/woff2"}};
+                {".json", "application/json"},         {".woff2", "font/woff2"},
+                {".ttf", "font/ttf"},                  {".otf", "font/otf"}};
             for (const auto &[ext, type] : kTypes)
                 if (extension == ext)
                     mime = type;

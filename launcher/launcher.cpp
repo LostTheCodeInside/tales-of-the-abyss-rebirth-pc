@@ -8,10 +8,12 @@
 // The page and this program exchange JSON strings (launcher/ui/js/bridge.js): {id, cmd, args} from the page,
 // {id, ok, result | error} and {event, data} back. Everything the page asks for is checked here: settings against
 // the allowlist of config.cpp, names against childPath. Test hooks: TOA_LAUNCHER_DEVTOOLS=1 opens the developer
-// tools; TOA_LAUNCHER_DEVTOOLS_PORT=<port> opens the DevTools protocol on localhost; TOA_LAUNCHER_CAPTURE=<file.png>
+// tools; TOA_LAUNCHER_DEVTOOLS_PORT=<port> opens the DevTools protocol on localhost (with either the page watch,
+// page_watch.h, is off); TOA_LAUNCHER_PROFILE=<folder> is WebView2's profile; TOA_LAUNCHER_CAPTURE=<file.png>
 // (with TOA_LAUNCHER_PAGE=<page>, TOA_LAUNCHER_THEME=light|dark and
 // TOA_LAUNCHER_SIZE=<width>x<height>) saves the rendered page as an image and exits (launcher-shots).
 #include "com.h"
+#include "achievements_json.h"
 #include "cheats_json.h"
 #include "../src/cpu_check.h"
 #include "config.h"
@@ -21,12 +23,14 @@
 #include "game_icon.h"
 #include "json.h"
 #include "memcard.h"
+#include "page_watch.h"
 #include "prebake.h"
 #include "release.h"
 #include "quiver.h"
 #include "save_import.h"
 #include "saves.h"
 #include "texpack.h"
+#include "theme.h"
 #include "update.h"
 #include "util.h"
 
@@ -77,11 +81,14 @@ namespace
     constexpr UINT WM_APP_EXITED = WM_APP + 2; // the game ended; wParam: its exit code
     constexpr UINT WM_APP_PREBAKE_EXITED = WM_APP + 3; // the texture bake ended; wParam: its exit code, lParam: its run
     constexpr UINT WM_APP_PREBAKE_SYNC = WM_APP + 4;   // a worker finished something the bake waits for (disc copy, update)
+    constexpr UINT WM_APP_BROWSER_GONE = WM_APP + 5;   // WebView2's browser ended or did not start; wParam: its number (App::browserRun)
     constexpr UINT_PTR kLogTimer = 1;
     constexpr UINT_PTR kCaptureTimer = 2;
     constexpr UINT_PTR kUpdateTimer = 3; // the install's progress to the page
     constexpr UINT_PTR kPrebakeTimer = 4; // looks again for a toa.exe the launcher did not start, which holds the bake
     constexpr UINT_PTR kBackgroundTimer = 5; // reads the progress of a bake left running when the launcher closed
+    constexpr UINT_PTR kWatchTimer = 6;      // does the page still answer (page_watch.h)
+    constexpr UINT_PTR kRetryTimer = 7;      // starts WebView2 again after it failed to start
     constexpr ULONG_PTR kCopyShow = 0x544F4100u; // WM_COPYDATA from a second start: show this window
     constexpr ULONG_PTR kCopyPlay = 0x544F4101u; // ... and start the game
 
@@ -99,19 +106,13 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_BATTLE_SUBS", "TOA_AUTOSAVE_ICON", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_BUTTON_ICONS", "PS2X_NATIVE_FXAA", "PS2X_NATIVE_ANISOTROPY",
+                                          "PS2X_BUTTON_ICONS", "PS2X_NATIVE_ANISOTROPY",
                                           "PS2X_NATIVE_HD_TEXT", "PS2X_NATIVE_TEX_FILTER",
                                           "PS2X_NATIVE_TEX_UPSCALE", "PS2X_NATIVE_HD_ICONS", "PS2X_PCSX2_TEXTURES",
                                           "PS2X_PCSX2_TEXTURE_PRECACHE", "PS2X_PCSX2_TEXTURE_DUMP",
                                           "PS2X_NATIVE_TEXTURE_PACK", "PS2X_WIDESCREEN"};
-
-    // The page's surface and on-surface colours (launcher/ui/css/tokens.css), for the title bar and the first frame.
-    constexpr COLORREF kSurfaceLight = RGB(0xFC, 0xF9, 0xF3);
-    constexpr COLORREF kSurfaceDark = RGB(0x14, 0x12, 0x1F);
-    constexpr COLORREF kOnSurfaceLight = RGB(0x18, 0x1C, 0x1C);
-    constexpr COLORREF kOnSurfaceDark = RGB(0xDF, 0xE3, 0xE2);
 
     struct Game
     {
@@ -161,7 +162,13 @@ namespace
         fs::path exeDir;
         bool playOnly = false;
         bool uiStarted = false;
-        int browserRestarts = 0;
+        pagewatch::Watch watch;
+        unsigned browserRun = 0;       // counts the browsers; what an older one still reports is dropped
+        HANDLE browser = nullptr;      // the process of this launcher's browser (kept open, so its number cannot be given to another)
+        bool browserSeenEnded = false; // the last tick already saw it ended
+        bool gaveUp = false;           // no new browser by itself any more: the player is asked
+        int modal = 0;                 // open dialogs of the launcher: they hold up the page's messages
+        Value heldSettings;            // changes the page has shown but not saved yet (cmdHoldSettings)
         Com<ICoreWebView2Environment> environment;
         Com<ICoreWebView2Controller> controller;
         Com<ICoreWebView2> webview;
@@ -171,7 +178,8 @@ namespace
         bool quitConfirmed = false;
         bool closeAsked = false; // the page shows its "close anyway?" dialog
         std::string theme = "system";
-        bool dark = false;
+        std::string page = "play"; // the open page (cmdPage)
+        toa::look::Colours colours = toa::look::colours("light", "play", false); // applyTheme
         Value lastRun; // how the last game run ended
         std::wstring capturePath;
         // The game's files taken from the disc image into disc\ (extractDiscFiles on a worker thread).
@@ -399,6 +407,15 @@ namespace
         postToPage(json::dump(message));
     }
 
+    // The launcher's own message box; while it is open the page's messages wait.
+    int ask(const std::wstring &text, UINT flags)
+    {
+        ++g.modal;
+        const int answer = MessageBoxW(g.window, text.c_str(), kTitle, flags);
+        --g.modal;
+        return answer;
+    }
+
     std::string prebakeHold();
     Value prebakeStatus(const std::string &hold);
     void prebakeSync();
@@ -449,22 +466,26 @@ namespace
         return light == 0;
     }
 
+    COLORREF colourRef(std::uint32_t rgb)
+    {
+        return RGB(rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF);
+    }
+
     void applyTheme()
     {
-        g.dark = g.theme == "dark" || (g.theme == "system" && systemDark());
+        g.colours = toa::look::colours(g.theme, g.page, systemDark());
         if (!g.window)
             return;
-        const BOOL dark = g.dark;
+        const BOOL dark = g.colours.dark;
         DwmSetWindowAttribute(g.window, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
         // Windows 11: the title bar in the page's surface colour (ignored by Windows 10).
-        const COLORREF caption = g.dark ? kSurfaceDark : kSurfaceLight;
-        const COLORREF text = g.dark ? kOnSurfaceDark : kOnSurfaceLight;
+        const COLORREF caption = colourRef(g.colours.surface);
+        const COLORREF text = colourRef(g.colours.onSurface);
         DwmSetWindowAttribute(g.window, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
         DwmSetWindowAttribute(g.window, DWMWA_TEXT_COLOR, &text, sizeof(text));
         if (const auto controller2 = g.controller.as<ICoreWebView2Controller2>())
         {
-            const COLORREF surface = g.dark ? kSurfaceDark : kSurfaceLight;
-            controller2->put_DefaultBackgroundColor({255, GetRValue(surface), GetGValue(surface), GetBValue(surface)});
+            controller2->put_DefaultBackgroundColor({255, GetRValue(caption), GetGValue(caption), GetBValue(caption)});
         }
         InvalidateRect(g.window, nullptr, TRUE);
     }
@@ -802,6 +823,26 @@ namespace
         DWORD written = 0;
         if (file)
             WriteFile(file, text.data(), static_cast<DWORD>(text.size()), &written, nullptr);
+    }
+
+    // One line in logs\launcher.log: what went wrong in the launcher itself (last_run.log is the game's). At 256 KB it starts again.
+    void logLauncher(const std::string &text)
+    {
+        std::error_code ec;
+        fs::create_directories(logsDir(), ec);
+        const fs::path path = logsDir() / L"launcher.log";
+        const auto size = fs::file_size(path, ec);
+        HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                                  !ec && size > (256u << 10) ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE)
+            return;
+        char head[64];
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        std::snprintf(head, sizeof(head), "[toa_launcher %s] %04u-%02u-%02u %02u:%02u:%02u ", kVersion, now.wYear, now.wMonth, now.wDay,
+                      now.wHour, now.wMinute, now.wSecond);
+        writeAll(file, head + text + "\r\n");
+        CloseHandle(file);
     }
 
     // Reads toa.exe's output until it closes, into logs\last_run.log and the page's queue, then reports the end.
@@ -1598,7 +1639,10 @@ namespace
                                                       reinterpret_cast<void **>(item.put()))))
                 dialog->SetFolder(item.get());
         }
-        if (FAILED(dialog->Show(g.window)))
+        ++g.modal;
+        const HRESULT shown = dialog->Show(g.window);
+        --g.modal;
+        if (FAILED(shown))
             return std::nullopt; // cancelled
         Com<IShellItem> result;
         PWSTR path = nullptr;
@@ -1659,21 +1703,24 @@ namespace
 
     void cmdInit(double id, const Value &)
     {
+        g.watch.pageUp(GetTickCount64());
         reply(id, initJson());
         prebakeSync(); // the page is up: the bake starts when it is due
     }
 
-    // toa.ini's settings again (the game's settings panel writes it while the launcher is open, overlay-1212).
+    // toa.ini's settings and bindings again (the game's settings panel writes them while the launcher is open, overlay-1212).
     void cmdSettings(double id, const Value &)
     {
-        reply(id, Value::object().set("settings", settingsJson(config::load(iniPath()))));
+        const config::Loaded ini = config::load(iniPath());
+        reply(id, Value::object().set("settings", settingsJson(ini)).set("pad", padJson(ini, false)));
     }
 
-    void cmdSaveSettings(double id, const Value &args)
+    // Writes the page's settings to toa.ini. False: `error` says why.
+    bool saveSettings(const Value &values, std::string &error)
     {
         std::vector<config::Update> updates;
         std::string theme;
-        for (const auto &[name, value] : args["values"].members())
+        for (const auto &[name, value] : values.members())
         {
             const size_t dot = name.find('.');
             const std::string section = name.substr(0, dot);
@@ -1683,33 +1730,66 @@ namespace
             // [Game] Iso changes only through chooseIso, which checks the disc.
             if (!known || (section == "Game" && key == "Iso") || !value.isString() || !config::validSetting(section, key, value.string()))
             {
-                fail(id, "Not a setting the launcher may write: " + name.substr(0, 64));
-                return;
+                error = "Not a setting the launcher may write: " + name.substr(0, 64);
+                return false;
             }
             updates.push_back({section, key, value.string()});
             if (section == "Launcher" && key == "Theme")
                 theme = value.string();
         }
-        const size_t requested = updates.size();
         const config::Loaded before = config::load(iniPath());
         // One time: the old launcher wrote FastLoad=0 as its default, and Fast loading is on by default now (no row in
         // the page). On the first save an explicit FastLoad=0 without the marker becomes 1 and the marker is written;
         // a 0 written by hand after that stays.
         for (config::Update &update : config::fastLoadMigration(before))
             updates.push_back(std::move(update));
-        std::string error;
-        if (!config::save(iniPath(), updates, error))
+        std::string problem;
+        if (!config::save(iniPath(), updates, problem))
         {
-            fail(id, "toa.ini could not be saved: " + error);
-            return;
+            error = "toa.ini could not be saved: " + problem;
+            return false;
         }
         if (!theme.empty())
         {
             g.theme = theme;
             applyTheme();
         }
-        reply(id, Value::object().set("saved", requested));
         prebakeSettingsSaved(before, updates);
+        return true;
+    }
+
+    void cmdSaveSettings(double id, const Value &args)
+    {
+        std::string error;
+        g.heldSettings = Value();
+        if (!saveSettings(args["values"], error))
+            fail(id, error);
+        else
+            reply(id, Value::object().set("saved", args["values"].members().size()));
+    }
+
+    // The page saves a changed setting a moment later (a slider moves many times). Until then the launcher knows it too,
+    // so a page that stops in that moment loses nothing.
+    void cmdHoldSettings(double id, const Value &args)
+    {
+        g.heldSettings = args["values"];
+        reply(id, Value::object());
+    }
+
+    void saveHeldSettings()
+    {
+        const Value held = std::exchange(g.heldSettings, Value());
+        std::string error;
+        try
+        {
+            if (held.members().empty() || saveSettings(held, error))
+                return;
+        }
+        catch (const std::exception &e)
+        {
+            error = e.what();
+        }
+        logLauncher("settings of a page that stopped were not saved: " + error);
     }
 
     void cmdSavePad(double id, const Value &args)
@@ -2277,6 +2357,9 @@ namespace
         reply(id, cheats::pageJson(cheatsDir(), &release() == &jpRelease()));
     }
 
+    // The Achievements page (achievements_json.h): the list and what the game wrote into achievements.json.
+    void cmdAchievements(double id, const Value &) { reply(id, achievements::pageJson(dataDir())); }
+
     void cmdTexPackInfo(double id, const Value &)
     {
         runJob(id, [](std::string &) -> Value
@@ -2480,6 +2563,15 @@ namespace
                 error = std::to_string(failed) + " files in the shader cache could not be deleted.";
             return Value::object().set("freed", freed);
         });
+    }
+
+    // The page the player opened: the theme "score" gives each page its own ground (theme.h).
+    void cmdPage(double id, const Value &args)
+    {
+        const std::string page = args["page"].string();
+        g.page = page.size() <= 16 ? page : std::string();
+        applyTheme();
+        reply(id, Value::object());
     }
 
     void cmdKeepOpen(double id, const Value &)
@@ -2707,11 +2799,11 @@ namespace
     }
 
     const std::pair<const char *, Command> kCommands[] = {
-        {"init", cmdInit},       {"settings", cmdSettings},         {"saveSettings", cmdSaveSettings}, {"savePad", cmdSavePad}, {"chooseIso", cmdChooseIso},
+        {"init", cmdInit},       {"settings", cmdSettings},         {"saveSettings", cmdSaveSettings}, {"holdSettings", cmdHoldSettings}, {"savePad", cmdSavePad}, {"chooseIso", cmdChooseIso},
         {"disc", cmdDisc},       {"play", cmdPlay},                 {"stop", cmdStop}, {"game", cmdGame},       {"saves", cmdSaves},
         {"backup", cmdBackup},   {"formatCard", cmdFormatCard}, {"restore", cmdRestore},
-        {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem}, {"importSaves", cmdImportSaves},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard},
-        {"clearCache", cmdClearCache}, {"keepOpen", cmdKeepOpen},         {"quit", cmdQuit},       {"ready", cmdReady},
+        {"open", cmdOpen},       {"thumb", cmdThumb},       {"swapSystem", cmdSwapSystem}, {"importSaves", cmdImportSaves},       {"shortcut", cmdShortcut},         {"cacheInfo", cmdCacheInfo}, {"texPackInfo", cmdTexPackInfo}, {"achievements", cmdAchievements}, {"cheats", cmdCheats}, {"texImportPick", cmdTexImportPick}, {"texImportRun", cmdTexImportRun}, {"texImportCancel", cmdTexImportCancel}, {"texImportProgress", cmdTexImportProgress}, {"texImportDiscard", cmdTexImportDiscard},
+        {"clearCache", cmdClearCache}, {"page", cmdPage}, {"keepOpen", cmdKeepOpen},         {"quit", cmdQuit},       {"ready", cmdReady},
         {"updateCheck", cmdUpdateCheck}, {"updateInstall", cmdUpdateInstall}, {"updateRestart", cmdUpdateRestart},
         {"prebake", cmdPrebake},
     };
@@ -2789,6 +2881,170 @@ namespace
                                   }).get());
     }
 
+    // ---- A page or browser that stops (page_watch.h) ---------------------------------------------------------------
+
+    std::string hex(DWORD code)
+    {
+        char text[16];
+        std::snprintf(text, sizeof(text), "0x%08lX", static_cast<unsigned long>(code));
+        return text;
+    }
+
+    void askPage()
+    {
+        if (g.webview)
+            g.webview->ExecuteScript(L"1", callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+                                               [number = g.watch.asked, run = g.browserRun](HRESULT error, LPCWSTR) -> HRESULT
+                                               {
+                                                   if (SUCCEEDED(error) && run == g.browserRun)
+                                                       g.watch.answered(number, GetTickCount64());
+                                                   return S_OK;
+                                               }).get());
+    }
+
+    // The process WebView2 itself names as this launcher's browser, held open from the start of its page on.
+    void holdBrowser()
+    {
+        UINT32 pid = 0;
+        if (g.browser)
+            CloseHandle(g.browser);
+        g.browser = nullptr;
+        g.browserSeenEnded = false;
+        if (g.webview && SUCCEEDED(g.webview->get_BrowserProcessId(&pid)) && pid)
+            g.browser = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    }
+
+    // Ends that one process, never one found by its name; asks again right before that it still is the browser of this page.
+    void endBrowser()
+    {
+        UINT32 pid = 0;
+        wchar_t path[MAX_PATH * 4];
+        DWORD length = static_cast<DWORD>(std::size(path));
+        if (!g.browser || !g.webview || FAILED(g.webview->get_BrowserProcessId(&pid)) || pid != GetProcessId(g.browser) ||
+            !QueryFullProcessImageNameW(g.browser, 0, path, &length) ||
+            lowerPath(fs::path(path).filename()) != "msedgewebview2.exe")
+        {
+            logLauncher("page watch: the browser's process is not known for certain, so it was not ended");
+            PostMessageW(g.window, WM_APP_BROWSER_GONE, g.browserRun, 0);
+            return;
+        }
+        if (TerminateProcess(g.browser, 1))
+        {
+            // its end starts a new one: WM_APP_BROWSER_GONE from WebView2's report, else from watchTick
+            logLauncher("page watch: the page still does not answer, ended the browser, process " + std::to_string(pid));
+            return;
+        }
+        logLauncher("page watch: the browser, process " + std::to_string(pid) + ", could not be ended: " + systemMessage(GetLastError()));
+        PostMessageW(g.window, WM_APP_BROWSER_GONE, g.browserRun, 0);
+    }
+
+    void pageAct(pagewatch::Do what, const char *why)
+    {
+        if (what == pagewatch::Do::ask)
+            askPage();
+        else if (what == pagewatch::Do::reload && g.webview)
+        {
+            logLauncher(std::string("page watch: ") + why + ", loads it again");
+            saveHeldSettings();
+            g.closeAsked = false; // its question is gone
+            g.webview->Reload();
+            askPage();
+        }
+        else if (what == pagewatch::Do::endBrowser)
+        {
+            saveHeldSettings();
+            endBrowser();
+        }
+    }
+
+    bool fileJob()
+    {
+        std::lock_guard<std::mutex> lock(g.extractMutex);
+        return g.busy || g.extraction.running || g.updateRunning || g.installing || g.cleaning;
+    }
+
+    // The page is on the screen and nothing holds it up: no game, file job, disc copy, update or dialog, no developer tools.
+    bool pageWatched()
+    {
+        static const bool tools = !environmentValue("TOA_LAUNCHER_DEVTOOLS").empty() || !environmentValue("TOA_LAUNCHER_DEVTOOLS_PORT").empty();
+        return g.webview && !tools && g.capturePath.empty() && !g.modal && IsWindowVisible(g.window) && !IsIconic(g.window) &&
+               !gameRunning() && !fileJob() && !IsDebuggerPresent();
+    }
+
+    void askPlayer()
+    {
+        // not over the game, not in the middle of a file job
+        if (g.modal || fileJob() || (gameRunning() && GetForegroundWindow() != g.window))
+            return;
+        g.gaveUp = false;
+        const std::wstring text = L"The launcher's page keeps stopping. An overlay program can cause this, for example RivaTuner Statistics Server "
+                                  L"(it comes with MSI Afterburner). If one is running, close it.\n\n"
+                                  L"Your settings and saves are safe, and the game also starts without the launcher (" +
+                                  gameExe().filename().native() + L").\n\nTry again? \"No\" closes the launcher.";
+        const int answer = ask(text, MB_ICONERROR | MB_YESNO);
+        if (answer != IDYES)
+        {
+            PostMessageW(g.window, WM_CLOSE, 0, 0);
+            return;
+        }
+        logLauncher("page watch: the player starts the page again");
+        g.watch = {};
+        g.uiStarted = false;
+        startUi();
+    }
+
+    void watchTick()
+    {
+        if (g.gaveUp)
+        {
+            askPlayer();
+            return;
+        }
+        // an end WebView2 does not report: seen on two ticks, so its report comes first when there is one
+        if (g.browser && WaitForSingleObject(g.browser, 0) == WAIT_OBJECT_0)
+        {
+            if (std::exchange(g.browserSeenEnded, true))
+                PostMessageW(g.window, WM_APP_BROWSER_GONE, g.browserRun, 0);
+            return;
+        }
+        pageAct(g.watch.tick(GetTickCount64(), pageWatched()), "the page does not answer");
+    }
+
+    // The browser of start `run` ended or did not come up: a new one, a few times at most, then the player is asked.
+    void onBrowserGone(unsigned run)
+    {
+        if (run != g.browserRun)
+            return; // already handled
+        if (g.modal)
+        {
+            SetTimer(g.window, kRetryTimer, 1000, nullptr); // a dialog the page asked for is open: its answer still uses the page
+            return;
+        }
+        ++g.browserRun;
+        DWORD code = 0;
+        const bool known = g.browser && WaitForSingleObject(g.browser, 0) == WAIT_OBJECT_0 && GetExitCodeProcess(g.browser, &code);
+        saveHeldSettings();
+        if (g.controller)
+            g.controller->Close();
+        g.controller.reset();
+        g.webview.reset();
+        g.environment.reset();
+        if (g.browser)
+            CloseHandle(g.browser);
+        g.browser = nullptr;
+        g.closeAsked = false;
+        const bool again = g.watch.browserEnded(GetTickCount64());
+        logLauncher("page watch: the browser is gone" + (known ? " (exit code " + hex(code) + ")" : std::string()) +
+                    (again ? ", starts a new one (" + std::to_string(g.watch.browsers) + " of " + std::to_string(pagewatch::kBrowsers) + ")"
+                           : ", asks the player"));
+        g.gaveUp = !again;
+        if (again)
+        {
+            g.uiStarted = false;
+            startUi();
+        }
+    }
+
     void configureWebView()
     {
         Com<ICoreWebView2Settings> settings;
@@ -2815,8 +3071,7 @@ namespace
         const auto webview3 = g.webview.as<ICoreWebView2_3>();
         if (!webview3)
         {
-            MessageBoxW(g.window, L"The WebView2 Runtime is too old for the launcher. Update Microsoft Edge WebView2.",
-                        kTitle, MB_ICONERROR);
+            ask(L"The WebView2 Runtime is too old for the launcher. Update Microsoft Edge WebView2.", MB_ICONERROR);
             DestroyWindow(g.window);
             return;
         }
@@ -2875,25 +3130,33 @@ namespace
                 &token);
         g.webview->add_ProcessFailed(
             callback<ICoreWebView2ProcessFailedEventHandler>(
-                [](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT
+                [run = g.browserRun](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT
                 {
                     COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
                     args->get_ProcessFailedKind(&kind);
-                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
                     {
-                        // The whole browser is gone: a new one, a few times at most.
-                        g.controller.reset();
-                        g.webview.reset();
-                        g.environment.reset();
-                        if (++g.browserRestarts <= 3)
+                        // kind: 0 the browser, 1 the page, 2 the page does not answer, 3 and up helpers WebView2 starts again itself
+                        int code = 0, reason = -1;
+                        Com<ICoreWebView2ProcessFailedEventArgs2> args2;
+                        args->QueryInterface(__uuidof(ICoreWebView2ProcessFailedEventArgs2), reinterpret_cast<void **>(args2.put()));
+                        if (args2)
                         {
-                            g.uiStarted = false;
-                            startUi();
+                            COREWEBVIEW2_PROCESS_FAILED_REASON why{};
+                            args2->get_ExitCode(&code);
+                            if (SUCCEEDED(args2->get_Reason(&why)))
+                                reason = static_cast<int>(why);
                         }
+                        char line[160];
+                        std::snprintf(line, sizeof(line), "WebView2 process failed: kind %d, reason %d, exit code %d (0x%08X)%s", static_cast<int>(kind),
+                                      reason, code, static_cast<unsigned>(code), g.game.process ? ", the game is running" : "");
+                        logLauncher(line);
                     }
-                    else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
-                             kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
-                        g.webview->Reload();
+                    // Not from inside WebView2's own call: that one still uses what would be let go here. A page that does
+                    // not answer (kind 2) is the watch's (watchTick), which knows when the page may take its time.
+                    if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED)
+                        PostMessageW(g.window, WM_APP_BROWSER_GONE, run, 0);
+                    else if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)
+                        pageAct(g.watch.pageEnded(GetTickCount64()), "the page ended");
                     return S_OK;
                 }).get(),
             &token);
@@ -2992,11 +3255,20 @@ namespace
         return Com<ICoreWebView2EnvironmentOptions>::adopt(new EnvironmentOptions(std::move(arguments)));
     }
 
+    // WebView2 failed to start, or its browser ended while it did: tried again a moment later, a few times at most.
+    bool startAgain(HRESULT error)
+    {
+        logLauncher("WebView2 did not start (" + hex(static_cast<DWORD>(error)) + "): " + systemMessage(static_cast<DWORD>(error)));
+        return SetTimer(g.window, kRetryTimer, 1000, nullptr) != 0; // onBrowserGone
+    }
+
     // WebView2 could not start (no runtime: Wine / Proton on Steam Deck and other SteamOS handhelds). Reached from both
     // ways CreateCoreWebView2EnvironmentWithOptions fails: its own return value (a missing runtime fails right there) and
     // the completion handler's error.
     void webViewFailed(HRESULT error)
     {
+        if (error != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && g.watch.browsers < pagewatch::kBrowsers && startAgain(error))
+            return;
         // Also under Wine / Proton (Steam Deck, SteamOS handhelds), which has no WebView2: toa.exe then sets
         // itself up on its first start (src/first_setup.h), so the game can be played without the launcher.
         const bool missing = error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
@@ -3007,7 +3279,7 @@ namespace
             L"from Microsoft (search for \"WebView2 Runtime\") and start the launcher again, or play without the "
             L"launcher: add toa.exe to your library instead. On its first start it sets itself up from your disc "
             L"image (it asks for it, or put the .iso into this folder).\n\nStart toa.exe now?";
-        if (MessageBoxW(g.window, text.c_str(), kTitle, MB_ICONERROR | MB_YESNO) == IDYES)
+        if (ask(text, MB_ICONERROR | MB_YESNO) == IDYES)
         {
             std::string startError;
             g.uiStarted = false;
@@ -3016,7 +3288,7 @@ namespace
                 ShowWindow(g.window, SW_HIDE);
                 return;
             }
-            MessageBoxW(g.window, widen(startError).c_str(), kTitle, MB_ICONERROR);
+            ask(widen(startError), MB_ICONERROR);
         }
         DestroyWindow(g.window);
     }
@@ -3026,20 +3298,23 @@ namespace
         if (g.uiStarted)
             return;
         g.uiStarted = true;
+        SetTimer(g.window, kWatchTimer, pagewatch::kTickMs, nullptr);
         if (!fileInfo(uiDir() / L"index.html").exists)
         {
-            MessageBoxW(g.window, (L"The launcher's page is missing: " + (uiDir() / L"index.html").native()).c_str(),
-                        kTitle, MB_ICONERROR);
+            ask(L"The launcher's page is missing: " + (uiDir() / L"index.html").native(), MB_ICONERROR);
             DestroyWindow(g.window);
             return;
         }
-        const fs::path userData = knownFolder(FOLDERID_LocalAppData) / L"toa_launcher";
+        const wchar_t *profile = _wgetenv(L"TOA_LAUNCHER_PROFILE");
+        const fs::path userData = profile && *profile ? fs::path(profile) : knownFolder(FOLDERID_LocalAppData) / L"toa_launcher";
         const Com<ICoreWebView2EnvironmentOptions> options = devToolsOptions();
         const HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
             nullptr, userData.c_str(), options.get(),
             callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-                [](HRESULT error, ICoreWebView2Environment *environment) -> HRESULT
+                [run = g.browserRun](HRESULT error, ICoreWebView2Environment *environment) -> HRESULT
                 {
+                    if (run != g.browserRun)
+                        return S_OK; // given up meanwhile
                     if (FAILED(error) || !environment)
                     {
                         webViewFailed(error);
@@ -3047,15 +3322,22 @@ namespace
                     }
                     environment->AddRef();
                     g.environment = Com<ICoreWebView2Environment>::adopt(environment);
-                    return environment->CreateCoreWebView2Controller(
+                    const HRESULT asked = environment->CreateCoreWebView2Controller(
                         g.window,
                         callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                            [](HRESULT error, ICoreWebView2Controller *controller) -> HRESULT
+                            [run](HRESULT error, ICoreWebView2Controller *controller) -> HRESULT
                             {
+                                if (run != g.browserRun)
+                                {
+                                    if (controller)
+                                        controller->Close();
+                                    return S_OK;
+                                }
                                 if (FAILED(error) || !controller)
                                 {
-                                    MessageBoxW(g.window, (L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error)))).c_str(),
-                                                kTitle, MB_ICONERROR);
+                                    if (startAgain(error))
+                                        return S_OK;
+                                    ask(L"WebView2 did not start: " + widen(systemMessage(static_cast<DWORD>(error))), MB_ICONERROR);
                                     DestroyWindow(g.window);
                                     return S_OK;
                                 }
@@ -3065,8 +3347,13 @@ namespace
                                 applyTheme();
                                 resizeWebView();
                                 configureWebView();
+                                holdBrowser();
+                                g.watch.started(GetTickCount64());
                                 return S_OK;
                             }).get());
+                    if (FAILED(asked))
+                        webViewFailed(asked);
+                    return S_OK;
                 }).get());
         if (FAILED(result))
             webViewFailed(result); // a missing runtime fails here, before any handler runs
@@ -3223,7 +3510,7 @@ namespace
         {
             RECT area{};
             GetClientRect(window, &area);
-            HBRUSH brush = CreateSolidBrush(g.dark ? kSurfaceDark : kSurfaceLight);
+            HBRUSH brush = CreateSolidBrush(colourRef(g.colours.surface));
             FillRect(reinterpret_cast<HDC>(wParam), &area, brush);
             DeleteObject(brush);
             return 1;
@@ -3259,6 +3546,13 @@ namespace
                 KillTimer(window, kPrebakeTimer);
                 prebakeSync();
             }
+            else if (wParam == kWatchTimer)
+                watchTick();
+            else if (wParam == kRetryTimer)
+            {
+                KillTimer(window, kRetryTimer);
+                onBrowserGone(g.browserRun);
+            }
             else if (wParam == kBackgroundTimer)
                 prebakeSync(); // the background bake's progress, or the launcher's own bake once it ended
             return 0;
@@ -3273,6 +3567,9 @@ namespace
             return 0;
         case WM_APP_PREBAKE_EXITED:
             onPrebakeExited(static_cast<DWORD>(wParam), static_cast<unsigned>(lParam));
+            return 0;
+        case WM_APP_BROWSER_GONE:
+            onBrowserGone(static_cast<unsigned>(wParam));
             return 0;
         case WM_APP_PREBAKE_SYNC:
             prebakeSync();

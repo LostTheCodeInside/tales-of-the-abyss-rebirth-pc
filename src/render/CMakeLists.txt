@@ -28,6 +28,8 @@ set(toa_render_gsround_spirv ON) # the two gs_draw_*_gsround_spirv.h exist (the 
 set(toa_render_merge_direct_spirv ON) # gs_present_direct_cs_spirv.h exists (the same rule)
 set(toa_render_depth_mask_spirv ON) # gs_memory_mask_spirv.h exists (the same rule)
 set(toa_render_own_spirv ON) # the two gs_draw_ps_exact_own*_spirv.h exist (the same rule)
+set(toa_render_add_spirv ON) # the four gs_draw_ps_add*_spirv.h exist (the same rule)
+set(toa_render_add_lean_spirv ON) # gs_draw_ps_add_lean_spirv.h exists (the same rule)
 set(toa_render_aniso_spirv ON) # the four gs_draw_*_aniso_spirv.h exist (the same rule)
 set(toa_render_fxaa_spirv ON) # gs_fxaa_cs_spirv.h exists (the same rule)
 set(toa_render_texels_mean_spirv ON) # gs_texels_mean_cs_spirv.h exists (the same rule)
@@ -99,6 +101,18 @@ elseif(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
                 set(toa_render_own_spirv OFF)
             endif()
         endforeach()
+        foreach(add_header gs_draw_ps_add_spirv.h gs_draw_ps_add_gsround_spirv.h gs_draw_ps_add_aniso_spirv.h gs_draw_ps_add_gsround_aniso_spirv.h)
+            if(NOT EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/${add_header}")
+                set(toa_render_add_spirv OFF)
+            endif()
+        endforeach()
+        if(NOT toa_render_add_spirv)
+            message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_draw_ps_add*_spirv.h; PS2X_NATIVE_ADD_BLEND is left out (refresh the prebuilt dir)")
+        endif()
+        if(NOT toa_render_add_spirv OR NOT EXISTS "${TOA_RENDER_PREBUILT_SHADERS}/gs_draw_ps_add_lean_spirv.h")
+            set(toa_render_add_lean_spirv OFF)
+            message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_draw_ps_add_lean_spirv.h; PS2X_NATIVE_ADD_LEAN is left out (refresh the prebuilt dir)")
+        endif()
         if(NOT toa_render_own_spirv)
             message(STATUS "toa_render: ${TOA_RENDER_PREBUILT_SHADERS} lacks gs_draw_ps_exact_own*_spirv.h; PS2X_NATIVE_OWN_PIXEL is left out (refresh the prebuilt dir)")
         endif()
@@ -135,7 +149,7 @@ else()
     function(toa_render_shader name profile entry variable)
         add_custom_command(OUTPUT "${shader_dir}/${name}.h"
             COMMAND "${TOA_DXC}" -nologo -T ${profile} -E ${entry} ${ARGN} -Fh "${shader_dir}/${name}.h" -Vn ${variable} "${shader}"
-            DEPENDS "${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_position.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_common.hlsli" VERBATIM
+            DEPENDS "${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_position.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_clip.hlsli" "${CMAKE_CURRENT_SOURCE_DIR}/vu1/vu1_common.hlsli" VERBATIM
             COMMENT "DXC ${name}")
         set(shader_headers ${shader_headers} "${shader_dir}/${name}.h" PARENT_SCOPE)
     endfunction()
@@ -152,12 +166,21 @@ toa_render_shader(gs_draw_ps_exact_gsround_spirv ps_6_0 ps_exact kGsDrawPsExactG
 # PS2X_NATIVE_OWN_PIXEL (Vulkan): ps_exact for draws whose texel is the pixel they write (no texture, so no anisotropic variant).
 toa_render_shader(gs_draw_ps_exact_own_spirv ps_6_0 ps_exact kGsDrawPsExactOwnSpirv -D OWN_PIXEL -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_exact_own_gsround_spirv ps_6_0 ps_exact kGsDrawPsExactOwnGsRoundSpirv -D OWN_PIXEL -D GS_ROUNDING -spirv -fspv-target-env=vulkan1.3)
+# PS2X_NATIVE_ADD_BLEND (Vulkan): draws that only add, on the card's own blending; one for each variant of ps_exact.
+toa_render_shader(gs_draw_ps_add_spirv ps_6_0 ps_add kGsDrawPsAddSpirv -D ADD_BLEND -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_draw_ps_add_gsround_spirv ps_6_0 ps_add kGsDrawPsAddGsRoundSpirv -D ADD_BLEND -D GS_ROUNDING -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_draw_ps_add_aniso_spirv ps_6_0 ps_add kGsDrawPsAddAnisoSpirv -D ADD_BLEND -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
+toa_render_shader(gs_draw_ps_add_gsround_aniso_spirv ps_6_0 ps_add kGsDrawPsAddGsRoundAnisoSpirv -D ADD_BLEND -D GS_ROUNDING -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
+# PS2X_NATIVE_ADD_LEAN (Vulkan): the last one with what most of those draws have in common as constants.
+toa_render_shader(gs_draw_ps_add_lean_spirv ps_6_0 ps_add kGsDrawPsAddLeanSpirv -D ADD_BLEND -D ADD_LEAN -D GS_ROUNDING -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 # PS2X_NATIVE_ANISOTROPY (Vulkan): ps / ps_exact with the anisotropic filter, with and without the GS's own rounding.
 toa_render_shader(gs_draw_ps_aniso_spirv ps_6_0 ps kGsDrawPsAnisoSpirv -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_exact_aniso_spirv ps_6_0 ps_exact kGsDrawPsExactAnisoSpirv -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_gsround_aniso_spirv ps_6_0 ps kGsDrawPsGsRoundAnisoSpirv -D GS_ROUNDING -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_ps_exact_gsround_aniso_spirv ps_6_0 ps_exact kGsDrawPsExactGsRoundAnisoSpirv -D GS_ROUNDING -D GS_ANISO -spirv -fspv-target-env=vulkan1.3)
 toa_render_shader(gs_draw_vs_vu1_spirv vs_6_0 vs_vu1 kGsDrawVsVu1Spirv -spirv -fspv-target-env=vulkan1.3 -fvk-invert-y)
+# Level B's batches with a vertex behind the camera (Vulkan only: Direct3D 12 leaves them on the CPU).
+toa_render_shader(gs_draw_vs_vu1_cut_spirv vs_6_0 vs_vu1_cut kGsDrawVsVu1CutSpirv -spirv -fspv-target-env=vulkan1.3 -fvk-invert-y)
 toa_render_shader(gs_draw_vs_vu1_dxil vs_6_0 vs_vu1 kGsDrawVsVu1Dxil -Wno-ignored-attributes)
 # gs_texels.hlsl: a target's pixels into a texture on the GPU (a compute shader for both back ends).
 set(shader "${CMAKE_CURRENT_SOURCE_DIR}/gs_texels.hlsl")
@@ -270,6 +293,12 @@ if(NOT toa_render_depth_mask_spirv)
 endif()
 if(NOT toa_render_merge_direct_spirv)
     target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_MERGE_DIRECT_SPIRV=1) # vk_device.cpp: the general merge
+endif()
+if(NOT toa_render_add_lean_spirv)
+    target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_ADD_LEAN_SPIRV=1) # vk_device.cpp: ps_add draws them all, as before
+endif()
+if(NOT toa_render_add_spirv)
+    target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_ADD_SPIRV=1) # vk_device.cpp: such draws stay on ps_exact, as before
 endif()
 if(NOT toa_render_own_spirv)
     target_compile_definitions(toa_render PUBLIC TOA_RENDER_NO_OWN_SPIRV=1) # vk_device.cpp: such draws read a copy, as before

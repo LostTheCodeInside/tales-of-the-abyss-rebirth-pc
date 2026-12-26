@@ -38,6 +38,9 @@ namespace toa::autosave
     // The panel's switch (sq-markers-070): off at once; on from the next change of real map (never mid-map).
     void setLive(bool on);
     [[nodiscard]] bool livePending(); // an "on" waits for that map change
+    // The save icon while an autosave writes: toa.ini [Game] AutosaveIcon = 1 (default) | 0, TOA_AUTOSAVE_ICON wins; live from
+    // the panel. It only hides the icon: the autosave goes on, and a state file's icon (F5) stays. Any thread.
+    void setIcon(bool shown);
 
     // For the writer (EE thread). The player has control of the field or the world map at this moment; the last request
     // came to nothing because the moment had passed: ask again after the next stretch of free control.

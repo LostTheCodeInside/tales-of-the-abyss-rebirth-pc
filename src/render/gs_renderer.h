@@ -16,8 +16,11 @@
 #include "gs_tex_pack.h"
 #include "gs_tex_upscale.h"
 #include "native_frame_timing.h"
+#include "gs_add_boxes.h"
 #include "render_device.h"
 
+#include <type_traits>
+#include <new>
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -35,6 +38,18 @@
 
 namespace toa::render
 {
+    void lbCutList(const uint8_t *mem, uint32_t kind, uint32_t top, uint32_t itop, uint32_t window, std::vector<uint32_t> &list); // level B: the triangles of a cut run
+
+    // noclear-1224: a vertex list whose resize() leaves the new vertices as they are: they are written whole right after (3 % of the GS thread went into clearing them).
+    template <class T> struct NoClear : std::allocator<T>
+    {
+        template <class U> struct rebind { using other = NoClear<U>; };
+        template <class U> void construct(U *p) noexcept { ::new (static_cast<void *>(p)) U; }
+        template <class U, class... A> void construct(U *p, A &&...a) { ::new (static_cast<void *>(p)) U(std::forward<A>(a)...); }
+    };
+    using VertexList = std::vector<GpuVertex, NoClear<GpuVertex>>;
+    static_assert(std::is_trivially_default_constructible_v<GpuVertex>);
+
     class GSRenderer
     {
     public:
@@ -160,6 +175,10 @@ namespace toa::render
         // their contents in GSMemory; readColor/readDepth read them.
         bool begin(const GSFrameReg &frame, const GSZbufReg &zbuf, uint32_t width, uint32_t height);
         void submit(const GSPrimitiveBatch &batch);
+        // addearly-1225 (PS2X_NATIVE_ADD_EARLY=0: as before): the additive draws' pixels that add nothing end before their texture is read.
+        void setAddEarly(bool on) { m_addEarly = on; }
+        // addbox-1225 (PS2X_NATIVE_ADD_BOX=0: as before): their large triangles are cut to the part that can add something (gs_add_boxes.h).
+        void setAddBox(bool on) { m_addBox = on; }
         // lines-1222 (PS2X_NATIVE_LINES=0: left out, as before): lines and points are drawn as quads one GS pixel wide, so they grow with the scale.
         // log (tests): a line on stderr for each new kind (primitive, GS settings), and the counts every 300 fields.
         void setLines(bool on, bool log)
@@ -294,6 +313,8 @@ namespace toa::render
         // refilled into a spare of it). PS2X_NATIVE_SCOPE_DEFER=0: every draw is recorded at once and each of those
         // ops ends the scope, as before (A/B). On by default; set before the first draw.
         void setScopeDefer(bool on) { m_scopeDefer = on; }
+        // The same between two fields: right after trim() only, where no scope is open and no draw is kept.
+        void changeScopeDefer(bool on);
         // PS2X_NATIVE_DECODE_AHEAD (with setScopeDefer off): an indexed texture that is decoded again because the GPU drew
         // its pages takes along the other ones of its kind (same size, format and palette) whose pages are newer too. An
         // effect that reads a whole frame back as tiles then ends the render scope once, not once per tile.
@@ -343,6 +364,7 @@ namespace toa::render
         // n4-b b6 (PS2X_NATIVE_SAME_WRITES, on by default): writes through GS memory that leave the bytes as they were
         // do not make the page newer (its textures and the GPU's copy stay valid).
         void setSameWrites(bool on) { m_memory.setSameWrites(on); }
+        void setUploadBlocks(bool on) { m_memory.setUploadBlocks(on); }
         // n5-1 (PS2X_NATIVE_FAST_UPLOAD, default off): host-to-local uploads store runs of pixels per format (GSMemory).
         void setFastUpload(bool on)
         {
@@ -392,6 +414,15 @@ namespace toa::render
         // PS2X_NATIVE_HD_ICONS: at a scale above 1 the button icon textures (runtime/ps2_button_icons.h's table: the game's
         // PS icons, the Xbox and key cap sets) are drawn from our own art at the targets' scale (gs_hd_icons.h).
         void setHdIcons(bool on) { m_hdIcons = on; }
+        // edges-1224: keep the cells text, HUD and menus touch (for the edge smoothing), and take a shown frame buffer's.
+        void keepUiCells() { m_uiCells.resize(512); }
+        const std::array<uint32_t, 28> *takeUiCells(uint32_t fbp)
+        {
+            if (fbp >= m_uiCells.size())
+                return nullptr;
+            m_uiCells[fbp].shown = true;
+            return &m_uiCells[fbp].rows;
+        }
         // PS2X_NATIVE_TEX_UPSCALE (default off): textures loaded into GS memory scaled 2x on a worker (gs_tex_upscale.h) and
         // drawn through the scaled sampler (texScale 2) once there; `sync` (PS2X_NATIVE_TEX_UPSCALE_SYNC, tests): each one
         // waited for, so a run's pictures do not depend on the worker's timing.
@@ -474,6 +505,9 @@ namespace toa::render
             uint64_t upHash = 0, upVersion = 0;
             std::unique_ptr<Texture> upscaled;
             size_t upBytes = 0;
+            // addearly-1225: an additive draw read it (its copy gets Texture::bounds too); m_field of its last fill; bounds made or not to be made at this version
+            bool boundsWanted = false, boundsDone = false;
+            uint64_t boundsFill = 0;
             // setHdIcons: our high-resolution art of a button icon texture (0: not checked at this version, 1: checked,
             // 2: made), at hdScale texels per GS texel; drawn in place of the texture and of its upscaled copy.
             uint8_t hdState = 0;
@@ -568,6 +602,32 @@ namespace toa::render
         void upscaleFilled(CachedTexture &slot, bool refill, const std::vector<uint64_t> &key, uint32_t cbp);
         void upscaleTake();
         void upscaleTakeTimed(); // upscaleTake without its timing
+        // title-esrgan-1224 (gs_tex_title.h): the title screen's logo and library, known by their content wherever and however often the game loads them. knownBind: a
+        // texture just looked up; its copy if there is one (asked for once per content), true: nothing else to ask. The copies go up kKnownRows bytes a field.
+        struct KnownCopy
+        {
+            uint8_t state = 0; // 0 not asked, 1 not one of them, 2 asked, 3 one of them without a copy yet, 4 its copy goes up, 5 drawn
+            uint16_t wrap = 0;
+            uint64_t used = 0;
+            size_t bytes = 0;
+            std::unique_ptr<Texture> texture;
+            TexUpscaleResult copy; // state 4
+            uint32_t level = 0, row = 0;
+            bool library = false;
+            size_t at = 0; // of copy.mips
+        };
+        bool knownBind(const GSDrawState &st, CachedTexture &slot, const std::vector<uint64_t> &key, const std::bitset<512> &pages, uint32_t partCount);
+        void knownTake(TexUpscaleResult &&r);
+        // The soft half-size picture the game lays over the title's library by distance, while the library is drawn with its copies: left out.
+        bool titleBlur(const GSDrawState &st) const;
+        uint64_t m_libraryField = 0; // the last field with a library copy drawn (0: none)
+        void knownUpload();
+        void knownEndField();
+        std::unordered_map<uint64_t, KnownCopy> m_known;
+        std::vector<uint64_t> m_knownGoing; // state 4, in order
+        bool m_knownOn = false;
+        size_t m_knownBytes = 0, m_knownPeak = 0;
+        uint64_t m_knownAsked = 0, m_knownDraws = 0, m_knownField = ~0ull;
         // esrgan (R1): note a batch's magnification on its texture's place; whether a place's median passes at this scale.
         void noteMag(const GSDrawState &st, const Draw &d, uint64_t place);
         bool upMagPass(uint64_t place);
@@ -615,6 +675,25 @@ namespace toa::render
         bool m_zJoin = true; // setZJoin
         bool m_vertexDirect = false; // setVertexDirect
         size_t m_batchStart = 0;     // setVertexDirect: the pending batch's first vertex in m_pendingVertices
+        // maghost-1224: a batch whose texture is still to be measured (noteMag) is gathered in m_vertices, normal memory, and copied like without setVertexDirect: the
+        // span may be write-combined memory, where reading it back cost 1 to 5 ms a texture (a new scene stood for 50 to 100 ms). PS2X_NATIVE_MAG_HOST=0: as before.
+        bool m_batchHost = false;
+        bool batchDirect() const { return m_vertexDirect && m_scopeDefer && !m_batchHost; }
+        bool magWanted(uint64_t place); // noteMag would measure a draw of this place
+        bool m_addBlend = false; // Device::addBlendSupported
+        bool addsOnly(const GSDrawState &st) const;
+        bool m_addEarly = false; // setAddEarly
+        bool m_addBox = false;   // setAddBox
+        std::vector<AddTriangle> m_addTriangles; // of the batch being built; flush() empties it
+        AddRuns m_addRuns;
+        std::vector<DrawBox> m_pendingBoxes; // setScopeDefer: the runs of the open scope's draws
+        uint64_t m_boxDraws = 0, m_boxLooked = 0, m_boxRuns = 0, m_boxSaved = 0, m_boxHulls = 0, m_boxNs = 0, m_boxMaxNs = 0;
+        bool addsModulated(const GSDrawState &st) const; // addsOnly, and its texture and vertex values bound what it adds
+        void boundsHit(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
+        std::unique_ptr<Texture> makeBounds(const uint32_t *texels, uint32_t width, uint32_t height, uint32_t scale);
+        static constexpr uint32_t kBoundsTexels = 128u * 128u; // a table is made on the GS thread: 0.7 ms at most on the user's PC, one a field
+        uint64_t m_boundsField = 0; // the field the last one was made in
+        uint64_t m_boundsMade[2] = {}, m_boundsUs = 0, m_boundsMaxUs = 0, m_earlyDraws = 0, m_earlyBounds[2] = {}; // [0] the game's texture, [1] its copy
         bool m_batchKept = false;    // setVertexDirect: emit() kept a draw of the batch being issued
         bool m_bindIdle = false; // Stats::idleBinds: a target bound since the last scope opened
         Texture *m_scopeColor = nullptr, *m_scopeDepth = nullptr; // the open scope's targets
@@ -622,6 +701,7 @@ namespace toa::render
         {
             Draw draw;
             size_t vertices = 0; // its first vertex in m_pendingVertices
+            size_t boxes = 0;    // its first run in m_pendingBoxes
         };
         std::vector<PendingDraw> m_pending; // setScopeDefer: the open scope's draws, recorded when it ends
         // The scope's vertices. Without setVertexSpan a std::vector, as before. With it, a device span opened at the
@@ -706,7 +786,7 @@ namespace toa::render
 
             Device *m_device = nullptr; // setVertexSpan
             Stats *m_stats = nullptr;
-            std::vector<GpuVertex> m_host;
+            VertexList m_host;
             GpuVertex *m_span = nullptr;
             size_t m_size = 0, m_cap = 0;
             uint32_t m_ask = 16384u; // vertices asked for at least (grows after a spill where the device's buffers do not)
@@ -854,6 +934,21 @@ namespace toa::render
             bool wanted = false;
         };
         std::unordered_map<uint64_t, UpMotion> m_upMotion;
+        // upnotes-1224: what every draw asks m_upMotion about its place, kept beside it: not to be measured (noteMag), wanted already (the lazy ask). A bit here holds
+        // until the place is filled again, or m_upMotion loses entries. PS2X_NATIVE_UP_NOTES=0: looked up each time (A/B).
+        struct UpNote
+        {
+            uint64_t place = 0;
+            bool done = false, wanted = false;
+        };
+        std::array<UpNote, 256> m_upNotes{};
+        UpNote &upNote(uint64_t place)
+        {
+            UpNote &n = m_upNotes[(place * 0x9E3779B97F4A7C15ull) >> 56u];
+            if (n.place != place)
+                n = {place, false, false};
+            return n;
+        }
         // Changes seen: new texels, a new palette from the same CBP / CSA (CLUT written again), one from another place;
         // places marked animated by the first two, by the third.
         uint64_t m_upTexelChanges = 0, m_upClutRewrites = 0, m_upOtherPalettes = 0, m_upAnimatedKinds = 0;
@@ -912,6 +1007,39 @@ namespace toa::render
         };
         void hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
         bool m_hdIcons = false;
+        // Edge smoothing keeps off text, HUD and menus: per frame buffer, the cells (32 x 28 to the picture) its 2D draws touch.
+        struct UiCells
+        {
+            std::array<uint32_t, 28> rows{};
+            bool shown = false; // on the screen since: the next draw starts a new picture
+        };
+        std::vector<UiCells> m_uiCells; // by FBP; empty: not kept
+        float m_uiQ = 0.0f;             // the Q of the last 2D draw at the nearest depth: 1 / the near plane
+        // The bounds of the batch's triangles that may be 2D (one Q), taken from the values as they are built: the vertices themselves may already be in
+        // the device's span, write-combined memory that must not be read (maghost-1224). flush() empties it with the batch.
+        struct UiTri
+        {
+            float x0, y0, x1, y1, z, q; // z: the furthest of the three
+        };
+        std::vector<UiTri> m_uiTris;
+        UiTri m_uiPart{};           // the triangle being built
+        uint32_t m_uiPartCount = 0; // its vertices so far
+        void uiVertex(const GpuVertex &v)
+        {
+            UiTri &p = m_uiPart;
+            if (m_uiPartCount == 0u)
+                p = {v.x, v.y, v.x, v.y, v.z, v.q};
+            else if (!(std::fabs(v.q - p.q) <= p.q * 1e-5f))
+                m_uiPartCount |= 4u; // not flat
+            else
+                p = {std::min(p.x0, v.x), std::min(p.y0, v.y), std::max(p.x1, v.x), std::max(p.y1, v.y), std::min(p.z, v.z), p.q};
+            if (((++m_uiPartCount) & 3u) != 3u)
+                return;
+            if (m_uiPartCount == 3u)
+                m_uiTris.push_back(p);
+            m_uiPartCount = 0u;
+        }
+        void noteUi(const GSDrawState &st, bool vertices, bool fromTarget, bool perspective);
         bool m_packAlpha = true;  // setTexturePack: files with 0..255 alpha are scaled (PS2X_NATIVE_TEXTURE_PACK_ALPHA)
         bool m_packAfMips = true; // pack draws under AF read one level, no taps (PS2X_NATIVE_TEXTURE_PACK_AF=taps: AF taps)
         // texpack-native-1208: PCSX2-format replacement packs (PS2X_NATIVE_TEXTURE_PACK=<folder>, unset or 0 = off; main.cpp sets it
@@ -1022,7 +1150,7 @@ namespace toa::render
         // is newer than GSMemory's (a target stored there). GSMemory never writes those before fetch().
         std::array<uint64_t, 512> m_mirrorVersion;
         std::bitset<512> m_cpuStale;
-        std::vector<GpuVertex> m_vertices;
+        VertexList m_vertices;
         int32_t m_box[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN}; // the pending draw's pixels (x1, y1 exclusive)
         std::vector<std::unique_ptr<Buffer>> m_vuBuffers; // level B draws of the frame
         Stats m_stats;

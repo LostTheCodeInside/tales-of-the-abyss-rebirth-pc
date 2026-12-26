@@ -39,6 +39,8 @@ extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable_btl[];
 // The page flag is host state like the cheat's (not saved; starts on page 1 at boot). L1 does nothing else in a
 // running fight: the game reads it for the party's strategy set only while the battle menu is open (BTL 0x64D740 ->
 // 0x67C4D0), where no arte is cast. That stays as it is.
+void ps2xFunctionTableChanged() noexcept; // ps2_runtime.cpp: a slot of the function table was written here
+
 namespace toa::extra_artes
 {
 namespace
@@ -166,7 +168,10 @@ namespace
     void disarm()
     {
         if (g_trap.slot)
+        {
             *g_trap.slot = g_trap.orig;
+            ps2xFunctionTableChanged();
+        }
         g_trap = Trap{};
     }
 
@@ -210,6 +215,7 @@ namespace
             g_trap.slot = slot, g_trap.orig = *slot, g_trap.ra = ra, g_trap.sp = sp;
             g_trap.loads = ps2x::savestate::loadCount();
             *slot = &trapHit;
+            ps2xFunctionTableChanged();
         }
         if (rec != 0u)
             g_trap.rec = rec, g_trap.slots = slots, g_trap.cuts = cuts;
@@ -499,6 +505,7 @@ void install(PS2Runtime &)
         g_orig[b.fn] = *slots[b.fn];
         *slots[b.fn] = b.wrapper;
     }
+    ps2xFunctionTableChanged();
     ps2x::savestate::registerSaveCheck(&saveBusy);
     std::fprintf(stderr, "[extra-artes] on: L3 in the arte menu flips the slot / shortcut page, L1 held in battle "
                          "uses the second set (record +0x278..+0x28F, as the PS2 code cheat)\n");

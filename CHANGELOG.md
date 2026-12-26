@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.9.0 - 2026-12-27
+
+### Added
+- Achievements: 52 of them, for the story, battles, the party, side quests and collecting, with their own page in the launcher.
+  Your old saves count for most of them. Nothing is earned while cheats or multipliers are on.
+- "Chaos", a fifth battle difficulty above Unknown: enemies have far more health, hit harder and attack more often, and a won
+  fight gives more EXP and Grade. It is in the game's own Config wherever Unknown is offered.
+- The controls can be changed while you play: the F1 panel has a Controls tab for the gamepad and the keyboard (#39).
+- The launcher can be used with a gamepad: D-pad or left stick to move, A to choose, B to go back, LB and RB to change the page.
+- Two new launcher themes: "The Abyss" looks like the game's own camp menu, and "Yulia's Score" gives every page the colour of
+  its own fonon. The F1 panel follows them.
+- You can choose which battle voices get subtitles: only Mystic Artes and what is said after a won battle, all of them, or none.
+  The first one is the default now (#35).
+- The quick character switch can use one D-pad direction per character: L2 + up, right, down or left (#12).
+- The volume of the animated movies can be set in the game's own Config and in the F1 panel (#11).
+- The icon that turns while the game saves by itself can be switched off (#36).
+
+### Changed
+- 60 FPS in towns and dungeons is on by default now, on the world map too. A place that is too heavy for your PC goes back to
+  30. If you switched it off yourself, it stays off.
+- 60 FPS holds in more places: on the world map, on foot and in the Albiore, in Grand Chokmah, St. Binah, Belkend and
+  the casino of Keterburg, and in crowded battles.
+- A place that was too heavy only for a moment goes back to 60 by itself.
+- Frame rates above 60 ask less of the PC, and movement is smoother where the game is busy.
+- AI textures: the title screen and the ground of the world map are sharpened too. The launcher prepares this once, at the
+  first start after the update.
+- AI textures appear sooner, and the picture no longer stops for a moment when many new ones arrive.
+- The camera shakes only half as much in battle. For the original shake write `SoftShake=0` under `[Game]` in toa.ini.
+- The markers on the world map are small pins now that stand close to their town.
+- The launcher's Settings page has tabs: Screen, Graphics, Game and Sound.
+- The Native Vulkan renderer always smooths edges now and leaves text and menus sharp. Its switch is gone.
+- Continue and New Game+ are always on the title screen now. Their switch is gone.
+- The save icon is a small turning fonstone, and the battle subtitles are a little smaller.
+
+### Fixed
+- Going through a door could drop the party into an endless fall or leave it stuck, when the game was saving by itself at just
+  that moment (#41).
+- The game could stop when you lost a battle while an enemy was casting a spell (US version).
+- Small pops in the sound on some PCs.
+- World map: the camera, the Albiore and the enemies move at their right speed, above all at 60 FPS, and no longer jump ahead
+  now and then (#20).
+- 60 FPS in towns and dungeons: water, other moving textures and people who walk a route no longer run twice as fast.
+- The picture no longer stops for a moment right after loading a save state.
+- Widescreen: the change into and out of a battle fills the whole screen (#40).
+- Movies from an undubbed or translated disc no longer show black bars or play in a small box (#33).
+- The skit "Poor Thing" can be seen now. A mistake in the original game kept it from ever appearing (#34).
+- After a Mystic Arte with its extension, Mystic Cage and Innocent Shine can be cast again in the same fight. The original game
+  locked them until the fight ended (#11).
+- SELECT + START opens the port settings also with a second controller connected.
+- AI textures: some battle and event textures were prepared wrongly and had to be made again while you played.
+- Launcher on Windows: it no longer stays an empty or frozen window when its page stops answering.
+- Launcher on Linux: it could crash at the start, and the Controls page did not see the gamepad.
+- Launcher: pale texts in the Light and Dark themes are easier to read.
+- Japanese version: with 60 FPS on, the pause after meeting an enemy on the world map ended too soon.
+
 ## 0.8.0 - 2026-12-23
 
 ### Added

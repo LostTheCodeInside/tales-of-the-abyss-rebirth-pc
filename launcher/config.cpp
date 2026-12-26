@@ -80,11 +80,13 @@ namespace toa::config
                 "Paddle2", "Paddle3", "Paddle4", "Touchpad"};
             static constexpr std::array<std::string_view, 6> axes{"LeftX", "LeftY", "RightX", "RightY",
                                                                   "LeftTrigger", "RightTrigger"};
-            if (std::find(buttons.begin(), buttons.end(), name) != buttons.end())
+            const auto in = [&](const auto &list) // in any case, as the game takes them
+            { return std::any_of(list.begin(), list.end(), [&](std::string_view known) { return lower(known) == lower(name); }); };
+            if (in(buttons))
                 return true;
             if (!name.empty() && (name.front() == '+' || name.front() == '-'))
                 name.remove_prefix(1u);
-            return std::find(axes.begin(), axes.end(), name) != axes.end();
+            return in(axes);
         }
 
         // "<source>/<element>": Keyboard/W, SDL-0/FaceSouth, SDL-1/-LeftY, Pointer-0/LeftButton.
@@ -173,11 +175,12 @@ namespace toa::config
             {"Game", "FastLoad", "1"}, // on by default since 2026-11-14 (no row in the page: toa.ini still takes a hand-written 0)
             {"Game", "SkipIntro", "0"}, // 1: skip the boot logos, and the opening movie when the card holds a save
             {"Game", "Autosave", "on"},       // on | off: a game save into slot 50 after map changes (toa.exe: TOA_AUTOSAVE). No row in the page: toa.ini takes a hand-written off
-            {"Game", "TitleMenu", "on"},      // on | off: Continue, New Game+ and Load Game in the title menu. No row in the page: toa.ini takes a hand-written off
+            {"Game", "AutosaveIcon", "1"}, // 0: no save icon while the game autosaves, which goes on (toa.exe: TOA_AUTOSAVE_ICON)
+            {"Game", "BattleSubs", "1"}, // subtitles for the battle voices: 0 off, 1 Mystic Artes and victory, 2 all (toa.exe: PS2X_BATTLE_SUBS)
             {"Game", "NewGamePlusGrade", "10000"}, // Grade the New Game+ shop shows (0-9999999). No row in the page
             {"Game", "ExtraArtes", "0"}, // 1: a second page of artes and shortcuts (toa.exe: PS2X_EXTRA_ARTES; on only when "1")
-            {"Game", "L2Switch", "0"}, // 1: L2 + D-pad left / right changes the character in battle (toa.exe: PS2X_L2_SWITCH; on only when "1")
-            {"Game", "Field60", "0"}, // 1: towns, dungeons and the world map at 60 game ticks (toa.exe: PS2X_FIELD_60=2; anything else: off). Experimental, default off since GitHub issue 25
+            {"Game", "L2Switch", "0"}, // L2 + D-pad changes the character in battle (toa.exe: PS2X_L2_SWITCH): 1 previous / next, 2 one direction per character
+            {"Game", "Field60", "1"}, // towns, dungeons and the world map at 60 game ticks (toa.exe: PS2X_FIELD_60=2): on by default, only 0 turns it off
             {"Game", "SideQuestMarkers", "missable"}, // off | missable | all: side-quest toasts and the panel's Side quests tab (toa.exe: PS2X_SIDEQUEST_MARKERS; no launcher row)
             {"Game", "StoryMarker", "on"},            // on | off: the star on the world map where the main quest goes on (toa.exe: PS2X_STORY_MARKER; no launcher row)
             {"Game", "SaveFormat", "toasave"}, // toasave (default since 2026-11-17): one file per save in savedata/SLUS-21386 (+ json); card: memcards/Mcd001.ps2. No row in the page: toa.ini still takes a hand-written card
@@ -188,8 +191,7 @@ namespace toa::config
             {"Display", "Vsync", "2"},
             {"Display", "FXAA", "1"},
             {"Display", "Anisotropy", "0"},
-            {"Display", "NativeFXAA", "0"},        // the Native (Vulkan) renderer's own FXAA / anisotropic filter: off by default (Display.FXAA, on by default, is PCSX2 GS's)
-            {"Display", "NativeAnisotropy", "0"},
+            {"Display", "NativeAnisotropy", "0"},  // the Native (Vulkan) renderer's own anisotropic filter, off by default (its edge smoothing is always on; Display.FXAA is PCSX2 GS's)
             {"Display", "NativeHdText", "0"},       // Native (Vulkan): sharp text edges, off by default
             {"Display", "NativeTexFilter", "off"},  // Native (Vulkan): off | cubic (bicubic magnification), off by default
             {"Display", "NativeTexUpscale", "off"}, // Native (Vulkan): off | xbrz2 | hybrid2 (textures scaled 2x) | esrgan (almost every texture, by a network; the launcher bakes them ahead), off by default
@@ -323,13 +325,17 @@ namespace toa::config
             return validPadSetting(key, value);
         if (section == "Game" && key == "Iso")
             return value.empty() || validIsoPath(value);
-        if (section == "Game" && (key == "FastLoad" || key == "SkipIntro" || key == "ExtraArtes" || key == "L2Switch" || key == "Field60"))
+        if (section == "Game" && (key == "FastLoad" || key == "SkipIntro" || key == "ExtraArtes" || key == "Field60" || key == "AutosaveIcon"))
             return oneOf(value, {"0", "1"});
+        if (section == "Game" && key == "L2Switch")
+            return oneOf(value, {"0", "1", "2"});
         if (section == "Game" && key == "SideQuestMarkers")
             return oneOf(value, {"off", "missable", "all"});
         if (section == "Game" && key == "SaveFormat")
             return oneOf(value, {"card", "toasave"});
-        if (section == "Game" && (key == "Autosave" || key == "TitleMenu" || key == "StoryMarker"))
+        if (section == "Game" && key == "BattleSubs")
+            return oneOf(value, {"0", "1", "2"});
+        if (section == "Game" && (key == "Autosave" || key == "StoryMarker"))
             return oneOf(value, {"on", "off"});
         if (section == "Game" && key == "NewGamePlusGrade")
             return !value.empty() && value.size() <= 7u &&
@@ -365,7 +371,7 @@ namespace toa::config
                 return oneOf(value, {"pcsx2", "native-vk", "builtin"});
             if (key == "Mode")
                 return oneOf(value, {"windowed", "borderless", "exclusive"});
-            if (key == "FXAA" || key == "NativeFXAA" || key == "NativeHdText" || key == "NativeHdIcons" || key == "NativePresentSharp" || key == "FpsCounter" || key == "Fullscreen" ||
+            if (key == "FXAA" || key == "NativeHdText" || key == "NativeHdIcons" || key == "NativePresentSharp" || key == "FpsCounter" || key == "Fullscreen" ||
                 key == "PrebakeBackground" || key == "PrebakeWhilePlaying" || key == "TexturePack" || key == "TexturePrecache" || key == "TextureDump")
                 return oneOf(value, {"0", "1"});
             return false;
@@ -397,7 +403,7 @@ namespace toa::config
         if (section == "Launcher")
         {
             if (key == "Theme")
-                return oneOf(value, {"system", "light", "dark"});
+                return oneOf(value, {"system", "light", "dark", "abyss", "score"});
             if (key == "Resume" || key == "FastLoadDefaultOn" || key == "CheckUpdates" || key == "PrebakePaused")
                 return oneOf(value, {"0", "1"});
             if (key == "State")
@@ -452,6 +458,16 @@ namespace toa::config
             const size_t equals = line.find('=');
             return equals == std::string_view::npos ? std::string() : std::string(trim(line.substr(0, equals)));
         }
+
+        // The game takes [Pad1] keys in any case ("cross="): the same key by its own name. Other sections: exact.
+        std::string keyIn(const std::string &section, std::string key)
+        {
+            if (section == "Pad1")
+                for (const auto &entry : padDefaults())
+                    if (lower(entry.first) == lower(key))
+                        return entry.first;
+            return key;
+        }
     }
 
     Loaded load(const fs::path &path)
@@ -475,7 +491,7 @@ namespace toa::config
                 section = name;
                 continue;
             }
-            const std::string key = keyOf(line);
+            const std::string key = keyIn(section, keyOf(line));
             if (key.empty() || section.empty())
                 continue;
             const std::string_view rest = trim(std::string_view(line).substr(line.find('=') + 1u));
@@ -564,7 +580,7 @@ namespace toa::config
             size_t lastContent = header;
             for (size_t i = header + 1u; i < end;)
             {
-                if (keyOf(lines[i]) == update.key)
+                if (keyIn(update.section, keyOf(lines[i])) == update.key)
                 {
                     if (!replaced)
                     {
@@ -597,7 +613,7 @@ namespace toa::config
             {
                 if (const std::string name = sectionOf(lines[i]); !name.empty())
                     same = name == update.section;
-                else if (same && keyOf(lines[i]) == update.key)
+                else if (same && keyIn(update.section, keyOf(lines[i])) == update.key)
                 {
                     lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(i));
                     continue;

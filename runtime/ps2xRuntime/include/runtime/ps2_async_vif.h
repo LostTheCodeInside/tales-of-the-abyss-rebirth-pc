@@ -25,6 +25,13 @@ namespace ps2x::asyncvif
         std::vector<uint8_t> data;
     };
 
+    // PS2X_VIF_SCAN_AHEAD (default on, =0 off): a VIF1 chain is read for the queue's answer (PS2X_MTVU_QUEUE_ANSWER) while
+    // it is put together, when its bytes are still in the cache, instead of in one go at the end. Begin before the first
+    // byte (false: off or not needed), then scanAhead with all bytes so far; enqueue() takes over what it found for the
+    // item with those bytes and reads the rest. EE thread only.
+    bool scanAheadBegin(PS2Memory &memory);
+    void scanAhead(const uint8_t *data, uint32_t size);
+
     void setDefaultEnabled(bool enabled); // PS2X_MTVU unset: this default (on since B3, 2026-11-09); PS2X_MTVU=0 turns it off
     void setHostPacingDefault(bool enabled);
     void setFbrstProvider(std::function<uint32_t()> provider);
@@ -110,6 +117,8 @@ namespace ps2x::asyncvif
     void setVu1Timing(Vu1TimingHooks hooks);
     void vu1Kick();
     bool vu1Busy(PS2Memory &memory);
+    // EE thread: the share of VU1's time the game waits for (1 = all of it, as on the console), on top of PS2X_VU1_TIMING.
+    void setVu1Share(double share);
 
     // MTVU timing model (docs/PROGRESS.md §50). Off by default since B3.1 (2026-11-09; PS2X_MTVU_VBLANK_WAIT unset or
     // =0); =1 waits at every vblank, =cadence as below.

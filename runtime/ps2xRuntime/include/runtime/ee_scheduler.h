@@ -345,6 +345,14 @@ public:
         return m_unwinding;
     }
 
+    // PS2X_EE_TAILS (dispatchGuestBranch): one pass of run() for the guest code at ctx->pc without leaving the host calls.
+    // True: nothing waits for the scheduler and the pass is charged; run ctx->pc here. False: the calls unwind to run().
+    [[nodiscard]] bool passInPlace(const R5900Context &context) noexcept;
+    void unwindToRun() noexcept
+    {
+        m_unwinding = true;
+    }
+
     int createSemaphore(int initCount, int maxCount, uint32_t attr, uint32_t option);
     int deleteSemaphore(int id, bool interruptSafe);
     int signalSemaphore(int id, bool interruptSafe);

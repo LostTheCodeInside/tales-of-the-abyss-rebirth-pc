@@ -21,7 +21,8 @@
 .icon--lg { width: 28px; height: 28px; }
 .icon--xl { width: 48px; height: 48px; }
 
-:focus-visible {
+/* pad-focus: the control the gamepad is on (pad.js) */
+:is(:focus-visible, .pad-focus) {
   outline: 3px solid var(--md-sys-color-secondary);
   outline-offset: 2px;
 }
@@ -69,8 +70,8 @@
 .icon-button:hover::before,
 .bind:hover::before,
 .list-button:hover::before { opacity: var(--md-sys-state-hover); }
-.button:focus-visible::before,
-.icon-button:focus-visible::before { opacity: var(--md-sys-state-focus); }
+.button:is(:focus-visible, .pad-focus)::before,
+.icon-button:is(:focus-visible, .pad-focus)::before { opacity: var(--md-sys-state-focus); }
 .button:active::before,
 .icon-button:active::before,
 .bind:active::before,
@@ -234,8 +235,8 @@
   transition: width var(--md-sys-motion-duration-short4) var(--md-sys-motion-easing-standard);
 }
 .slider:active::-webkit-slider-thumb { width: 2px; }
-.slider:focus-visible { outline: none; }
-.slider:focus-visible::-webkit-slider-thumb { outline: 3px solid var(--md-sys-color-secondary); outline-offset: 4px; }
+.slider:is(:focus-visible, .pad-focus) { outline: none; }
+.slider:is(:focus-visible, .pad-focus)::-webkit-slider-thumb { outline: 3px solid var(--md-sys-color-secondary); outline-offset: 4px; }
 
 /* ---- Cards, lists, chips ---------------------------------------------------------------------------------- */
 
@@ -273,6 +274,10 @@
   flex-wrap: wrap;
 }
 .row--stacked { grid-template-columns: 1fr; }
+@media (max-width: 1000px) { /* no room for the text beside three long options: they go below it */
+  .row--wide-control { grid-template-columns: minmax(0, 1fr); }
+  .row--wide-control .row__control { justify-content: flex-start; }
+}
 .row.is-disabled .row__title,
 .row.is-disabled .row__supporting { opacity: 0.38; }
 
@@ -459,7 +464,7 @@ select.select:disabled { opacity: 0.38; cursor: default; }
 .game-keys__lead { margin: 4px 0 12px; color: var(--md-sys-color-on-surface-variant); }
 .game-keys__list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 24px; }
 .game-keys__row { display: flex; align-items: center; gap: 12px; }
-.game-keys__row .cap { min-width: 40px; justify-content: center; }
+.game-keys__row .cap { flex: none; min-width: 40px; justify-content: center; white-space: nowrap; }
 .game-keys__sub { margin: 16px 0 8px; font: var(--md-sys-typescale-label-large, 600 14px/20px var(--md-ref-typeface-plain)); color: var(--md-sys-color-on-surface-variant); }
 .game-keys__list--testing { color: var(--md-sys-color-on-surface-variant); }
 

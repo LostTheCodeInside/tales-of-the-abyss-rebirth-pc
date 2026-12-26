@@ -296,7 +296,14 @@ namespace
     {
         // raylib's colours and Fade (ps2_host_backend_raylib.cpp raylibColor).
         int r = 0, gr = 0, b = 0;
-        switch (color)
+        const uint32_t rgb = static_cast<uint32_t>(color);
+        if (hostIsRgb(color))
+        {
+            r = (rgb >> 16u) & 0xFFu;
+            gr = (rgb >> 8u) & 0xFFu;
+            b = rgb & 0xFFu;
+        }
+        else switch (color)
         {
         case HostColor::White:
             r = gr = b = 255;

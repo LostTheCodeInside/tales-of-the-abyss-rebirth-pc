@@ -21,6 +21,24 @@ namespace toa::battle_subs
     // The winner's line when a level was gained: Luke 41, Anise 351, Natalia 566 (0x691DD0 picks these three only).
     inline constexpr bool levelUp(uint32_t clip) { return clip == 41u || clip == 351u || clip == 566u; }
     inline constexpr bool afterFight(uint32_t clip) { return (clip >= kTalksFrom && clip <= kTalksTo) || (clip >= kWinFrom && clip <= kWinTo) || levelUp(clip); }
+    // The party's own Mystic Arte lines (section 15 of each member) and the four lines of such scenes at the end of the list.
+    inline constexpr bool mysticArte(uint32_t clip)
+    {
+        constexpr uint32_t kLines[][2] = {{93u, 101u}, {197u, 202u}, {305u, 310u}, {423u, 432u}, {519u, 525u}, {632u, 637u}, {736u, 741u}, {2008u, 2011u}};
+        for (const uint32_t (&r)[2] : kLines)
+            if (clip >= r[0] && clip <= r[1])
+                return true;
+        return false;
+    }
+    // [Game] BattleSubs / PS2X_BATTLE_SUBS: 0 (off), 1 (Mystic Artes and what is said after a won fight; also when it is
+    // missing or something else), 2 (every line).
+    enum Mode : int { kOff = 0, kMain = 1, kAll = 2 };
+    inline constexpr int modeOf(const char *value)
+    {
+        const std::string_view v = value ? value : "";
+        return v == "0" || v == "off" ? kOff : v == "2" ? kAll : kMain;
+    }
+    inline constexpr bool wanted(int mode, uint32_t clip) { return mode == kAll || (mode == kMain && (afterFight(clip) || mysticArte(clip))); }
     inline constexpr size_t kTalkLinesMax = 2u, kLinesMax = 5u, kFileMax = 1u << 20;
     inline constexpr size_t kCuesPerClip = 16u;
     inline constexpr uint32_t kStartMax = 60000u;

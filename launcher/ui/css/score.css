@@ -1,0 +1,279 @@
+/* Theme "Yulia's Score": every page is written in one fonon, whose hue makes the page's whole colour scheme.
+   1 Shadow Play, 2 Earth Settings, 3 Wind Controls, 4 Water Saves, 5 Fire Cheats, 6 Light Tools. The 7th, Sound, is the ink itself and
+   belongs to the Play button. The parts and their jobs: seven lines on the left = one per fonon, a page's sign stands on its own;
+   note head = the chosen one; bracket = one group; round score = the disc. No panels, flat colours, everything drawn here.
+   tokens.css "dark" is below it, so a token that is not named here still has a value. */
+
+@font-face { font-family: "ToA Score"; src: url("fonts/texgyreschola-regular.otf") format("opentype"); font-weight: 400; font-display: block; }
+@font-face { font-family: "ToA Score"; src: url("fonts/texgyreschola-bold.otf") format("opentype"); font-weight: 700; font-display: block; }
+
+/* hue and chroma of the ground, lightness and chroma of the accent; the grounds are in theme.h too */
+:root[data-look="score"] { --h: 312; --gc: 0.062; --al: 0.8; --ac: 0.115; --fonon: 1; }
+:root[data-look="score"][data-page="settings"] { --h: 62; --gc: 0.042; --al: 0.79; --ac: 0.105; --fonon: 2; }
+:root[data-look="score"][data-page="controls"] { --h: 164; --gc: 0.042; --al: 0.82; --ac: 0.12; --fonon: 3; }
+:root[data-look="score"][data-page="saves"] { --h: 246; --gc: 0.056; --al: 0.8; --ac: 0.1; --fonon: 4; }
+:root[data-look="score"][data-page="cheats"] { --h: 28; --gc: 0.06; --al: 0.8; --ac: 0.12; --fonon: 5; }
+:root[data-look="score"][data-page="tools"] { --h: 98; --gc: 0.022; --al: 0.91; --ac: 0.1; --fonon: 6; }
+
+:root[data-look="score"],
+:root[data-look="score"] .rail {
+  --md-ref-typeface-brand: "ToA Score", "Century Schoolbook", Georgia, "Noto Serif", serif;
+  --md-sys-typescale-display-large: 400 62px/64px var(--md-ref-typeface-brand);
+  --md-sys-typescale-display-medium: 400 46px/52px var(--md-ref-typeface-brand);
+  --md-sys-typescale-headline-small: 400 26px/32px var(--md-ref-typeface-brand);
+  --md-sys-typescale-title-large: 400 25px/32px var(--md-ref-typeface-brand);
+
+  --ink: oklch(0.94 0.018 92);
+  --accent: oklch(var(--al) var(--ac) var(--h));
+  --line: oklch(0.5 calc(var(--gc) + 0.005) var(--h));
+
+  --md-sys-color-primary: var(--accent);
+  --md-sys-color-on-primary: oklch(0.2 0.045 var(--h));
+  --md-sys-color-primary-container: oklch(0.42 0.08 var(--h));
+  --md-sys-color-on-primary-container: oklch(0.95 0.03 var(--h));
+  --md-sys-color-secondary: var(--ink);
+  --md-sys-color-on-secondary: oklch(0.22 var(--gc) var(--h));
+  --md-sys-color-secondary-container: oklch(0.38 calc(var(--gc) * 1.25) var(--h));
+  --md-sys-color-on-secondary-container: oklch(0.95 0.02 var(--h));
+  --md-sys-color-tertiary: oklch(0.85 0.1 85);
+  --md-sys-color-on-tertiary: oklch(0.24 0.05 85);
+  --md-sys-color-tertiary-container: oklch(0.4 0.075 80);
+  --md-sys-color-on-tertiary-container: oklch(0.94 0.05 88);
+  --md-sys-color-error: oklch(0.83 0.1 25);
+  --md-sys-color-error-container: oklch(0.38 0.1 25);
+  --md-sys-color-on-error-container: oklch(0.95 0.025 40);
+  --md-sys-color-surface: oklch(0.25 var(--gc) var(--h));
+  --md-sys-color-on-surface: var(--ink);
+  --md-sys-color-on-surface-variant: oklch(0.82 0.022 var(--h));
+  --md-sys-color-surface-dim: oklch(0.21 var(--gc) var(--h));
+  --md-sys-color-surface-bright: oklch(0.41 var(--gc) var(--h));
+  --md-sys-color-surface-container-lowest: oklch(0.21 var(--gc) var(--h));
+  --md-sys-color-surface-container-low: oklch(0.25 var(--gc) var(--h));
+  --md-sys-color-surface-container: oklch(0.25 var(--gc) var(--h));
+  --md-sys-color-surface-container-high: oklch(0.305 var(--gc) var(--h));
+  --md-sys-color-surface-container-highest: oklch(0.355 var(--gc) var(--h));
+  --md-sys-color-outline: oklch(0.7 0.035 var(--h));
+  --md-sys-color-outline-variant: oklch(0.49 calc(var(--gc) + 0.01) var(--h));
+  --md-sys-color-inverse-surface: var(--ink);
+  --md-sys-color-inverse-on-surface: oklch(0.24 var(--gc) var(--h));
+  --md-sys-color-inverse-primary: oklch(0.42 0.1 var(--h));
+  --toa-rail: transparent;
+}
+
+/* ---- The page list: seven lines run down the window --------------------------------------------------------- */
+
+:root[data-look="score"] .app { grid-template-columns: 252px minmax(0, 1fr); }
+:root[data-look="score"] .rail {
+  --pitch: 10px;
+  --first: 26px; /* the first line */
+  --names: 116px;
+  position: relative;
+  align-items: stretch;
+  gap: 0;
+  padding: 26px 0 16px;
+  background: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--pitch)) var(--first) 0 / calc(var(--pitch) * 6 + 1px) 100% no-repeat;
+}
+:root[data-look="score"] .rail::before { /* the open page's line, inked through */
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--first) + var(--pitch) * (var(--fonon) - 1) - 0.5px);
+  width: 2px;
+  background: var(--accent);
+}
+:root[data-look="score"] .rail__item { --n: 1; position: relative; display: block; width: auto; height: 60px; min-height: 0; border-radius: 4px; color: var(--md-sys-color-on-surface-variant); }
+:root[data-look="score"] .rail__item[data-page="settings"] { --n: 2; }
+:root[data-look="score"] .rail__item[data-page="controls"] { --n: 3; }
+:root[data-look="score"] .rail__item[data-page="saves"] { --n: 4; }
+:root[data-look="score"] .rail__item[data-page="cheats"] { --n: 5; }
+:root[data-look="score"] .rail__item[data-page="tools"] { --n: 6; }
+:root[data-look="score"] .rail__indicator {
+  position: absolute;
+  left: calc(var(--first) + var(--pitch) * (var(--n) - 1) - 24px);
+  top: calc(50% - 18px);
+  width: 49px;
+  height: 36px;
+  overflow: visible;
+  border-radius: 0;
+}
+:root[data-look="score"] .rail__indicator .icon { width: 20px; height: 20px; }
+/* a gap in the line for the sign; on the open page the gap is the note head */
+:root[data-look="score"] .rail__indicator::before { inset: 4px calc(25px - var(--pitch)); border-radius: 50%; background: var(--md-sys-color-surface); opacity: 1; transform: none; }
+:root[data-look="score"] .rail__item:is(:hover, :active) .rail__indicator { background: none; }
+:root[data-look="score"] .rail__item:is(:hover, :active) { color: var(--ink); }
+:root[data-look="score"] .rail__item:hover .rail__label { text-decoration: underline; text-underline-offset: 4px; }
+:root[data-look="score"] .rail__item[aria-current="page"] { color: var(--ink); }
+:root[data-look="score"] .rail__item[aria-current="page"] .rail__indicator { clip-path: none; color: var(--md-sys-color-on-primary); }
+:root[data-look="score"] .rail__item[aria-current="page"] .rail__indicator::before { inset: 2px 0; background: var(--accent); transform: rotate(-20deg); }
+:root[data-look="score"] .rail__label { position: absolute; left: var(--names); top: calc(50% - 12px); font: 400 18px/24px var(--md-ref-typeface-brand); white-space: nowrap; }
+:root[data-look="score"] .rail__item[aria-current="page"] .rail__label { top: calc(50% - 20px); font-weight: 700; }
+:root[data-look="score"] .rail__item[aria-current="page"] .rail__label::after { content: "Shadow"; display: block; font: 400 13px/16px var(--md-ref-typeface-plain); color: var(--accent); }
+:root[data-look="score"] .rail__item[data-page="settings"][aria-current="page"] .rail__label::after { content: "Earth"; }
+:root[data-look="score"] .rail__item[data-page="controls"][aria-current="page"] .rail__label::after { content: "Wind"; }
+:root[data-look="score"] .rail__item[data-page="saves"][aria-current="page"] .rail__label::after { content: "Water"; }
+:root[data-look="score"] .rail__item[data-page="cheats"][aria-current="page"] .rail__label::after { content: "Fire"; }
+:root[data-look="score"] .rail__item[data-page="tools"][aria-current="page"] .rail__label::after { content: "Light"; }
+/* While the game runs, the seventh line has its note */
+:root[data-look="score"] .rail__status { position: relative; display: block; height: 32px; padding-left: var(--names); font: 700 15px/32px var(--md-ref-typeface-brand); color: var(--ink); }
+:root[data-look="score"] .rail__dot { position: absolute; left: calc(var(--first) + var(--pitch) * 6 - 9px); top: 9px; width: 19px; height: 14px; rotate: -20deg; }
+:root[data-look="score"] .rail-update { position: relative; width: auto; margin-inline: 14px; border-radius: 4px; }
+
+/* ---- The page: no panels; a bracket holds a group together ----------------------------------------------------- */
+
+:root[data-look="score"] .pane { margin: 0; border-radius: 0; background: transparent; }
+:root[data-look="score"] .page { padding: 28px 28px 32px 36px; }
+:root[data-look="score"] .card,
+:root[data-look="score"] .slot--empty {
+  border-radius: 0;
+  box-shadow: none;
+  background:
+    linear-gradient(var(--accent), var(--accent)) 0 0 / 2px 100% no-repeat,
+    linear-gradient(var(--accent), var(--accent)) 0 0 / 10px 2px no-repeat,
+    linear-gradient(var(--accent), var(--accent)) 0 100% / 10px 2px no-repeat;
+}
+:root[data-look="score"] :is(.hero, .banner) { padding: 0 0 20px; border-radius: 0; background: none; }
+:root[data-look="score"] .hero { overflow: visible; }
+:root[data-look="score"] :is(.hero__overline, .banner__overline) { letter-spacing: 0; font: 400 14px/20px var(--md-ref-typeface-plain); }
+:root[data-look="score"] .serial { height: 26px; border-radius: 4px; }
+:root[data-look="score"] .hero h1 { margin: 20px 0 32px; letter-spacing: -0.012em; max-width: 8em; }
+:root[data-look="score"] .banner__text > .button--text { margin-left: -10px; } /* its sign stands under the text */
+:root[data-look="score"] .banner h1 { letter-spacing: -0.01em; }
+:root[data-look="score"] .hero .summary { margin-top: 26px; }
+:root[data-look="score"] .chip { border-radius: 999px; font: 500 14px/20px var(--md-ref-typeface-plain); }
+:root[data-look="score"] .art { border-radius: 4px; }
+
+/* Play is the seventh fonon: the one thing set in full ink. Its line leads to the seventh ring of the round score. */
+:root[data-look="score"] .hero__go { align-self: stretch; flex-wrap: nowrap; gap: 0; margin-top: 0; }
+:root[data-look="score"] .button--hero {
+  --toa-cut: 0px;
+  --toa-cut-fill: transparent;
+  flex: none;
+  height: 72px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: oklch(0.22 0.06 var(--h));
+  font: 700 28px/32px var(--md-ref-typeface-brand);
+  letter-spacing: 0;
+}
+:root[data-look="score"] .button--hero:not(:disabled):is(:hover, :active) { --toa-cut: 0px; border-radius: 28px; }
+:root[data-look="score"] .button--hero:disabled { background: transparent; box-shadow: inset 0 0 0 2px var(--md-sys-color-outline); color: var(--md-sys-color-on-surface-variant); }
+:root[data-look="score"] .hero__go:has(> :nth-child(2)) { flex-wrap: wrap; gap: 12px 24px; }
+:root[data-look="score"] .hero__go::after { content: ""; flex: 1 1 0; height: 2px; margin-right: -80px; background: var(--ink); }
+:root[data-look="score"] .hero__go:has(> :nth-child(2))::after { display: none; } /* there the hint or the time stands */
+:root[data-look="score"] .hero .disc { --disc: clamp(200px, 37cqw, 400px); z-index: 1; margin: -6px 0; }
+
+:root[data-look="score"] .disc { overflow: hidden; background: none; box-shadow: none; outline: none; }
+:root[data-look="score"] .disc__label { display: none; }
+.score { display: block; width: 100%; height: 100%; overflow: visible; }
+.score__plate { fill: var(--md-sys-color-surface); }
+.score__ring { fill: none; stroke: var(--ring); stroke-width: 1.5; }
+.score__ring--1 { --ring: oklch(0.8 0.115 312); stroke-width: 3; }
+.score__ring--2 { --ring: oklch(0.68 0.095 62); }
+.score__ring--3 { --ring: oklch(0.7 0.1 164); }
+.score__ring--4 { --ring: oklch(0.69 0.095 246); }
+.score__ring--5 { --ring: oklch(0.67 0.125 28); }
+.score__ring--6 { --ring: oklch(0.8 0.09 98); }
+.score__ring--7 { --ring: var(--ink); stroke-width: 3; }
+.score__hole { fill: none; stroke: var(--md-sys-color-outline); stroke-width: 1.5; }
+.score__bar { fill: none; stroke: var(--ink); stroke-width: 1.8; }
+.score__note { fill: var(--ink); }
+:root[data-look="score"] .disc.is-missing .score__ring { stroke: var(--md-sys-color-outline); stroke-width: 1.5; stroke-dasharray: 5 7; }
+:root[data-look="score"] .disc.is-spinning .score { animation: spin 14s linear infinite; }
+:root[data-look="score"] .hero.is-closing .disc.is-spinning .score { animation-play-state: paused; }
+
+/* Headings and rows */
+:root[data-look="score"] .card-header { margin: 30px 0 14px; }
+:root[data-look="score"] .card-header > .subheader { font: 400 32px/38px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .disc-card { padding: 16px 24px 18px; }
+:root[data-look="score"] :is(.log-card, .bindings, .table-card, .game-keys) { margin-top: 24px; }
+:root[data-look="score"] :is(.log-card__title, .table-card__title, .game-keys__title, .save-empty__title) { font: 400 20px/28px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .log-card__head { padding-left: 24px; }
+:root[data-look="score"] .log:is(:focus-visible, .pad-focus) { outline-offset: -3px; }
+:root[data-look="score"] .log { margin-left: 24px; padding: 12px 16px 16px; }
+:root[data-look="score"] .row { padding-inline: 24px 4px; }
+:root[data-look="score"] .ai-panel .row { padding-inline: 16px; }
+:root[data-look="score"] .list__subheader { padding-inline: 24px 4px; }
+:root[data-look="score"] :is(.row__title, .binding__action) { font: 700 17px/24px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .texpack-options .row__title { font-size: 15px; line-height: 20px; }
+:root[data-look="score"] :is(.list > *, .item, .log) { border-image: linear-gradient(to right, transparent 24px, var(--md-sys-color-outline-variant) 24px) 1; }
+:root[data-look="score"] :is(.import-list .item, .log) { border-image: none; }
+:root[data-look="score"] .bindings__group { border-image: linear-gradient(to right, transparent 20px, var(--md-sys-color-outline-variant) 20px) 1; font: 400 20px/28px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .ai-panel { margin-inline: 24px 0; border-radius: 4px; }
+:root[data-look="score"] .save-card { padding: 12px 0 4px 12px; }
+:root[data-look="score"] .save-card__place { font: 700 17px/24px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .mc__slot { mix-blend-mode: normal; padding: 2px 8px; border-radius: 4px; background: var(--md-sys-color-surface); }
+
+/* ---- Chosen = a note head, as on the page list: open while off, filled while on --------------------------------- */
+
+:root[data-look="score"] .switch { border-radius: 4px; background: linear-gradient(var(--md-sys-color-outline), var(--md-sys-color-outline)) center / 100% 2px no-repeat; box-shadow: none; }
+:root[data-look="score"] .switch::after { left: 13px; width: 24px; height: 17px; background: var(--md-sys-color-surface); box-shadow: inset 0 0 0 3px var(--md-sys-color-outline); transform: translate(-50%, -50%) rotate(-20deg); }
+:root[data-look="score"] .switch:checked { background: linear-gradient(var(--accent), var(--accent)) center / 100% 2px no-repeat; }
+:root[data-look="score"] .switch:checked::after { left: 38px; width: 28px; height: 20px; background: var(--accent); box-shadow: none; }
+:root[data-look="score"] .switch:hover:not(:disabled)::after { outline: 6px solid color-mix(in srgb, var(--ink) 12%, transparent); }
+:root[data-look="score"] .slider::-webkit-slider-runnable-track {
+  height: 20px;
+  border-radius: 0;
+  background:
+    linear-gradient(to right, var(--accent) 0 var(--fill), transparent var(--fill)) 0 50% / 100% 4px no-repeat,
+    linear-gradient(var(--md-sys-color-outline), var(--md-sys-color-outline)) 0 50% / 100% 1px no-repeat;
+}
+/* a volume goes from 0 to 100: a mark at every tenth */
+:root[data-look="score"] .row--volume .slider::-webkit-slider-runnable-track {
+  background:
+    linear-gradient(to right, var(--accent) 0 var(--fill), transparent var(--fill)) 0 50% / 100% 4px no-repeat,
+    linear-gradient(var(--md-sys-color-outline), var(--md-sys-color-outline)) 0 50% / 100% 1px no-repeat,
+    repeating-linear-gradient(to right, var(--md-sys-color-outline) 0 1px, transparent 1px calc((100% - 1px) / 10)) 0 50% / 100% 11px no-repeat;
+}
+:root[data-look="score"] .slider::-webkit-slider-thumb { width: 32px; height: 22px; margin-top: -1px; border-radius: 50%; background: var(--accent); box-shadow: none; transform: rotate(-20deg); }
+:root[data-look="score"] .slider:active::-webkit-slider-thumb { width: 32px; }
+:root[data-look="score"] .volume-value strong { font: 700 18px/24px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .group__item[aria-checked="true"] { --toa-cut: 0px; --toa-cut-fill: transparent; border-radius: 999px; background: var(--accent); }
+:root[data-look="score"] .group__item[aria-checked="true"]:disabled { background: color-mix(in srgb, var(--md-sys-color-on-surface) 12%, transparent); }
+:root[data-look="score"] :is(.padmap__body, .key--bumper) { background: var(--md-sys-color-surface-container-high); }
+:root[data-look="score"] .key--bumper:hover { background: var(--md-sys-color-surface-container-highest); }
+:root[data-look="score"] .key.is-live { background: var(--accent); }
+
+:root[data-look="score"] .notice .button--text { color: inherit; }
+:root[data-look="score"] .dialog { border-radius: 4px; }
+:root[data-look="score"] .drop-hint { border-radius: 4px; }
+
+/* ---- Window sizes ------------------------------------------------------------------------------------------------ */
+
+@media (max-width: 1060px) {
+  :root[data-look="score"] .app { grid-template-columns: 195px minmax(0, 1fr); }
+  :root[data-look="score"] .rail { --pitch: 6px; --first: 20px; --names: 85px; }
+  :root[data-look="score"] .rail__label { font-size: 16px; }
+  :root[data-look="score"] .page { padding: 24px 20px 28px 11px; }
+  :root[data-look="score"] .hero h1 { font-size: 46px; line-height: 50px; }
+  :root[data-look="score"] .padmap__top { padding: 0 24px; }
+  :root[data-look="score"] .padmap__body { gap: 14px 4px; padding: 22px 8px 26px; }
+}
+@media (max-height: 660px) {
+  :root[data-look="score"] .rail { padding: 10px 0 8px; }
+  :root[data-look="score"] .rail__item { height: 50px; }
+}
+/* the sections of Settings: names on a staff line, the current one with its note head */
+:root[data-look="score"] .side-tabs__item { position: relative; height: 44px; padding: 0 16px 0 30px; border-radius: 4px; background: none; font: 400 18px/24px var(--md-ref-typeface-brand); }
+:root[data-look="score"] .side-tabs__item:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+:root[data-look="score"] .side-tabs__item[aria-current] { background: none; color: var(--ink); font-weight: 700; }
+:root[data-look="score"] .side-tabs__item[aria-current]::before { content: ""; position: absolute; left: 2px; top: 14px; width: 23px; height: 16px; border-radius: 50%; background: var(--accent); transform: rotate(-20deg); }
+@media (max-width: 960px) { :root[data-look="score"] .side-tabs__item { padding: 0 6px 0 29px; font-size: 16px; } } /* all six in one row */
+@media (min-width: 1200px) { /* wide windows: a column, the line runs down */
+  :root[data-look="score"] #page-settings > .side-tabs ~ .card-header { margin-top: 6px; }
+  :root[data-look="score"] #page-settings > .side-tabs { gap: 0; padding-top: 12px; }
+  :root[data-look="score"] .side-tabs__item { position: relative; height: 44px; padding: 0 0 0 34px; border-radius: 4px; background: linear-gradient(var(--line), var(--line)) 11px 0 / 1px 100% no-repeat; font: 400 18px/24px var(--md-ref-typeface-brand); }
+  :root[data-look="score"] .side-tabs__item:hover { background: linear-gradient(var(--line), var(--line)) 11px 0 / 1px 100% no-repeat; color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }
+  :root[data-look="score"] .side-tabs__item[aria-current] { background: linear-gradient(var(--line), var(--line)) 11px 0 / 1px 100% no-repeat; color: var(--ink); font-weight: 700; }
+  :root[data-look="score"] .side-tabs__item[aria-current]::before { content: ""; position: absolute; left: 0; top: 14px; width: 23px; height: 16px; border-radius: 50%; background: var(--accent); transform: rotate(-20deg); }
+}
+
+:root[data-look="score"][data-page="achievements"] { --h: 92; --gc: 0.012; --al: 0.94; --ac: 0.018; --fonon: 7; }
+:root[data-look="score"] .rail__item[data-page="achievements"] { --n: 7; }
+:root[data-look="score"] .rail__item[data-page="achievements"][aria-current="page"] .rail__label::after { content: "Sound"; }
+:root[data-look="score"] .feat-head__count { right: 4px; } /* the rows end there too */
+@media (max-width: 1060px) { :root[data-look="score"] .rail__item[data-page="achievements"] .rail__label { font-size: 15px; } }
+@media (min-width: 1060.02px) and (max-width: 1140px) { /* the controller fits beside the wider list */
+  :root[data-look="score"] .padmap__top { padding: 0 24px; }
+  :root[data-look="score"] .padmap__body { gap: 14px 4px; padding: 22px 8px 26px; }
+}

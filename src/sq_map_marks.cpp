@@ -2,6 +2,9 @@
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "ps2_host_backend.h"
+#include "runtime/ps2_widescreen.h"
+#include "runtime/ps2_display_options.h"
 #include "side_quests.h"
 
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 extern const uint32_t g_ps2RecompiledFunctionTableBase;
@@ -44,6 +48,12 @@ extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable_field[];
 // copies the points before it returns. So the shape goes exactly where the game puts the entry, at any picture size.
 // The game draws the map and its dots half see-through. A mark must stay readable over any land, so its points get twice
 // the entry's alpha (solid while the map is fully shown, fading with it).
+//
+// A side-quest mark is a pin: its tail ends on the dot. The star and the mark of one place are a fixed pair: the star close to
+// the dot as when it is alone, the pin beside it. Marks keep clear of other dots, of the plates and of the player's arrow, which
+// the game draws over them.
+// The game's own 4:3 picture may be shown wider (Aspect 16:9 or stretch with the wide view off). The marks are made narrower
+// by as much, so they stay round, and stand on whole render pixels, so the "!" looks the same at every place.
 //
 // The star of the main quest is one more mark. Its place comes from side_quests::mainQuestPlace(), its point from the game's
 // place table: the story often goes on at a place that was not found yet and has no dot. It stands above the dot like a mark, or
@@ -82,6 +92,7 @@ namespace
     constexpr float kWorldUnits = 108800.0f;  // once round the world
     constexpr uint32_t kView = 0x8E498u - kLess;      // 0 corner map, 1 large map, 2 none
     constexpr uint32_t kWorkSize = 0x8E4A0u - kLess;
+    constexpr uint32_t kLeaderX = 0x574u, kLeaderY = 0x57Cu; // the player on the map, world units from its middle
     // entry
     constexpr uint32_t kPosX = 0x10u, kPosY = 0x14u, kPosZ = 0x18u, kType = 9u, kTextured = 0xAu, kOn = 0xBu, kUsed = 0xCu; // bytes; our tag: 0xD..0xF
     constexpr uint32_t kW = 0x1Cu, kH = 0x20u, kPivotX = 0x24u, kPivotY = 0x28u, kColor = 0x38u, kColorStep = 0xCu;
@@ -117,8 +128,11 @@ namespace
 
     // The look, in 1/480 of the picture's height. Colours: 128 = full, as in the game's own entries (the world map is
     // drawn at half brightness and doubled at the end, with everything on the 2D map); alpha: 255 = solid.
-    constexpr float kRadius[2] = {6.75f, 5.75f}; // corner map, large map
-    constexpr float kStarRadius[2] = {10.0f, 8.8f};
+    constexpr float kRadius[2] = {4.39f, 3.74f}; // corner map, large map
+    constexpr float kStarRadius[2] = {6.5f, 5.72f};
+    // From the dot's middle to a mark's, and to the tip of its tail; 1 = the mark's radius.
+    constexpr float kPinReach = 2.16f, kTip = 0.42f;
+    constexpr float kArrow = 9.0f; // the player's arrow, half its length
     constexpr float kMapUnit[2] = {0.5f, 0.75f}; // one map pixel
     constexpr float kWorld = 512.0f;             // map pixels round the world
     // Where the game shows a place's name over the large map, and "Enter" under its right end, in its 512 x 448 picture.
@@ -145,6 +159,11 @@ namespace
 
     PS2Runtime::RecompiledFunction g_orig = nullptr, g_origDraw = nullptr, g_origShape = nullptr;
     uint32_t g_kind = kNone; // the mark sub_00673A20 is at work on
+    float g_tipX = 0.0f, g_tipY = 0.0f; // the tip of its tail
+    float g_wide = 1.0f;     // how much wider than the game's 4:3 the picture is shown, without the wide view
+    float g_squeeze = 1.0f;  // the wide view: how much narrower it draws the 2D
+    float g_scale = 1.0f;    // render pixels a pixel of the game
+    std::string g_aspect;    // PS2X_ASPECT
     bool g_on = true;
     std::atomic<bool> g_story{true}; // the star, switched by the panel
     int g_testRow = -1;              // TOA_STORY_MAP_TEST: the star's place row
@@ -272,19 +291,19 @@ namespace
         float mapX = 0.0f, mapY = 0.0f; // the dot's or the place's point
         float x = 0.0f, y = 0.0f;       // centre from there, units
         bool follows = false;           // that point moves
+        int side = 0;                   // which of the places round the dot
         float radius(uint32_t view) const { return kind == kStar ? kStarRadius[view] : kRadius[view]; }
     };
 
     float wrapped(float d, float round) { return round == 0.0f ? d : d - round * std::floor(d / round + 0.5f); } // the game thread rounds toward zero
 
-    // How far a mark on the large map (its middle in map pixels, its radius in units) reaches under one of the plates.
-    float underPlate(float mapX, float mapY, float radius)
+    // How far a mark on the large map (its middle in units from the picture's middle) reaches under one of the plates.
+    float underPlate(float x, float y, float radius)
     {
-        const float x = (mapX - 256.0f) * kMapUnit[1], y = (mapY - 256.0f) * kMapUnit[1]; // units from the picture's middle
         float most = 0.0f;
         for (const Box &p : kPlates)
         {
-            const float dx = std::max({(p.left - 256.0f) / 0.8f - x, x - (p.right - 256.0f) / 0.8f, 0.0f});
+            const float dx = std::max({(p.left - 256.0f) / 0.8f * g_wide - x, x - (p.right - 256.0f) / 0.8f * g_wide, 0.0f});
             const float dy = std::max({(p.top - 224.0f) / 0.93333334f - y, y - (p.bottom - 224.0f) / 0.93333334f, 0.0f});
             most = std::max(most, radius - std::sqrt(dx * dx + dy * dy));
         }
@@ -300,49 +319,90 @@ namespace
         });
     }
 
-    // Each mark goes beside its dot: above it, or the first of the eight sides where it covers no other dot or mark and is not
-    // under a plate; with no such side the one with the least of that, the star counting most. A star without a dot stands on its place.
-    void layOut(Scan &s, std::vector<Mark> &marks, uint32_t view)
+    // Where each mark last stood, so that it does not go to and fro while the player's arrow passes.
+    struct Kept
+    {
+        float mapX, mapY;
+        uint32_t view;
+        int side;
+    };
+    std::vector<Kept> g_kept;
+
+    // Each mark goes beside its dot: above it, or the first of the eight sides where it covers no other dot or mark, is not
+    // under a plate and not under the player's arrow; with no such side the one with the least of that, the star counting most.
+    // The star and the mark of the same dot (the first two) go as a pair: the star above, below, right or left, the pin on one
+    // of its two sides. A star without a dot stands on its place. All in units as the picture is shown.
+    void layOut(Scan &s, std::vector<Mark> &marks, uint32_t view, float leaderX, float leaderY)
     {
         const float unit = kMapUnit[view], round = view == 0u ? kWorld * unit : 0.0f;
         for (uint32_t i = 0; i < s.dotCount; ++i)
             s.dots[i].radius = (view == 0u ? 8.0f : 6.0f) / std::max(0.5f, s.dots[i].radius); // 8 units x scale / divisor, halved
-        constexpr float k = 0.70710678f;
+        constexpr float k = 0.70710678f, a = 0.96592583f, b = 0.25881905f; // 45 and 75 degrees
         constexpr float kSides[8][2] = {{0, -1}, {k, -k}, {-k, -k}, {1, 0}, {-1, 0}, {0, 1}, {k, k}, {-k, k}};
         constexpr uint8_t kBelow[8] = {5, 6, 7, 3, 4, 1, 2, 0}; // the order when a plate is above the dot
+        constexpr float c = 0.54463904f, d = 0.83867057f, e = 0.66913061f, f = 0.74314483f; // 33 and 42 degrees
+        constexpr float kPairs[12][4] = {{0, -1, a, -b}, {0, -1, -a, -b}, {0, 1, a, b}, {0, 1, -a, b}, // the star's side, the mark's
+                                         {1, 0, b, -a}, {1, 0, b, a}, {-1, 0, -b, -a}, {-1, 0, -b, a},
+                                         {-c, -d, e, -f}, {c, -d, -e, -f}, {-c, d, e, f}, {c, d, -e, f}}; // both on one side of the dot, for the edge of a plate
+        std::vector<Kept> kept;
         for (size_t n = 0; n < marks.size(); ++n)
         {
             Mark &mark = marks[n];
             if (mark.dot == kNoDot)
                 continue;
-            const float r = mark.radius(view), reach = s.dots[mark.dot].radius + r - (mark.kind == kStar ? 0.16f * r : 0.1f);
-            const bool plates = view != 0u && !dotUnderPlate(s.dots[mark.dot]);
-            const bool below = plates && underPlate(mark.mapX, mark.mapY - reach / unit, r) > 0.0f;
-            float best = 0.0f;
-            for (int i = 0; i < 8; ++i)
-            {
-                const int side = below ? kBelow[i] : i;
-                const float x = kSides[side][0] * reach, y = kSides[side][1] * reach;
-                float hit = !plates ? 0.0f : 4.0f * underPlate(mark.mapX + x / unit, mark.mapY + y / unit, r);
-                const auto cover = [&](float mapX, float mapY, float ox, float oy, float size, float weight) {
-                    const float dx = wrapped((mapX - mark.mapX) * unit, round) + ox - x, dy = wrapped((mapY - mark.mapY) * unit, round) + oy - y;
+            const bool pair = n == 0u && marks.size() > 1u && mark.kind == kStar && marks[1].dot == mark.dot;
+            const Dot &dot = s.dots[mark.dot];
+            const auto awayX = [&](float mapX) { return wrapped((mapX - mark.mapX) * unit, round) * g_wide; };
+            const auto awayY = [&](float mapY) { return wrapped((mapY - mark.mapY) * unit, round); };
+            const float arrowX = awayX(leaderX), arrowY = awayY(leaderY);
+            const float atX = (mark.mapX - 256.0f) * unit * g_wide, atY = (mark.mapY - 256.0f) * unit;
+            const bool plates = view != 0u && !dotUnderPlate(dot);
+            const auto hits = [&](float x, float y, float r) {
+                float hit = !plates ? 0.0f : 4.0f * underPlate(atX + x, atY + y, r);
+                const auto cover = [&](float ox, float oy, float size, float weight) {
+                    const float dx = ox - x, dy = oy - y;
                     hit += weight * std::max(0.0f, r + size - std::sqrt(dx * dx + dy * dy));
                 };
                 for (uint32_t j = 0; j < s.dotCount; ++j)
                     if (j != mark.dot)
-                        cover(s.dots[j].x, s.dots[j].y, 0.0f, 0.0f, s.dots[j].radius, 1.0f);
+                        cover(awayX(s.dots[j].x), awayY(s.dots[j].y), s.dots[j].radius, 1.0f);
                 for (size_t j = 0; j < n; ++j)
-                    cover(marks[j].mapX, marks[j].mapY, marks[j].x, marks[j].y, marks[j].radius(view), marks[j].kind == kStar ? 8.0f : 1.0f);
-                if (i == 0 || hit < best - 0.01f)
+                    cover(awayX(marks[j].mapX) + marks[j].x, awayY(marks[j].mapY) + marks[j].y, marks[j].radius(view), marks[j].kind == kStar ? 8.0f : 1.0f);
+                cover(arrowX, arrowY, kArrow, 2.0f);
+                return hit;
+            };
+            const auto was = std::find_if(g_kept.begin(), g_kept.end(), [&](const Kept &q) { return q.view == view && q.mapX == mark.mapX && q.mapY == mark.mapY; });
+            const bool arrowNear = arrowX * arrowX + arrowY * arrowY < 40.0f * 40.0f;
+            const int last = was != g_kept.end() && arrowNear ? was->side : -1;
+            const float r = mark.radius(view), reach = mark.kind == kStar ? dot.radius + 0.84f * r : kPinReach * r;
+            const float r2 = pair ? marks[1].radius(view) : 0.0f, markReach = kPinReach * r2;
+            const bool below = !pair && plates && underPlate(atX, atY - reach, r) > 0.0f;
+            float best = 0.0f;
+            for (int i = 0; i < (pair ? 12 : 8); ++i)
+            {
+                const int side = below ? kBelow[i] : i;
+                const float *p = pair ? kPairs[side] : kSides[side];
+                const float x = p[0] * reach, y = p[1] * reach;
+                const float x2 = pair ? p[2] * markReach : 0.0f, y2 = pair ? p[3] * markReach : 0.0f;
+                const float hit = hits(x, y, r) + (pair ? hits(x2, y2, r2) : 0.0f) - (side == last ? 3.0f : 0.0f);
+                if (i != 0 && hit >= best - 0.01f)
+                    continue;
+                best = hit;
+                mark.side = side;
+                mark.x = x;
+                mark.y = y;
+                if (pair)
                 {
-                    best = hit;
-                    mark.x = x;
-                    mark.y = y;
+                    marks[1].side = side;
+                    marks[1].x = x2;
+                    marks[1].y = y2;
                 }
-                if (hit == 0.0f)
-                    break;
             }
+            kept.push_back({mark.mapX, mark.mapY, view, mark.side});
+            if (pair)
+                ++n;
         }
+        g_kept.swap(kept);
     }
 
     // The entry of a mark: a plain square round it, set up like the game's own dots. Divisor 2: the game then draws at the
@@ -362,7 +422,7 @@ namespace
         wr<float>(ram, at + kPosZ, 10000.0f);
         wr<float>(ram, at + kW, 2.0f * r);
         wr<float>(ram, at + kH, 2.0f * r);
-        wr<float>(ram, at + kPivotX, r - m.x * k); // the dot's centre, from the square's corner
+        wr<float>(ram, at + kPivotX, r - m.x * k / g_wide); // the dot's centre, from the square's corner
         wr<float>(ram, at + kPivotY, r - m.y * k);
         wr<float>(ram, at + kMapX, m.mapX);
         wr<float>(ram, at + kMapY, m.mapY);
@@ -372,6 +432,9 @@ namespace
         for (uint32_t v = 0; v < 4u; ++v) // no alpha yet
             std::memcpy(ram + at + kColor + v * kColorStep, &color, 3u);
     }
+
+    // The "!": half its width, then the top and bottom of the stroke and of the dot; 1 = the mark's radius.
+    constexpr float kStroke = 0.20f, kBang[4] = {-0.60f, 0.12f, 0.32f, 0.64f};
 
     // One triangle strip for a whole mark; 1 = the mark's radius. Later parts cover earlier ones.
     struct Strip
@@ -383,6 +446,7 @@ namespace
         };
         std::array<Point, 96> points;
         uint32_t count = 0u;
+        bool bang = false; // a "!" comes on top, see fit()
 
         void add(float x, float y, Rgb color)
         {
@@ -429,42 +493,69 @@ namespace
                 turned(cx, cy, false);
             }
         }
+        // the tail of a pin: from a disc of that radius round the middle to its tip
+        void tail(float tipX, float tipY, float radius, Rgb color)
+        {
+            const float length = std::sqrt(tipX * tipX + tipY * tipY);
+            if (length <= radius)
+                return;
+            const float c = radius / length, n = std::sqrt(1.0f - c * c); // where the two sides touch the disc
+            const float ux = tipX / length * radius, uy = tipY / length * radius;
+            start(tipX, tipY, color);
+            add(ux * c - uy * n, uy * c + ux * n, color);
+            add(ux * c + uy * n, uy * c - ux * n, color);
+        }
+        // Four triangles that meet in the middle: above Scale 1 the renderer draws half a rectangle, a triangle with two sides
+        // along the axes, on whole pixels of the game.
         void box(float left, float top, float right, float bottom, Rgb color)
         {
-            start(left, top, color);
+            const float x = (left + right) * 0.5f, y = (top + bottom) * 0.5f;
+            start(left, bottom, color);
+            add(left, top, color);
+            add(x, y, color);
             add(right, top, color);
-            add(left, bottom, color);
             add(right, bottom, color);
+            add(right, bottom, color);
+            add(x, y, color);
+            add(left, bottom, color);
         }
     };
 
-    Strip shapeOf(uint32_t kind)
+    // tipX, tipY: where the tail ends, from the mark's middle.
+    Strip shapeOf(uint32_t kind, float tipX, float tipY)
     {
         Strip s;
+        const float tip = std::sqrt(tipX * tipX + tipY * tipY);
+        const auto tail = [&](float radius, float shorter, Rgb color) {
+            if (tip > shorter)
+                s.tail(tipX * (1.0f - shorter / tip), tipY * (1.0f - shorter / tip), radius, color);
+        };
         if (kind == kStar)
         {
             // an edge of 0.17 all round a star of 0.77 (corners at 0.47 of the points)
-            constexpr float kTip = 0.77f, kCorner = 0.47f * kTip, kEdge = 0.17f;
+            constexpr float kPoint = 0.77f, kCorner = 0.47f * kPoint, kEdge = 0.17f;
             const float sx = kCorner * 0.58778525f, sy = kCorner * 0.80901699f;
-            const float side = kTip * sx / std::sqrt(sx * sx + (kTip - sy) * (kTip - sy)); // from the middle to a side's line
+            const float side = kPoint * sx / std::sqrt(sx * sx + (kPoint - sy) * (kPoint - sy)); // from the middle to a side's line
             const float grow = (side + kEdge) / side;
-            s.star(kTip * grow, kCorner * grow, kInk);
-            s.star(kTip, kCorner, kWhite);
+            s.star(kPoint * grow, kCorner * grow, kInk);
+            s.star(kPoint, kCorner, kWhite);
             return s;
         }
         if (kind == kLast)
         {
+            tail(0.80f, 0.0f, kWhite);
             s.polygon(1.24f, 4u, kWhite);
+            tail(0.62f, 0.36f, kOrange);
             s.polygon(1.02f, 4u, kOrange);
         }
         else
         {
-            s.polygon(1.0f, 24u, kInk);
-            s.polygon(0.87f, 24u, kGold);
+            tail(1.0f, 0.0f, kInk);
+            s.polygon(1.0f, 16u, kInk);
+            tail(0.85f, 0.27f, kGold);
+            s.polygon(0.85f, 16u, kGold);
         }
-        // the "!": its width and the gap are at least one pixel in the smallest picture (21:9 at Scale 1, large map)
-        s.box(-0.20f, -0.60f, 0.20f, 0.12f, kInk);
-        s.box(-0.20f, 0.32f, 0.20f, 0.64f, kInk);
+        s.bang = true;
         return s;
     }
 
@@ -515,6 +606,18 @@ namespace
         mark.mapX = rd<float>(ram, point + 4u);
         mark.mapY = rd<float>(ram, point + 8u);
         return true;
+    }
+
+    float shownWider()
+    {
+        if (g_squeeze != 1.0f)
+            return 1.0f; // the wide view shows the 2D in its own shape
+        float ratio = ps2_widescreen::ratio(g_aspect);
+        if (const HostPresentArea area = hostWindowPresentArea(); g_aspect == "stretch" && area.width > 0 && area.height > 0)
+            ratio = static_cast<float>(area.width) / static_cast<float>(area.height);
+        else if (ratio <= 0.0f)
+            ratio = ps2_host_display::aspect();
+        return std::clamp(ratio / ps2_widescreen::kGameRatio, 0.5f, 4.0f);
     }
 
     uint64_t mix(uint64_t h, uint32_t v) { return (h ^ v) * 0x100000001B3ull; }
@@ -577,11 +680,15 @@ namespace
         const uint32_t wanted = static_cast<uint32_t>(marks.size()), count = std::min(wanted, room);
 
         const uint32_t view = rd<uint32_t>(ram, m + kView) == 0u ? 0u : 1u;
-        uint64_t h = mix(mix(0xCBF29CE484222325ull, view), wanted);
+        const auto onMap = [&](uint32_t at) { return rd<float>(ram, m + at) / kWorldUnits * kWorld + kWorld * 0.5f; };
+        g_squeeze = ps2_widescreen::g_squeeze2d;
+        g_wide = shownWider();
+        layOut(s, marks, view, onMap(kLeaderX), onMap(kLeaderY));
+        uint64_t h = mix(mix(mix(0xCBF29CE484222325ull, view), wanted), std::bit_cast<uint32_t>(g_wide));
         for (const Mark &k : marks)
         {
             const uint32_t entry = k.dot == kNoDot ? 0u : s.dots[k.dot].entry;
-            h = mix(mix(h, entry), k.kind);
+            h = mix(mix(mix(h, entry), k.kind), static_cast<uint32_t>(k.side));
             if (entry == 0u && !k.follows)
                 h = mix(mix(h, std::bit_cast<uint32_t>(k.mapX)), std::bit_cast<uint32_t>(k.mapY));
         }
@@ -619,7 +726,6 @@ namespace
         std::sort(s.unused.begin(), s.unused.begin() + s.freeCount, std::greater<uint32_t>()); // the game takes the first free one
         if (count != 0u)
         {
-            layOut(s, marks, view);
             // the game draws the first entry with a type, free or not, and leaves the types of the dots it clears: a
             // leftover would hide a part of ours
             for (uint32_t i = 0; i < s.freeCount; ++i)
@@ -662,8 +768,47 @@ namespace
             const uint32_t at = GPR_U32(ctx, 4) & 0x1FFFFFFu;
             const uint32_t type = at < PS2_RAM_SIZE - kEntrySize ? rdram[at + kType] : 0u;
             g_kind = type >= kTown && type < kTypeEnd && tagOf(rdram, at) != 0u ? rd<uint32_t>(rdram, at + kTexture) & 0xFFu : kNone;
+            if (g_kind != kNone)
+            {
+                const float r = rd<float>(rdram, at + kW) * 0.5f;
+                const float x = (rd<float>(rdram, at + kPivotX) / r - 1.0f) * g_wide, y = rd<float>(rdram, at + kPivotY) / r - 1.0f; // the dot
+                const float far = std::sqrt(x * x + y * y), part = far > kTip ? 1.0f - kTip / far : 0.0f;
+                g_tipX = x * part;
+                g_tipY = y * part;
+            }
         }
         g_origDraw(rdram, ctx, runtime);
+    }
+
+    // Onto whole render pixels: the middle of the mark, and with it the "!", whose stroke, gap and dot get whole widths. The GS
+    // takes a pixel when its middle, half a pixel of the game off the whole numbers, is inside.
+    void fit(Strip &s, float (&middle)[2], float (&right)[2], float (&down)[2])
+    {
+        right[0] /= g_wide;
+        down[0] /= g_wide;
+        float half = kStroke, edge[4] = {kBang[0], kBang[1], kBang[2], kBang[3]};
+        if (right[1] == 0.0f && down[0] == 0.0f && right[0] > 0.0f && down[1] > 0.0f) // not turned
+        {
+            const float rx = right[0] * g_scale / g_squeeze, ry = down[1] * g_scale; // render pixels a unit of the points
+            const float wide = std::max(1.0f, std::floor(2.0f * kStroke * rx + 0.5f));
+            const float odd = s.bang && std::fmod(wide, 2.0f) != 0.0f ? 0.5f : 0.0f;
+            const float x = (256.0f + (middle[0] - 256.0f) / g_squeeze + 0.5f) * g_scale, y = (middle[1] + 0.5f) * g_scale;
+            middle[0] = 256.0f + ((std::floor(x - odd + 0.5f) + odd) / g_scale - 0.5f - 256.0f) * g_squeeze;
+            middle[1] = std::floor(y + 0.5f) / g_scale - 0.5f;
+            half = 0.5f * wide / rx;
+            for (float &e : edge)
+                e = std::floor(e * ry + 0.5f);
+            edge[1] = std::max(edge[1], edge[0] + 3.0f); // Scale 1: else the stroke is hardly longer than the dot
+            edge[2] = std::max(edge[2], edge[1] + 1.0f);
+            edge[3] = std::max(edge[3], edge[2] + 1.0f);
+            for (float &e : edge)
+                e /= ry;
+        }
+        if (s.bang)
+        {
+            s.box(-half, edge[0], half, edge[1], kInk);
+            s.box(-half, edge[2], half, edge[3], kInk);
+        }
     }
 
     // The four corners a1 (left top, right top, left bottom, right bottom) become the mark's shape.
@@ -672,11 +817,6 @@ namespace
         const uint32_t from = GPR_U32(ctx, 5) & 0x1FFFFFFu, sp = GPR_U32(ctx, 29) & 0x1FFFFFFu;
         if (from > kStackHigh - 4u * kPointBytes || rd<float>(ram, from + kPointColor + 12u) <= 0.0f)
             return; // too far for the corner map, or faded out: the plain square, just as unseen, is cheaper
-        const Strip s = shapeOf(kind);
-        const uint32_t bytes = s.count * kPointBytes;
-        if (sp < kStackLow + kStackCalls + bytes || sp >= kStackHigh || from < sp)
-            return; // not the stack we know: the plain square
-        const uint32_t to = (sp - kStackCalls - bytes) & ~0xFu;
         const auto corner = [&](uint32_t n, uint32_t axis) { return rd<float>(ram, from + n * kPointBytes + axis * 4u); };
         float middle[2], right[2], down[2];
         for (uint32_t a = 0; a < 2u; ++a)
@@ -685,6 +825,12 @@ namespace
             right[a] = (corner(1, a) - corner(0, a)) * 0.5f;
             down[a] = (corner(2, a) - corner(0, a)) * 0.5f;
         }
+        Strip s = shapeOf(kind, g_tipX, g_tipY);
+        fit(s, middle, right, down);
+        const uint32_t bytes = s.count * kPointBytes;
+        if (sp < kStackLow + kStackCalls + bytes || sp >= kStackHigh || from < sp)
+            return; // not the stack we know: the plain square
+        const uint32_t to = (sp - kStackCalls - bytes) & ~0xFu;
         const float alpha = std::min(255.0f, 2.0f * rd<float>(ram, from + kPointColor + 12u));
         for (uint32_t i = 0; i < s.count; ++i)
         {
@@ -740,6 +886,10 @@ void install(PS2Runtime &)
     g_on = !(value && std::strcmp(value, "0") == 0);
     if (g_on)
         readTest(std::getenv("TOA_SIDEQUEST_MAP_TEST"));
+    if (const char *aspect = std::getenv("PS2X_ASPECT"))
+        g_aspect = aspect;
+    if (const char *scale = std::getenv("PS2X_GS_SCALE"))
+        g_scale = std::clamp(static_cast<float>(std::atoi(scale)), 1.0f, 8.0f);
     const char *star = std::getenv("PS2X_STORY_MARKER");
     g_story = !(star && (std::strcmp(star, "off") == 0 || std::strcmp(star, "0") == 0));
     if (const char *row = std::getenv("TOA_STORY_MAP_TEST"); row && *row)

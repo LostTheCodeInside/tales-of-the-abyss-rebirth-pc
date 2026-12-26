@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -130,6 +131,34 @@ namespace ps2_host_gamepads
             }
         }
 
+        // A controller SDL has no button layout for never becomes a gamepad and does nothing in the game: one line, so a report can say
+        // which one it is. Wheels, flight sticks and the like are not opened for it (opening one resets its force feedback).
+        void noteUnmapped(SDL_JoystickID id)
+        {
+            static int lines = 0; // a loose cable must not fill the log
+            if (SDL_IsGamepad(id) || lines >= kMaxDevices)
+                return;
+            ++lines;
+            const char *name = SDL_GetJoystickNameForID(id);
+            const SDL_JoystickType type = SDL_GetJoystickTypeForID(id);
+            char usb[16];
+            std::snprintf(usb, sizeof(usb), "%04x:%04x", SDL_GetJoystickVendorForID(id), SDL_GetJoystickProductForID(id));
+            std::string parts = "not a gamepad";
+            if (type == SDL_JOYSTICK_TYPE_UNKNOWN || type == SDL_JOYSTICK_TYPE_GAMEPAD)
+            {
+                if (SDL_Joystick *joystick = SDL_OpenJoystick(id))
+                {
+                    parts = std::to_string(SDL_GetNumJoystickButtons(joystick)) + " buttons, " + std::to_string(SDL_GetNumJoystickAxes(joystick)) +
+                            " axes, " + std::to_string(SDL_GetNumJoystickHats(joystick)) + " d-pads";
+                    SDL_CloseJoystick(joystick);
+                }
+                else
+                    parts = std::string("could not be opened: ") + SDL_GetError();
+            }
+            std::cerr << "[input] controller without a known button layout, not used: " << (name ? name : "no name") << " (USB " << usb << ", "
+                      << parts << ")" << std::endl;
+        }
+
         bool openSdl()
         {
             // SDL has no window of its own here (the window is raylib's), so it must read controllers in the
@@ -222,6 +251,8 @@ namespace ps2_host_gamepads
             addGamepad(event.gdevice.which);
         else if (event.type == SDL_EVENT_GAMEPAD_REMOVED)
             removeGamepad(event.gdevice.which);
+        else if (event.type == SDL_EVENT_JOYSTICK_ADDED)
+            noteUnmapped(event.jdevice.which);
     }
 #endif
 

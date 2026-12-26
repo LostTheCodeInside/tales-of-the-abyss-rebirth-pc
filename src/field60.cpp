@@ -3,16 +3,19 @@
 #include "runtime/ps2_fast_forward.h"
 #include "field60_rules.h"
 #include "field60_talk.h"
+#include "whole_call.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_audio.h"
 #include "runtime/ps2_save_state.h"
+#include "runtime/ps2_async_vif.h"
 #include "runtime/ps2_audio_level.h"
 #include "runtime/vu_load.h"
 #include "runtime/gs/gs_levelb.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "render/native_frame_timing.h"
+#include "render/submit_adapt.h"
 #include "render/thread_cpu.h"
 #include "render/warp_show_link.h"
 
@@ -32,6 +35,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -132,11 +136,9 @@ namespace
     int g_hitches = 0;
     int g_consec = 0;
     // At 30 one game frame is one tick of game work: the hold's mean EE work per frame predicts the 60-tick frame. A retry
-    // waits (the hold goes on) while that is over 15.5 ms, so a map that cannot hold 60 is not retried into a sound cut.
-    constexpr double kRetryWorkMax = 15.5;
+    // waits (the hold goes on) while that is over rules::stepUpLimit, so a map that cannot hold 60 is not retried into a sound cut.
     // l27: a map that never ran at 60 on this machine (no CPU ratio and no fall-back ratio of its own) steps up while the
-    // prediction is under kProbeMax: its first 60 windows measure the real cost (a probe; the late rules still guard it).
-    constexpr double kProbeMax = 17.0;
+    // prediction is under rules::kProbeMax: its first 60 windows measure the real cost (a probe; the late rules still guard it).
     // l27 transients: the first kEntrySettle field frames after a map entry or a load do not count toward the 30-tick
     // window (the load's own work); the first kStepSettle frames after a step up are judged only by a hard rule (3 frames
     // in a row over twice the late limit: a real stall), and teach nothing.
@@ -226,9 +228,13 @@ namespace
     int g_holdN = 0;
     bool g_retryNoted = false;
     // Entry at 30: every map (a map change, a state load, the field again after a battle or a menu mode) starts at 30 and
-    // steps up to 60 only when the first 60 frames' EE work per tick at 30 is under kRetryWorkMax, so a heavy map never
+    // steps up to 60 only when the first 60 frames' EE work per tick at 30 is under rules::kRetryWorkMax, so a heavy map never
     // cuts the sound right after its load. Not a fall-back (counted apart).
     bool g_entry = false;
+    // entryprobe-1225 (field60_rules.h looksAgain). PS2X_FIELD_60_SECOND_LOOK=0 = a held entry is looked at every 5 s, at the same limit.
+    bool g_lookOn = true;
+    bool g_look = false;                     // this entry is held by little: measured on every 2 s
+    std::unordered_set<uint32_t> g_lookFell; // maps that fell back in this session
     uint32_t g_entryMap = 0xFFFFFFFFu;
     bool g_guardWasField = false;
     uint32_t g_guardLoads = 0u; // savestate::loadCount() at the last guard frame: a state load is a new entry, also on the same map
@@ -444,7 +450,8 @@ namespace
                      join, r0, ratioFor(map), cpuR);
     }
     // Late stage (l28): a window whose EE need (CPU without the IOP join spin + IOP join wait per frame) is over the
-    // 60-tick frame period is "EE"; else something else made it late (GS / VU blocking, present): "GS / present". The
+    // 60-tick frame period is "EE"; else something else made it late (GS / VU blocking, present): "GS / present", with the
+    // EE named too when its need leaves under 1 ms of the period (the rules do not tell the two apart). The
     // frame-kick wait (sub_001A4430) wall time is still measured (log lines, the window lines).
     std::atomic<uint64_t> g_kickWaitUs{0};
     std::atomic<uint64_t> g_kickCpuNs{0}; // l27: EE thread CPU inside the frame-kick wait (the 30-tick idle field runs there)
@@ -553,13 +560,14 @@ namespace
         uint64_t shows0 = 0u;
         double from = 0.0;
         uint64_t second0 = 0u, vuBusy0 = 0u, vuCycles0 = 0u;
+        int64_t gsCpu0 = 0;
         int watch = 0; // frames left of the second after a change
         double worstMs = 0.0;
         int changes = 0;
     } g_lbf;
     bool levelBOurs() // its rule decides here (rules::levelBWindow)
     {
-        static const bool ours = toa_lbgpu::autoAsked() && toa_lbgpu::markBatchesAsked(); // as startLevelB: above 60 it is always open
+        static const bool ours = toa_lbgpu::autoAsked() && toa_lbgpu::at60Asked(); // as startLevelB: above 60 it is always open
         return ours && toa_lbgpu::g_mode == 4;
     }
     // slowreal-1223: level B came on or went off on this map: the guard's row of slow windows starts anew, and a map parked for being too slow gets its try soon.
@@ -573,6 +581,70 @@ namespace
         if (g_fallback && map == g_map)
             g_holdUntil = std::min(g_holdUntil, now + std::chrono::milliseconds(static_cast<int64_t>(rules::kSlowLbS * 1000.0)));
         std::fprintf(stderr, "[field60] guard: map %u was too slow at 60 without level B, now it is on: next try in %.0f s\n", map, rules::kSlowLbS);
+    }
+    // fightlb-1225: one frame of the game ended. True in a fight (the game's mode 8), where rules::LevelBFight decides instead of the map's rule.
+    // PS2X_LEVELB_FIGHT: 0 = level B stays off in fights, 2 = always on there (tests: a machine without GPU times).
+    bool levelBFightTick(bool fight, uint32_t map)
+    {
+        static const int knob = [] { const char *v = std::getenv("PS2X_LEVELB_FIGHT"); return v && *v ? std::atoi(v) : 1; }();
+        static rules::LevelBFight rule;
+        static LevelBField f; // the window's start
+        static bool in = false;
+        static Clock::time_point prev{};
+        if (knob == 0 || !levelBOurs() || !toa_lbgpu::g_buffersMade.load(std::memory_order_acquire))
+            return false;
+        const Clock::time_point now = ps2x::hold::gameNow();
+        const double period = (seconds(now) - seconds(prev)) * 1000.0;
+        prev = now;
+        if (!fight)
+        {
+            if (in)
+            {
+                std::fprintf(stderr, "[lbgpu] fight: over, level B was %s; pipelines so far %u\n", rule.on || knob == 2 ? "on" : "off", toa_lbgpu::g_pipes.load(std::memory_order_relaxed));
+                toa_lbgpu::g_take.store(false, std::memory_order_relaxed); // the map's rule decides again
+                toa_lbgpu::g_boxCut.store(false, std::memory_order_relaxed);
+            }
+            in = false;
+            return false;
+        }
+        const uint64_t loads = ps2x::savestate::loadCount();
+        const auto start = [&]
+        {
+            f.n = 1;
+            f.from = seconds(now);
+            f.gpu0 = gpuMs();
+            f.vuCycles0 = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+        };
+        if (!in || loads != f.loads)
+        {
+            in = true;
+            f.loads = loads;
+            rules::levelBFightStart(rule, gpuMs().known);
+            f.n = 0;
+            std::fprintf(stderr, "[lbgpu] fight: starts, level B %s (map %u%s); pipelines so far %u\n", rule.on || knob == 2 ? "on" : "off", map,
+                         rule.on || knob == 2 ? "" : rule.noRoom ? ", the GPU had no room for it before" : ", no GPU times", toa_lbgpu::g_pipes.load(std::memory_order_relaxed));
+        }
+        if (f.n == 0 || period > 100.0 || ps2x::ff::skipping()) // no load, no fast forward in a window
+            start();
+        else if (++f.n > 30)
+        {
+            const GpuMs gpu = gpuMs();
+            const uint64_t cycles = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+            const double frames = f.n - 1;
+            rules::LevelBSeen w;
+            w.vuMc = cycles >= f.vuCycles0 ? static_cast<double>(cycles - f.vuCycles0) / 1e6 / frames : 0.0;
+            if (gpuWhole(f.gpu0, gpu, f.n - 1))
+            {
+                w.pic = (gpu.flight - f.gpu0.flight) / frames;
+                w.present = (gpu.present - f.gpu0.present) / frames;
+            }
+            if (rules::levelBFightWindow(rule, w) && knob != 2)
+                std::fprintf(stderr, "[lbgpu] fight: level B off for the rest of it (GPU %.2f ms a picture, off from %.1f; %.2f million VU cycles a frame)\n", w.pic + w.present, rules::kLbGpuOff, w.vuMc);
+            start();
+        }
+        toa_lbgpu::g_take.store(rule.on || knob == 2, std::memory_order_relaxed);
+        toa_lbgpu::g_boxCut.store(rule.on || knob == 2, std::memory_order_relaxed); // Jade's Mystic Arte: glow triangles far larger than the screen
+        return true;
     }
     void levelBTick(bool field, uint32_t map, bool ran60)
     {
@@ -623,6 +695,7 @@ namespace
             f.second0 = toa::render::parkSecondShows().load(std::memory_order_relaxed);
             f.vuBusy0 = ps2x::vuload::busyNs.load(std::memory_order_relaxed);
             f.vuCycles0 = ps2x::vuload::cycles.load(std::memory_order_relaxed);
+            f.gsCpu0 = ps2x::gsload::cpu.load(std::memory_order_relaxed);
         };
         if (f.n == 0 || ran60 != f.at60 || g_periodMs > 100.0) // a window holds frames of one rate and no load
             start();
@@ -637,6 +710,7 @@ namespace
             w.tick = (w.now - f.from) * 1000.0 / frames;
             w.vuMs = static_cast<double>(ps2x::vuload::busyNs.load(std::memory_order_relaxed) - f.vuBusy0) / 1e6 / frames;
             w.vuMc = cycles >= f.vuCycles0 ? static_cast<double>(cycles - f.vuCycles0) / 1e6 / frames : 0.0; // a loaded state sets them back
+            w.gsMs = gsMsSince(f.gsCpu0, f.n - 1);
             if (gpuWhole(f.gpu0, gpu, f.n - 1))
             {
                 // At 30 the pictures' further in-betweens are left out: at 60 there is one present a picture.
@@ -645,26 +719,26 @@ namespace
                 w.pic = std::max(0.0, (gpu.flight - f.gpu0.flight) / frames - rules::kSecondFlight * second);
                 w.present = rules::onePresent(present, second, static_cast<double>(toa::render::nativeGpuTiming().presentCount.load(std::memory_order_relaxed) - f.shows0), frames);
             }
-            const double need = rules::levelBNeed(rule, w), whole = rules::levelBGpu(rule, w), cost = rules::levelBCost(rule, w), slack = rules::levelBSlack(rule, w);
+            const double need = rules::levelBNeed(rule, w), gsNeed = rules::levelBGsNeed(rule, w), gsOn = rules::kLbGsOn + (ran60 ? 0.0 : rules::kLbSlack30), whole = rules::levelBGpu(rule, w), cost = rules::levelBCost(rule, w), slack = rules::levelBSlack(rule, w);
             if (rules::levelBWindow(rule, w))
             {
                 levelBChanged(map, rule.on);
                 ++f.changes;
                 f.watch = 60;
                 f.worstMs = 0.0;
-                std::fprintf(stderr, "[lbgpu] by itself: level B %s (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f, off under %.0f; GPU %.2f ms a picture with it, its part %.2f, on up to %.1f, "
+                std::fprintf(stderr, "[lbgpu] by itself: level B %s (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f, off under %.0f; GS thread %.2f, on from %.1f, off under %.1f; GPU %.2f ms a picture with it, its part %.2f, on up to %.1f, "
                                      "off from %.1f), change %d\n",
-                             rule.on ? "on" : "off", map, ran60 ? 60 : 30, need, rules::kLbNeedOn, rules::kLbNeedOff, whole, cost, rules::kLbGpuOn + slack, rules::kLbGpuOff + slack, f.changes);
+                             rule.on ? "on" : "off", map, ran60 ? 60 : 30, need, rules::kLbNeedOn, rules::kLbNeedOff, gsNeed, gsOn, rules::kLbGsOff, whole, cost, rules::kLbGpuOn + slack, rules::kLbGpuOff + slack, f.changes);
             }
-            // Never silent: off although the VU thread needs it, each reason once a visit.
+            // Never silent: off although the VU or the GS thread needs it, each reason once a visit.
             else if (const rules::LbOff why = rules::levelBOff(rule, w); why != rules::LbOff::None && why != rules::LbOff::Waiting && !(rule.said & 1u << static_cast<unsigned>(why)))
             {
                 rule.said |= 1u << static_cast<unsigned>(why);
                 if (why == rules::LbOff::NoGpuTime)
                     std::fprintf(stderr, "[lbgpu] by itself: no GPU time measured for a window (map %u): level B stays off until there is one\n", map);
                 else
-                    std::fprintf(stderr, "[lbgpu] by itself: level B stays off (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f; GPU %.2f ms a picture with it, on up to %.1f%s)\n", map, ran60 ? 60 : 30,
-                                 need, rules::kLbNeedOn, whole, rules::kLbGpuOn + slack, why == rules::LbOff::Offs ? ", gone off too often on this visit" : "");
+                    std::fprintf(stderr, "[lbgpu] by itself: level B stays off (map %u at %d: VU thread needs %.2f ms a tick, on from %.0f; GS thread %.2f, on from %.1f; GPU %.2f ms a picture with it, on up to %.1f%s)\n", map, ran60 ? 60 : 30,
+                                 need, rules::kLbNeedOn, gsNeed, gsOn, whole, rules::kLbGpuOn + slack, why == rules::LbOff::Offs ? ", gone off too often on this visit" : "");
             }
             start();
         }
@@ -719,6 +793,8 @@ namespace
     {
         g_cleanRun = 0;
         g_cleanNeed = 0.0;
+        g_lookFell.insert(map);
+        g_look = false;
         const bool cleared = learn::clearNeed(g_learn, map);
         if (const auto it = g_holds.find(map); it != g_holds.end())
             it->second.proven = false;
@@ -943,7 +1019,7 @@ namespace
         else if (enter)
         {
             const double need = learn::needFor(g_learn, map);
-            g_entryKind = g_entryFast ? rules::pickEntry(g_barMap == static_cast<int64_t>(map), sameVisit, need, kRetryWorkMax) : rules::Entry::First;
+            g_entryKind = g_entryFast ? rules::pickEntry(g_barMap == static_cast<int64_t>(map), sameVisit, need, rules::kRetryWorkMax) : rules::Entry::First;
             if (g_barMap == static_cast<int64_t>(map))
                 g_barMap = -1;
             if (g_entryKind != rules::Entry::Resume)
@@ -952,6 +1028,7 @@ namespace
             g_calm = 0;
             g_workAt = -1.0;
             g_entryWindow = g_entryFast ? rules::kFirstWindow : rules::kFullWindow;
+            g_look = false;
             g_enterAt = now;
             g_vuWaitFrom = {};
             g_soundSince = {};
@@ -1000,7 +1077,7 @@ namespace
         if (g_fallback && g_entry && g_entryFast && field && had && g_entrySettle > 0)
         {
             const bool fast = g_entryKind != rules::Entry::First;
-            const double work = eeWorkMs(), limit = fast ? kRetryWorkMax : kProbeMax;
+            const double work = eeWorkMs(), limit = fast ? rules::kRetryWorkMax : rules::kProbeMax;
             const bool direct = enter && g_entryKind == rules::Entry::Resume && ms <= rules::kCalmMs; // no load hitch: at once
             g_calm = ms > 1000.0 || g_workAt < 0.0 ? 0 : rules::calmTicks(g_calm, ms, work - g_workAt, limit);
             g_workAt = work;
@@ -1147,7 +1224,8 @@ namespace
             // + join 1.65 = 16.5 waited for good while the real 60-tick need was ~14.
             const bool ranAt60 = cpuKnown;
             (void)own;
-            const double limit = ranAt60 ? kRetryWorkMax : kProbeMax;
+            const double first = rules::stepUpLimit(ranAt60, map), limit = rules::lookLimit(g_look, first);
+            const char *const limitName = g_look ? "second look" : ranAt60 ? "known map" : "probe";
             char cpuText[64];
             std::snprintf(cpuText, sizeof cpuText, "CPU %.2f x %.2f %s", holdCpu, cpuR, cpuKnown ? "measured" : "default");
             // slowreal-1223: the VU thread's jobs must fit into a tick at 60 as well, where level B does not take them. Where level B can come on by itself (it needs its buffers and
@@ -1199,15 +1277,20 @@ namespace
                 {
                     ++g_entryHeld;
                     std::fprintf(stderr, "[field60] guard: entry held at 30 (map %u, EE work at 30 %.2f ms per tick, over %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out), entry hold #%llu\n", map,
-                                 holdWork, limit, ranAt60 ? "known map" : "probe", cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin, static_cast<unsigned long long>(g_entryHeld));
+                                 holdWork, limit, limitName, cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin, static_cast<unsigned long long>(g_entryHeld));
                 }
                 else if (!g_retryNoted)
                     std::fprintf(stderr, "[field60] guard: retry waits (map %u, EE work at 30 %.2f ms per tick, over %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out)\n", map, holdWork,
-                                 limit, ranAt60 ? "known map" : "probe", cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin);
+                                 limit, limitName, cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin);
+                if (g_lookOn && !g_retryNoted && g_entry && rules::looksAgain(g_lookFell.count(map) != 0u, parked != nullptr, vuHeld, ranAt60, map, holdWork - first))
+                {
+                    g_look = true;
+                    std::fprintf(stderr, "[field60] guard: second look (map %u): held by %.2f ms, measured on every 2 s, 60 from %.1f ms down\n", map, holdWork - first, rules::lookLimit(true, first));
+                }
                 g_retryNoted = true;
                 g_holdWorkMs = 0.0;
                 g_holdN = 0;
-                g_holdUntil = now + std::chrono::seconds(5);
+                g_holdUntil = g_look && !vuHeld ? now : now + std::chrono::seconds(5);
                 return false;
             }
             if (g_entry && soundWaits(now))
@@ -1257,7 +1340,7 @@ namespace
                 g_entry = false;
                 g_retryAt = now; // f60-flower: a fall soon after this step up backs off too
                 std::fprintf(stderr, "[field60] guard: entry steps up to 60 (map %u, EE work at 30 %.2f ms per tick, under %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out), %s, %.2f s after the entry%s\n", map, holdWork,
-                             limit, ranAt60 ? "known map" : "probe", cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin, entryName(),
+                             limit, limitName, cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin, entryName(),
                              std::chrono::duration<double>(now - g_enterAt).count(), g_soundText);
                 return true;
             }
@@ -1267,7 +1350,7 @@ namespace
                              parked->fails, g_gpuFlight, g_gpuPresent, rules::share60(g_gpuFlight, g_gpuPresent));
             else
                 std::fprintf(stderr, "[field60] guard: retry 60 after a %.0f s hold (map %u, EE work at 30 %.2f ms per tick, under %.1f (%s); (%s + IOP join %.2f %s) x ratio %.2f (%s), IOP join spin %.2f left out)\n", g_holdS, map,
-                             holdWork, limit, ranAt60 ? "known map" : "probe", cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin);
+                             holdWork, limit, limitName, cpuText, holdJoin, joinKnown ? "measured" : joinEst ? "estimate" : "default", ratioFor(map), learn::className(g_class), holdSpin);
             return true;
         }
         if (!field || !had)
@@ -1517,7 +1600,7 @@ namespace
         const bool vuStage = !eeStage && win.gpu < rules::kGsGpuMinMs && vu60 >= 12.0 && (settle60 >= 1.0 || vu60 >= 14.0);
         const bool bySound = verdict.why == rules::Why::Audio || verdict.why == rules::Why::WarmUnderrun;
         std::fprintf(stderr, "[field60] guard: fall back to 30 (%d of %d frames over %.1f ms, mean %.2f ms: EE need %.2f = CPU %.2f + IOP join %.2f, kick wait %.2f; late: %s (VU thread %.1f ms a tick, waited for %.1f; GS thread %.1f)%s; %s%s), %s, fall-back #%llu\n",
-                     late, frames, g_limitMs, mean, need, cpu60, join60, waitMean, eeStage ? "EE" : vuStage ? "VU thread" : "GS / present", vu60, settle60, gs60, bySound ? ", set off by the sound" : "", why.c_str(), verdict.gsBound ? "; GS-bound" : "",
+                     late, frames, g_limitMs, mean, need, cpu60, join60, waitMean, eeStage ? "EE" : vuStage ? "VU thread" : need > rules::kFrame60Ms - 1.0 ? "EE near its limit, with GS / present" : "GS / present", vu60, settle60, gs60, bySound ? ", set off by the sound" : "", why.c_str(), verdict.gsBound ? "; GS-bound" : "",
                      forced ? "a forced try" : parks ? "this map is parked" : (std::string("hold ") + std::to_string(static_cast<int>(g_holdS)) + " s").c_str(),
                      static_cast<unsigned long long>(g_falls));
         entryFell(map, now);
@@ -1691,6 +1774,12 @@ namespace
     // This tick runs at 60 because of the remap: not on the maps the game itself runs at 60, whose counts are made for it.
     bool g_ownTick = false; // EE thread only
     bool ownTicks() { return g_ownTick; }
+    // The same for the whole tick: the field sets n = 1 in the middle of a tick (its remap makes g_ownTick true), and the frame's
+    // own call before that finds the n = 0 of the tick before. From the first remap on a map until it falls back or is left.
+    bool g_ownMap60 = false; // EE thread only
+    // The game waits for the last picture before it sends the next one. A tick at 60 has one vblank for that instead of two, and the drawing of some maps (Eldrant 369,
+    // St. Binah's entrance 465: 5.1 to 5.5 million VU1 cycles, a vblank has 4.92) needs more: every few ticks took two. So such a tick on a field map counts half of it.
+    double g_drawShare = 0.5; // PS2X_FIELD_60_DRAW_SHARE (0.1 to 1; 1: all of it, as at 30)
 
     // Clip blending: while a clip blends into the next one, the advance sub_0020A6A0 adds 1 per game tick to the channel's
     // blend counter (+0x3C) and ends the blend at the length (+0x38, in ticks: 4 or 8 in the field). At 60 ticks that is
@@ -1749,23 +1838,63 @@ namespace
     PS2Runtime::RecompiledFunction g_particleMakeOrig = nullptr, g_particleTickOrig = nullptr, g_effectsOrig = nullptr;
     bool g_effectConvert = false; // EE thread only
     void scaleF(uint8_t *rdram, uint32_t address, float k) { storeF(rdram, address, k * loadF(rdram, address)); }
+    struct StepKeep
+    {
+        uint32_t sys;
+        float step;
+    };
+    Whole<StepKeep> g_particleMakeCall;
     void particleMake(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t sys = load32(rdram, kSysPtr);
-        if (ctx->pc != kParticleMake || sys == 0u || !ownTicks())
+        if (ctx->pc == kParticleMake)
         {
-            g_particleMakeOrig(rdram, ctx, runtime);
-            return;
+            const uint32_t sys = load32(rdram, kSysPtr);
+            g_particleMakeCall.open = false;
+            if (sys != 0u && ownTicks())
+                g_particleMakeCall.begin(ctx, {sys, loadF(rdram, sys + 0x70u)});
         }
-        const float step = loadF(rdram, sys + 0x70u);
-        storeF(rdram, sys + 0x70u, 2.0f);
-        g_particleMakeOrig(rdram, ctx, runtime);
-        storeF(rdram, sys + 0x70u, step);
+        g_particleMakeCall.run(
+            g_particleMakeOrig, rdram, ctx, runtime, [&](const StepKeep &k) { storeF(rdram, k.sys + 0x70u, 2.0f); },
+            [&](const StepKeep &k) { storeF(rdram, k.sys + 0x70u, k.step); });
     }
+    constexpr uint32_t kKeep[5] = {0x30u, 0x34u, 0x38u, 0x88u, 0x8Cu}; // turn x y z, damping, pull
+    struct ParticleKeep
+    {
+        uint32_t emitter, particle, flags;
+        float keep[5];
+        bool noTurn;
+    };
+    Whole<ParticleKeep> g_particleTickCall;
     void particleTick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t emitter = GPR_U32(ctx, 4), particle = GPR_U32(ctx, 5), sys = load32(rdram, kSysPtr);
-        if (ctx->pc != kParticleTick || emitter == 0u || particle == 0u || sys == 0u || !fieldMode(rdram))
+        const auto part = [&]
+        {
+            g_particleTickCall.run(
+                g_particleTickOrig, rdram, ctx, runtime,
+                [&](const ParticleKeep &k)
+                {
+                    for (uint32_t i = 0; i < 5u; ++i)
+                        storeF(rdram, k.particle + kKeep[i], (i == 4u ? 0.25f : 0.5f) * k.keep[i]);
+                    for (uint32_t i = 0; i < 3u; ++i)
+                        scaleF(rdram, k.particle + 0x3Cu + 4u * i, 0.5f);
+                    if (k.noTurn)
+                        store32(rdram, k.emitter + 0x14Cu, k.flags & ~kRandomTurn);
+                },
+                [&](const ParticleKeep &k)
+                {
+                    if (k.noTurn)
+                        store32(rdram, k.emitter + 0x14Cu, k.flags);
+                    for (uint32_t i = 0; i < 3u; ++i)
+                        scaleF(rdram, k.particle + 0x3Cu + 4u * i, 2.0f);
+                    for (uint32_t i = 0; i < 5u; ++i)
+                        storeF(rdram, k.particle + kKeep[i], k.keep[i]);
+                });
+        };
+        if (ctx->pc != kParticleTick) // the rest of a call that stopped
+            return part();
+        g_particleTickCall.open = false;
+        if (emitter == 0u || particle == 0u || sys == 0u || !fieldMode(rdram))
         {
             g_particleTickOrig(rdram, ctx, runtime);
             return;
@@ -1785,24 +1914,11 @@ namespace
             return;
         }
         const uint32_t flags = load32(rdram, emitter + 0x14Cu);
-        float keep[5]; // turn x y z, damping, pull
-        constexpr uint32_t kKeep[5] = {0x30u, 0x34u, 0x38u, 0x88u, 0x8Cu};
+        ParticleKeep k{emitter, particle, flags, {}, g_restTick && (flags & kRandomTurn) != 0u};
         for (uint32_t i = 0; i < 5u; ++i)
-        {
-            keep[i] = loadF(rdram, particle + kKeep[i]);
-            storeF(rdram, particle + kKeep[i], (i == 4u ? 0.25f : 0.5f) * keep[i]);
-        }
-        for (uint32_t i = 0; i < 3u; ++i)
-            scaleF(rdram, particle + 0x3Cu + 4u * i, 0.5f);
-        if (g_restTick && (flags & kRandomTurn) != 0u)
-            store32(rdram, emitter + 0x14Cu, flags & ~kRandomTurn);
-        g_particleTickOrig(rdram, ctx, runtime);
-        if (g_restTick && (flags & kRandomTurn) != 0u)
-            store32(rdram, emitter + 0x14Cu, flags);
-        for (uint32_t i = 0; i < 3u; ++i)
-            scaleF(rdram, particle + 0x3Cu + 4u * i, 2.0f);
-        for (uint32_t i = 0; i < 5u; ++i)
-            storeF(rdram, particle + kKeep[i], keep[i]);
+            k.keep[i] = loadF(rdram, particle + kKeep[i]);
+        g_particleTickCall.begin(ctx, k);
+        part();
     }
     void effects(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
@@ -1826,26 +1942,70 @@ namespace
     // (+0x81C) stays in 30-tick units, whatever the rate it is set up at, and each 60 tick adds half of it.
     constexpr uint32_t kPictureMake = TOA_A(0x316DE0u), kPictureTick = TOA_A(0x316C30u), kPictureFade = 0x81Cu;
     PS2Runtime::RecompiledFunction g_pictureMakeOrig = nullptr, g_pictureTickOrig = nullptr;
+    Whole<uint32_t> g_pictureMakeCall; // the picture
     void pictureMake(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t picture = GPR_U32(ctx, 4);
-        const bool scale = ctx->pc == kPictureMake && picture != 0u && ownTicks() && load32(rdram, picture + 0x7Cu) != 0u;
+        if (ctx->pc == kPictureMake)
+        {
+            const uint32_t picture = GPR_U32(ctx, 4);
+            g_pictureMakeCall.open = false;
+            if (picture != 0u && ownTicks() && load32(rdram, picture + 0x7Cu) != 0u)
+                g_pictureMakeCall.begin(ctx, picture);
+        }
         g_pictureMakeOrig(rdram, ctx, runtime);
-        if (scale)
-            storeF(rdram, picture + kPictureFade, 0.5f * loadF(rdram, picture + kPictureFade));
+        if (g_pictureMakeCall.ended(ctx))
+            scaleF(rdram, g_pictureMakeCall.keep + kPictureFade, 0.5f);
     }
+    struct FadeKeep
+    {
+        uint32_t picture;
+        float fade;
+    };
+    Whole<FadeKeep> g_pictureTickCall;
     void pictureTick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t picture = GPR_U32(ctx, 4);
-        if (ctx->pc != kPictureTick || picture == 0u || !ownTicks())
+        if (ctx->pc == kPictureTick)
         {
-            g_pictureTickOrig(rdram, ctx, runtime);
-            return;
+            const uint32_t picture = GPR_U32(ctx, 4);
+            g_pictureTickCall.open = false;
+            if (picture != 0u && ownTicks())
+                g_pictureTickCall.begin(ctx, {picture, loadF(rdram, picture + kPictureFade)});
         }
-        const float fade = loadF(rdram, picture + kPictureFade);
-        storeF(rdram, picture + kPictureFade, 0.5f * fade);
-        g_pictureTickOrig(rdram, ctx, runtime);
-        storeF(rdram, picture + kPictureFade, fade);
+        g_pictureTickCall.run(
+            g_pictureTickOrig, rdram, ctx, runtime, [&](const FadeKeep &k) { storeF(rdram, k.picture + kPictureFade, 0.5f * k.fade); },
+            [&](const FadeKeep &k) { storeF(rdram, k.picture + kPictureFade, k.fade); });
+    }
+
+    // titlefps-1224: moving textures (UV animations: water, the lights of the title screen). sub_00209070 gives each one its step
+    // (seconds per game tick, entry + 0x10) from g_Sys dt when the model is made, sub_00209760 adds it once per tick. A step made at
+    // 30 ticks was twice too long at 60, one made at 60 half too short at 30. So before each advance the steps are set to the rate
+    // of this tick. Not put back after it: the function can stop half way and go on later without this wrapper. Only the steps
+    // 1/30 and 1/60 count: effects give their models a time of their own, and so does the world map's ground (wmTiles).
+    constexpr uint32_t kUvTick = TOA_A(0x209760u), kUvStep = 0x10u, kUvSize = 0x34u, kUvMost = 512u;
+    constexpr uint32_t kStep30 = 0x3D088889u, kStep60 = 0x3C888889u; // 1/30 and 1/60 as the game computes them
+    PS2Runtime::RecompiledFunction g_uvTickOrig = nullptr;
+    bool g_uvOff = false; // field60 off and a state saved at 60 was loaded (offPutBack)
+    void uvTick(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const uint32_t model = GPR_U32(ctx, 4), sys = load32(rdram, kSysPtr);
+        uint32_t want = 0u;
+        if (ctx->pc == kUvTick && model != 0u && sys != 0u)
+        {
+            const uint32_t mode = gameMode(rdram);
+            if (g_ownMap60)
+                want = kStep60;
+            else if (rdram[(sys + 0x68u) & kRamMask] == 1u && (g_level != 0 ? fieldMode(rdram) : g_uvOff && (mode == 6u || mode == 9u)))
+                want = kStep30;
+        }
+        const uint32_t list = want != 0u ? load32(rdram, model + 0x30u) : 0u;
+        const uint32_t count = list != 0u ? load32(rdram, list + 4u) : 0u, first = list != 0u ? load32(rdram, list + 8u) : 0u;
+        for (uint32_t i = 0u; first != 0u && count <= kUvMost && i < count; ++i)
+        {
+            const uint32_t at = first + i * kUvSize + kUvStep, step = load32(rdram, at);
+            if (step != want && (step == kStep30 || step == kStep60))
+                store32(rdram, at, want);
+        }
+        g_uvTickOrig(rdram, ctx, runtime);
     }
 
     void timing(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -1874,7 +2034,8 @@ namespace
             }
             const bool ran60 = g_prevAllow;
             allow = guardTick(field, map, hold);
-            levelBTick(field && !hold && !ps2x::ff::skipping(), map, ran60);
+            if (!levelBFightTick(gameMode(rdram) == 8u, map))
+                levelBTick(field && !hold && !ps2x::ff::skipping(), map, ran60);
             traceWindow(rdram);
             if (g_npcCount && g_level == 0 && sys != 0u && (gameMode(rdram) == 6u || gameMode(rdram) == 9u))
             {
@@ -1974,7 +2135,24 @@ namespace
         else if (g_level != 0 && sys != 0u && rdram[(sys + 0x68u) & kRamMask] == 1u)
             clipUnits(rdram, sys, kUnit30); // in every mode: clips made in a load or a scene outside the field are at 30 too
         g_active.store(active, std::memory_order_relaxed);
+        if (active)
+            toa::render::fieldTicksAt60().fetch_add(1u, std::memory_order_relaxed); // submit_adapt.h
         g_ownTick = active && (remapped || (gameMode(rdram) == 9u && g_ownN.load(std::memory_order_relaxed)));
+        {
+            static uint32_t ownMap = ~0u;
+            const uint32_t map = load32(rdram, kCurrentMap);
+            ownMap = !active ? ~0u : remapped ? map : ownMap;
+            g_ownMap60 = g_ownTick || (active && ownMap != ~0u && map == ownMap);
+        }
+        {
+            // The map's own call is the remapped one, the frame's own comes before it: what the last tick had holds until then.
+            static bool own = false, seen = false;
+            if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
+                own = std::exchange(seen, false);
+            if (remapped)
+                own = seen = true;
+            ps2x::asyncvif::setVu1Share(active && own && gameMode(rdram) == 6u ? g_drawShare : 1.0);
+        }
         if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
         {
             if (g_level != 0)
@@ -1999,7 +2177,7 @@ namespace
         sub_0032E140_0x32e140(rdram, ctx, runtime);
     }
 
-    // Field60 off (PS2X_FIELD_60=0, the launcher's default since GitHub issue 25) and a save state made at 60 by a run with
+    // Field60 off (PS2X_FIELD_60=0, the launcher's switch; the default in v0.6.1 to v0.8.0) and a save state made at 60 by a run with
     // it on: the world map sets n (g_Sys+0x68) on entry only, so its n=0 would stay and the map would run at 60 ticks with
     // no halving (party and symbols 2x) until the next map change. The same test as the knob's own (n=0 with the clip
     // unit at 60: a state saved at 60 by another run) puts back the 30-tick n, the two counters the remap changed and the
@@ -2009,6 +2187,8 @@ namespace
     {
         const uint32_t sys = load32(rdram, kSysPtr);
         const uint32_t mode = sys != 0u ? gameMode(rdram) : 0u; // fieldMode() is false at level 0: the field and the world map
+        if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
+            levelBFightTick(mode == 8u, load32(rdram, kCurrentMap)); // fightlb-1225: fights are at 60 with field60 off too
         if (ctx->pc == kTiming && (mode == 6u || mode == 9u) && rdram[(sys + 0x68u) & kRamMask] == 0u &&
             rdram[(sys + kClipUnit) & kRamMask] == kUnit60)
         {
@@ -2018,6 +2198,7 @@ namespace
             if (load32(rdram, kCount8) == 8u)
                 store32(rdram, kCount8, 4u);
             clipUnits(rdram, sys, kUnit30);
+            g_uvOff = true;
             if (g_restores.fetch_add(1u, std::memory_order_relaxed) == 0u)
                 std::fprintf(stderr, "[field60] off: a state saved at 60, 30-tick n put back (map 0x%x, mode %u)\n",
                              load32(rdram, kCurrentMap), mode);
@@ -2032,6 +2213,11 @@ namespace
                 return true;
         return false;
     }
+
+    // A walk to a point at 60 (see kWalkSpeed below): at most half of the 30-tick step, the last bit is walked whole.
+    bool g_npcOn = false;       // walk speeds are 30-tick steps (install)
+    uint32_t g_npcWhole = 0u;   // EE thread only: the actor that goes its whole step this tick (npc_unstick.cpp)
+    void halfWalk(uint8_t *rdram, uint32_t actor);
 
     // Census: every class that moves through the integrator at 60 is logged once.
     void integrator(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -2065,6 +2251,8 @@ namespace
             if (g_seen.insert(vptr).second)
                 std::fprintf(stderr, "[field60] class vptr %08x moves at 60: %s\n", vptr, listed(vptr) ? "halved (list)" : "not halved (not in the list)");
         }
+        if (g_npcOn && ctx->pc == kIntegrator && actor != 0u && ownTicks())
+            halfWalk(rdram, actor);
         sub_0028FED0_0x28fed0(rdram, ctx, runtime);
     }
 
@@ -2080,14 +2268,26 @@ namespace
                        kWmCraftReturnB = TOA_A(0x68CE60u);
     PS2Runtime::RecompiledFunction g_wmTurnOrig = nullptr;
     std::atomic<uint64_t> g_wmHalved{0}, g_wmCraftHalved{0};
+    struct TurnKeep
+    {
+        uint32_t out;
+        bool walk;
+    };
+    Whole<TurnKeep> g_wmTurnCall;
     void wmTurn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t out = GPR_U32(ctx, 4), ra = GPR_U32(ctx, 31);
-        const bool walk = ra == kWmMoveReturn, craft = ra == kWmCraftReturnA || ra == kWmCraftReturnB;
-        const bool site = ctx->pc == kWmTurn && (walk || craft);
+        if (ctx->pc == kWmTurn)
+        {
+            const uint32_t out = GPR_U32(ctx, 4), ra = GPR_U32(ctx, 31);
+            const bool walk = ra == kWmMoveReturn, craft = ra == kWmCraftReturnA || ra == kWmCraftReturnB;
+            g_wmTurnCall.open = false;
+            if ((walk || craft) && out != 0u && g_active.load(std::memory_order_relaxed) && gameMode(rdram) == 9u)
+                g_wmTurnCall.begin(ctx, {out, walk});
+        }
         g_wmTurnOrig(rdram, ctx, runtime);
-        if (!site || out == 0u || !g_active.load(std::memory_order_relaxed) || gameMode(rdram) != 9u)
+        if (!g_wmTurnCall.ended(ctx))
             return;
+        const auto [out, walk] = g_wmTurnCall.keep;
         for (uint32_t i = 0; i < 3u; ++i)
             storeF(rdram, out + 4u * i, 0.5f * loadF(rdram, out + 4u * i));
         if ((walk ? g_wmHalved : g_wmCraftHalved).fetch_add(1u, std::memory_order_relaxed) == 0u)
@@ -2105,7 +2305,9 @@ namespace
         if (!slot)
             return false;
         orig = slot;
-        slot = fn;
+        for (uint32_t pc = address; pc < end && pc < address + kEntrySpan; pc += 4u) // every entry of the function
+            if (PS2Runtime::RecompiledFunction &entry = g_ps2RecompiledFunctionTable_field[(pc - base) >> 2]; entry == orig)
+                entry = fn;
         return true;
     }
 
@@ -2113,11 +2315,17 @@ namespace
     // 0x685FF0 counts the walk counter M+0x100C (+1 walking / -1 standing; spawns wait for 30) and the after-escape
     // grace M+0x56C down, the symbol mover / AI 0x69DFA0 steps the symbols and their AI timers, the spawner 0x6A0A40
     // counts its timer M+0x49A4 down, and 0x679980 (contact, despawn, draw) counts each symbol's contact cooldown
-    // +0x4C44 down. At 60 ticks the mover and the spawner run on every second tick, the mover's step is halved (see
-    // wmSymbols) and the three counters are put back on the other tick, so symbols spawn, roam and meet the party at
-    // their 30-tick wall-clock rate.
+    // +0x4C44 down. At 60 ticks the mover and the spawner run on every second tick and the three counters are put
+    // back on the other tick, so symbols spawn, roam and meet the party at their 30-tick wall-clock rate.
     constexpr uint32_t kWmParty = TOA_A(0x685FF0u), kWmSymbols = TOA_A(0x69DFA0u), kWmSpawn = TOA_A(0x6A0A40u), kWmContact = TOA_A(0x679980u);
     constexpr uint32_t kWmMgr = TOA_A(0x5D9008u), kWmSlots = 5u, kWmSlotSize = 0xCF0u;
+    // on the Japanese disc everything in M from about +0x670 on lies 0x10 lower
+#ifdef TOA_REGION_JP
+    constexpr uint32_t kWmLower = 0x10u;
+#else
+    constexpr uint32_t kWmLower = 0u;
+#endif
+    constexpr uint32_t kWmCooldown = 0x4C44u - kWmLower; // of a symbol
     PS2Runtime::RecompiledFunction g_wmPartyOrig = nullptr, g_wmSymbolsOrig = nullptr, g_wmSpawnOrig = nullptr,
                                    g_wmContactOrig = nullptr;
     std::atomic<uint32_t> g_wmTick{0};
@@ -2180,8 +2388,96 @@ namespace
             std::fprintf(stderr, "[field60] world map: ship / Albiore speed-up and braking halved at 60 (first time)\n");
     }
 
+    // titlefps-1224: the sea and the rivers of the ground: all tiles share one tick counter (M+0x8E2E8, +1.0 per tick), and 0x67F5F0
+    // sets each tile's time to its own step (tile + 0x8D44, taken when the tile was made) times that counter. At 60 the counter takes
+    // half of each tick's 1.0, so the steps have to be the 30-tick ones, also of tiles made at 60. Tiles in use: s8 count at M+0x4B414,
+    // s16 list at M+0x4B39C, 0x354 bytes each.
+    constexpr uint32_t kWmTiles = TOA_A(0x67F5F0u), kWmTileTime = 0x8E2E8u - kWmLower, kWmTileStep = 0x8D44u - kWmLower,
+                       kWmTileCount = 0x4B414u - kWmLower, kWmTileList = 0x4B39Cu - kWmLower, kWmTileSize = 0x354u, kWmTileMost = 60u;
+    PS2Runtime::RecompiledFunction g_wmTilesOrig = nullptr;
+    void wmTiles(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        static float last = 0.0f;
+        const uint32_t m = load32(rdram, kWmMgr);
+        if (ctx->pc == kWmTiles && m != 0u)
+        {
+            float now = loadF(rdram, m + kWmTileTime);
+            if (wmAt60(rdram) && now == last + 1.0f)
+                storeF(rdram, m + kWmTileTime, now = last + 0.5f);
+            last = now;
+            const uint32_t count = std::min<uint32_t>(rdram[(m + kWmTileCount) & kRamMask], kWmTileMost);
+            for (uint32_t i = 0u; i < count; ++i)
+            {
+                uint16_t tile = 0u;
+                std::memcpy(&tile, rdram + ((m + kWmTileList + 2u * i) & kRamMask), sizeof tile);
+                if (const uint32_t at = m + tile * kWmTileSize + kWmTileStep; tile < 0x1000u && load32(rdram, at) == kStep60)
+                    store32(rdram, at, kStep30);
+            }
+        }
+        g_wmTilesOrig(rdram, ctx, runtime);
+    }
+
+    // One enemy of a part of the story walks a round of 18 fixed points on the map (0x660B10, always the last slot): on every tick its
+    // place on the round, also while it is far away or not there, goes up to 2 x M+0x8E4B8 per axis towards the next point. At 60 the
+    // call gets half of that, so it walks as fast as at 30. PS2X_FIELD_60_ROUND=0 (tests): off.
+    constexpr uint32_t kWmRound = TOA_A(0x660B10u), kWmRoundStep = 0x8E4B8u - kWmLower;
+    PS2Runtime::RecompiledFunction g_wmRoundOrig = nullptr;
+    struct RoundKeep
+    {
+        uint32_t at;
+        float step;
+    };
+    Whole<RoundKeep> g_wmRoundCall;
+    void wmRound(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kWmRound)
+        {
+            g_wmRoundCall.open = false;
+            if (wmAt60(rdram))
+            {
+                const uint32_t at = load32(rdram, kWmMgr) + kWmRoundStep;
+                g_wmRoundCall.begin(ctx, {at, loadF(rdram, at)});
+            }
+        }
+        g_wmRoundCall.run(g_wmRoundOrig, rdram, ctx, runtime,
+                          [&](const RoundKeep &k) { storeF(rdram, k.at, 0.5f * k.step); },
+                          [&](const RoundKeep &k) { storeF(rdram, k.at, k.step); });
+    }
+
+    struct PartyKeep
+    {
+        uint32_t m, walk, grace;
+        float yaw, ramp[4]; // ramp: velocity M+0x614..0x61C, turn rate M+0x630
+        uint8_t craft;
+        bool odd;
+    };
+    Whole<PartyKeep> g_wmPartyCall;
+    void wmPartyAfter(uint8_t *rdram, const PartyKeep &k)
+    {
+        const uint32_t m = k.m;
+        if ((k.craft == 1u || k.craft == 2u) && rdram[(m + 0x550u) & kRamMask] == k.craft)
+        {
+            wmCraftRamp(rdram, m, k.ramp);
+            wmCraftTurn(rdram, m, k.yaw);
+        }
+        if (!k.odd)
+            return;
+        const uint32_t w = load32(rdram, m + 0x100Cu), g = load32(rdram, m + 0x56Cu);
+        if (w == k.walk + 1u || w == k.walk - 1u)
+            store32(rdram, m + 0x100Cu, k.walk);
+        if (static_cast<int32_t>(k.grace) > 0 && g == k.grace - 1u)
+            store32(rdram, m + 0x56Cu, k.grace);
+    }
+
     void wmParty(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        if (ctx->pc != kWmParty) // the rest of a call that stopped
+        {
+            g_wmPartyOrig(rdram, ctx, runtime);
+            if (g_wmPartyCall.ended(ctx))
+                wmPartyAfter(rdram, g_wmPartyCall.keep);
+            return;
+        }
         const bool on = wmAt60(rdram);
         const uint32_t m = load32(rdram, kWmMgr);
         const bool odd = on && (g_wmTick.fetch_add(1u, std::memory_order_relaxed) & 1u) != 0u;
@@ -2190,25 +2486,17 @@ namespace
             std::fprintf(stderr, "[field60] world map: 600 party moves at 60: symbol mover ran %llu / rested %llu, spawner ran %llu / rested %llu\n",
                          static_cast<unsigned long long>(g_wmSymRuns.exchange(0u)), static_cast<unsigned long long>(g_wmSymRests.exchange(0u)),
                          static_cast<unsigned long long>(g_wmSpawnRuns.exchange(0u)), static_cast<unsigned long long>(g_wmSpawnRests.exchange(0u)));
-        const uint32_t walk = on ? load32(rdram, m + 0x100Cu) : 0u, grace = on ? load32(rdram, m + 0x56Cu) : 0u;
-        const uint8_t craft = on ? rdram[(m + 0x550u) & kRamMask] : 0u;
-        const float yaw = on ? loadF(rdram, m + 0x59Cu) : 0.0f;
-        float ramp[4] = {}; // velocity M+0x614..0x61C, turn rate M+0x630
-        for (uint32_t i = 0; on && i < 4u; ++i)
-            ramp[i] = loadF(rdram, m + (i < 3u ? 0x614u + 4u * i : 0x630u));
-        g_wmPartyOrig(rdram, ctx, runtime);
-        if ((craft == 1u || craft == 2u) && rdram[(m + 0x550u) & kRamMask] == craft)
+        g_wmPartyCall.open = false;
+        if (on)
         {
-            wmCraftRamp(rdram, m, ramp);
-            wmCraftTurn(rdram, m, yaw);
+            PartyKeep k{m, load32(rdram, m + 0x100Cu), load32(rdram, m + 0x56Cu), loadF(rdram, m + 0x59Cu), {}, rdram[(m + 0x550u) & kRamMask], odd};
+            for (uint32_t i = 0; i < 4u; ++i)
+                k.ramp[i] = loadF(rdram, m + (i < 3u ? 0x614u + 4u * i : 0x630u));
+            g_wmPartyCall.begin(ctx, k);
         }
-        if (!odd)
-            return;
-        const uint32_t w = load32(rdram, m + 0x100Cu), g = load32(rdram, m + 0x56Cu);
-        if (w == walk + 1u || w == walk - 1u)
-            store32(rdram, m + 0x100Cu, walk);
-        if (static_cast<int32_t>(grace) > 0 && g == grace - 1u)
-            store32(rdram, m + 0x56Cu, grace);
+        g_wmPartyOrig(rdram, ctx, runtime);
+        if (g_wmPartyCall.ended(ctx))
+            wmPartyAfter(rdram, g_wmPartyCall.keep);
     }
 
     void wmRest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, PS2Runtime::RecompiledFunction orig,
@@ -2226,68 +2514,266 @@ namespace
         if (g_wmRests.fetch_add(1u, std::memory_order_relaxed) == 0u)
             std::fprintf(stderr, "[field60] world map: enemy symbols at the 30-tick rate (first time)\n");
     }
-    // The mover's step is the symbol's walk animation motion gathered since its last run (the animation runs every
-    // tick in 0x679980), so on a run after a rest it moves two ticks' worth: the run's position change (+0x4BC8..4BD0,
-    // and its copy +0x4BE0..4BE8 when the run wrote one) is halved.
+    // The mover's step is the motion of the symbol's walk animation gathered since its last run. The animation runs on every tick in
+    // 0x679980, and at 60 a clip's step is half as long (clipUnits), so two ticks give the step of one 30-tick tick.
     void wmSymbols(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const bool half = !g_wmOdd.load(std::memory_order_relaxed) && wmAt60(rdram);
-        const uint32_t m = load32(rdram, kWmMgr);
-        float pos[kWmSlots][3] = {};
-        for (uint32_t k = 0; half && k < kWmSlots; ++k)
-            for (uint32_t i = 0; i < 3u; ++i)
-                pos[k][i] = loadF(rdram, m + k * kWmSlotSize + 0x4BC8u + 4u * i);
+        if (ctx->pc != kWmSymbols) // the rest of a call that stopped: never a resting one
+            return g_wmSymbolsOrig(rdram, ctx, runtime);
         wmRest(rdram, ctx, runtime, g_wmSymbolsOrig, g_wmSymRuns, g_wmSymRests);
-        for (uint32_t k = 0; half && k < kWmSlots; ++k)
-        {
-            const uint32_t at = m + k * kWmSlotSize + 0x4BC8u;
-            for (uint32_t i = 0; i < 3u; i += 2u) // x and z: y follows the ground
-            {
-                const float now = loadF(rdram, at + 4u * i);
-                if (now == pos[k][i])
-                    continue;
-                const float mid = pos[k][i] + 0.5f * (now - pos[k][i]);
-                storeF(rdram, at + 4u * i, mid);
-                if (loadF(rdram, at + 0x18u + 4u * i) == now)
-                    storeF(rdram, at + 0x18u + 4u * i, mid);
-            }
-        }
     }
-    void wmSpawn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) { wmRest(rdram, ctx, runtime, g_wmSpawnOrig, g_wmSpawnRuns, g_wmSpawnRests); }
+    void wmSpawn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc != kWmSpawn) // the rest of a call that stopped: never a resting one
+            return g_wmSpawnOrig(rdram, ctx, runtime);
+        wmRest(rdram, ctx, runtime, g_wmSpawnOrig, g_wmSpawnRuns, g_wmSpawnRests);
+    }
 
+    struct ContactKeep
+    {
+        uint32_t m;
+        float cool[kWmSlots];
+    };
+    Whole<ContactKeep> g_wmContactCall;
     void wmContact(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const bool odd = g_wmOdd.load(std::memory_order_relaxed) && wmAt60(rdram);
-        const uint32_t m = load32(rdram, kWmMgr);
-        float cool[kWmSlots] = {};
-        for (uint32_t k = 0; odd && k < kWmSlots; ++k)
-            cool[k] = loadF(rdram, m + k * kWmSlotSize + 0x4C44u);
+        if (ctx->pc == kWmContact)
+        {
+            g_wmContactCall.open = false;
+            if (g_wmOdd.load(std::memory_order_relaxed) && wmAt60(rdram))
+            {
+                ContactKeep k{load32(rdram, kWmMgr), {}};
+                for (uint32_t n = 0; n < kWmSlots; ++n)
+                    k.cool[n] = loadF(rdram, k.m + n * kWmSlotSize + kWmCooldown);
+                g_wmContactCall.begin(ctx, k);
+            }
+        }
         g_wmContactOrig(rdram, ctx, runtime);
-        for (uint32_t k = 0; odd && k < kWmSlots; ++k)
-            if (cool[k] > 0.0f && loadF(rdram, m + k * kWmSlotSize + 0x4C44u) == cool[k] - 1.0f)
-                storeF(rdram, m + k * kWmSlotSize + 0x4C44u, cool[k]);
+        if (!g_wmContactCall.ended(ctx))
+            return;
+        const ContactKeep &was = g_wmContactCall.keep;
+        for (uint32_t k = 0; k < kWmSlots; ++k)
+            if (was.cool[k] > 0.0f && loadF(rdram, was.m + k * kWmSlotSize + kWmCooldown) == was.cool[k] - 1.0f)
+                storeF(rdram, was.m + k * kWmSlotSize + kWmCooldown, was.cool[k]);
+    }
+
+    // The world map's camera on foot (FIELD sub 0x682A10): with the right stick held its wanted angle (camera slot
+    // M + k*0x138, +0x1B4) moves by 1 degree a tick, whatever the rate, so at 60 it turned twice as fast as at 30 and
+    // changed its speed at every change of the rate. The camera itself follows (0x695520: height +0x188, angle +0x18C,
+    // tilt +0x190; 0x694230: distance +0x184) by at most the step it gives to two helpers. At 60 the turn and those
+    // steps are halved.
+    constexpr uint32_t kWmCamera = TOA_A(0x682A10u), kWmFollow = TOA_A(0x695520u), kWmView = TOA_A(0x694230u),
+                       kWmEaseAngle = TOA_A(0x6BB5D0u), kWmEase = TOA_A(0x6BB9C0u);
+    PS2Runtime::RecompiledFunction g_wmCameraOrig = nullptr, g_wmEaseAngleOrig = nullptr, g_wmEaseOrig = nullptr;
+    struct CameraKeep
+    {
+        uint32_t at;
+        float yaw;
+    };
+    Whole<CameraKeep> g_wmCameraCall;
+    void wmCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kWmCamera)
+        {
+            const uint32_t m = load32(rdram, kWmMgr), slot = wmAt60(rdram) ? load32(rdram, m + 0x158u) : 16u;
+            g_wmCameraCall.open = false;
+            if (slot < 16u)
+                g_wmCameraCall.begin(ctx, {m + slot * 0x138u + 0x1B4u, loadF(rdram, m + slot * 0x138u + 0x1B4u)});
+        }
+        g_wmCameraOrig(rdram, ctx, runtime);
+        if (!g_wmCameraCall.ended(ctx))
+            return;
+        const auto [at, yaw] = g_wmCameraCall.keep;
+        const float d = wmWrap(loadF(rdram, at) - yaw);
+        if (std::fabs(std::fabs(d) - 1.0f) < 0.01f) // the turn; anything else is set
+            storeF(rdram, at, wmWrap(yaw + 0.5f * d));
+    }
+    bool wmCameraCalls(const R5900Context *ctx) // from the three camera functions
+    {
+        const uint32_t ra = GPR_U32(ctx, 31);
+        return ra - kWmCamera < 0xA70u || ra - kWmFollow < 0x640u || ra - kWmView < 0x3B0u;
+    }
+    void wmEaseAngle(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime) // (to, step, what)
+    {
+        if (ctx->pc == kWmEaseAngle && wmCameraCalls(ctx) && wmAt60(rdram))
+            ctx->f[13] *= 0.5f;
+        g_wmEaseAngleOrig(rdram, ctx, runtime);
+    }
+    void wmEase(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kWmEase && wmCameraCalls(ctx) && wmAt60(rdram))
+            ctx->f[13] *= 0.5f;
+        g_wmEaseOrig(rdram, ctx, runtime);
     }
 
     bool bindWorldMap()
     {
+        if (!bindField(kWmCamera, &wmCamera, g_wmCameraOrig) || !bindField(kWmEaseAngle, &wmEaseAngle, g_wmEaseAngleOrig) || !bindField(kWmEase, &wmEase, g_wmEaseOrig))
+            std::fprintf(stderr, "[field60] world map: camera NOT bound (FIELD table): it turns 2x at 60\n");
         const bool turn = bindField(kWmTurn, &wmTurn, g_wmTurnOrig);
         const bool sym = bindField(kWmParty, &wmParty, g_wmPartyOrig) && bindField(kWmSymbols, &wmSymbols, g_wmSymbolsOrig) &&
                          bindField(kWmSpawn, &wmSpawn, g_wmSpawnOrig) && bindField(kWmContact, &wmContact, g_wmContactOrig);
         if (!sym)
             std::fprintf(stderr, "[field60] world map: enemy symbols NOT bound (FIELD table): they spawn and roam 2x at 60\n");
+        if (const char *r = std::getenv("PS2X_FIELD_60_ROUND"); (!r || std::string_view(r) != "0") && !bindField(kWmRound, &wmRound, g_wmRoundOrig))
+            std::fprintf(stderr, "[field60] world map: the enemy on its round NOT bound (FIELD table): it walks 2x at 60\n");
+        if (const char *uv = std::getenv("PS2X_FIELD_60_UV"); (!uv || std::string_view(uv) != "0") && !bindField(kWmTiles, &wmTiles, g_wmTilesOrig))
+            std::fprintf(stderr, "[field60] world map: ground NOT bound (FIELD table): sea and rivers move 2x at 60\n");
         return turn;
     }
 
+    Whole<uint32_t> g_velocityCall; // the actor
     void velocity(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t actor = GPR_U32(ctx, 4);
-        const bool entry = ctx->pc == kVelocity; // a resume inside the function (a state saved there) is left alone
+        if (ctx->pc == kVelocity)
+        {
+            const uint32_t actor = GPR_U32(ctx, 4);
+            g_velocityCall.open = false;
+            if (actor != 0u && g_active.load(std::memory_order_relaxed) && listed(load32(rdram, actor + 4u)))
+                g_velocityCall.begin(ctx, actor);
+        }
         sub_0028EC00_0x28ec00(rdram, ctx, runtime);
-        if (!entry || actor == 0u || !g_active.load(std::memory_order_relaxed) || !listed(load32(rdram, actor + 4u)))
+        if (!g_velocityCall.ended(ctx))
             return;
+        const uint32_t actor = g_velocityCall.keep;
         for (uint32_t i = 0; i < 3u; ++i)
             storeF(rdram, actor + 0x30u + 4u * i, 0.5f * loadF(rdram, actor + 0x30u + 4u * i));
         g_halved.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    // Walks to a point: patrols (the soldiers of Baticul), scripted walks and runs (npcfast-1224). The walk speed (+0x6C0) is a
+    // step per game tick. A character made with a speed has the plain number of the script, which is meant for a tick at 30;
+    // the script commands that send somebody somewhere multiply theirs by the g_Sys step of the tick they run in
+    // (sub_0026DBC0, _0026DBE0, _0026DC20 and the way back _0026DBA0: used for this speed only). So at 60 every patrol walked
+    // twice as fast, and a walk sent off at 30 did after a 30 -> 60 switch. Now the speed is always the 30-tick step, whatever
+    // the rate it is set at. The walk (sub_0028E3E0, which also picks walk or run by it) makes a move of min(speed, distance left);
+    // that call is cut at a loop's checkpoint and finished later, so the move is halved where it is used, in the integrator.
+    // The wandering (slot 19 above) was halved already; a speed set at 60 was halved twice there.
+    constexpr uint32_t kWalkSpeed = 0x6C0u, kActorState = 0x66Cu, kWalksToPoint = 0x103u;
+    constexpr uint32_t kSpeedUnits[4] = {TOA_A(0x26DBA0u), TOA_A(0x26DBC0u), TOA_A(0x26DBE0u), TOA_A(0x26DC20u)};
+    PS2Runtime::RecompiledFunction g_speedUnitOrig[4] = {};
+    Whole<StepKeep> g_speedUnitCall[4];
+    // The function sees the g_Sys step of a tick at 30 while it runs.
+    void withStep30(Whole<StepKeep> &call, PS2Runtime::RecompiledFunction orig, uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        call.run(orig, rdram, ctx, runtime, [&](const StepKeep &k) { storeF(rdram, k.sys + 0x70u, 2.0f); },
+                 [&](const StepKeep &k) { storeF(rdram, k.sys + 0x70u, k.step); });
+    }
+    template <int I>
+    void speedUnit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        Whole<StepKeep> &call = g_speedUnitCall[I];
+        if (ctx->pc == kSpeedUnits[I])
+        {
+            const uint32_t sys = load32(rdram, kSysPtr);
+            call.open = false;
+            if (sys != 0u && ownTicks())
+                call.begin(ctx, {sys, loadF(rdram, sys + 0x70u)});
+        }
+        withStep30(call, g_speedUnitOrig[I], rdram, ctx, runtime);
+    }
+    void halfWalk(uint8_t *rdram, uint32_t actor)
+    {
+        const bool whole = std::exchange(g_npcWhole, 0u) == actor;
+        const float speed = loadF(rdram, actor + kWalkSpeed);
+        if (whole || load32(rdram, actor + kActorState) != kWalksToPoint || !(speed > 0.0f))
+            return;
+        float move[3], length = 0.0f;
+        for (uint32_t i = 0; i < 3u; ++i)
+            move[i] = loadF(rdram, actor + 0x30u + 4u * i), length += move[i] * move[i];
+        length = std::sqrt(length);
+        const float most = 0.5f * speed;
+        if (!(length > most) || !std::isfinite(length))
+            return;
+        for (uint32_t i = 0; i < 3u; ++i)
+            storeF(rdram, actor + 0x30u + 4u * i, move[i] * (most / length));
+        static bool logged = false;
+        if (!std::exchange(logged, true))
+            std::fprintf(stderr, "[field60] walks to a point keep their speed at 60 (first time)\n");
+    }
+    // The start of a map change on foot (sub_00214A90, state 1) writes 6 x step itself.
+    constexpr uint32_t kLeave = TOA_A(0x214A90u);
+    PS2Runtime::RecompiledFunction g_leaveOrig = nullptr;
+    Whole<StepKeep> g_leaveCall;
+    void leave(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kLeave)
+        {
+            const uint32_t field = GPR_U32(ctx, 4), sys = load32(rdram, kSysPtr);
+            g_leaveCall.open = false;
+            if (field != 0u && sys != 0u && ownTicks() && rdram[(field + 0x269u) & kRamMask] == 1u)
+                g_leaveCall.begin(ctx, {sys, loadF(rdram, sys + 0x70u)});
+        }
+        withStep30(g_leaveCall, g_leaveOrig, rdram, ctx, runtime);
+    }
+
+    // Turning (sub_0028DBB0, once per tick): the facing (+0x40) goes towards the wanted one (+0x6AC) by at most 1.2 x the turn
+    // speed (+0x6B4, back to 5 once it faces there), twice that while the character moves. No look at the tick rate, so at 60
+    // everybody turned twice as fast, and a script that waits for the end of a turn went on early. The leader under the
+    // player's control has a turn speed of his own (40) and is left as he is.
+    constexpr uint32_t kTurn = TOA_A(0x28DBB0u);
+    PS2Runtime::RecompiledFunction g_turnOrig = nullptr;
+    struct FacingKeep
+    {
+        uint32_t actor;
+        float from, want, most; // most: of a tick at 60
+    };
+    Whole<FacingKeep> g_turnCall;
+    void turn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kTurn)
+        {
+            const uint32_t actor = GPR_U32(ctx, 4), field = actor != 0u ? load32(rdram, actor) : 0u;
+            const bool event = field != 0u && (load32(rdram, field + 0x264u) != 0u || (load32(rdram, field + 8u) & 1u) != 0u);
+            const bool player = actor != 0u && (load32(rdram, actor + 0x10u) & 0x20u) != 0u && !event;
+            g_turnCall.open = false;
+            if (actor != 0u && !player && ownTicks())
+            {
+                const bool moves = loadF(rdram, actor + 0x30u) != 0.0f || loadF(rdram, actor + 0x34u) != 0.0f || loadF(rdram, actor + 0x38u) != 0.0f;
+                g_turnCall.begin(ctx, {actor, loadF(rdram, actor + 0x40u), loadF(rdram, actor + 0x6ACu),
+                                       0.5f * 1.2f * (moves ? 2.0f : 1.0f) * loadF(rdram, actor + 0x6B4u)});
+            }
+        }
+        g_turnOrig(rdram, ctx, runtime);
+        if (!g_turnCall.ended(ctx))
+            return;
+        const FacingKeep &k = g_turnCall.keep;
+        const float left = std::remainder(k.want - k.from, 360.0f);
+        if (k.most > 0.0f && std::isfinite(left) && std::fabs(left) > k.most)
+            storeF(rdram, k.actor + 0x40u, k.from + std::copysign(k.most, left));
+    }
+
+    // The following camera (camera object method 0x2113E0): the field's tick calls it once, and at 30 a second time (0x216D38). A pass
+    // that finds a followed point nearer than 1 notes that it got there, and an entry script waits for both notes (wait kind 9 in
+    // 0x229570) before it makes the characters and frees the player. The player moves once a tick, so at 30 the second pass always
+    // finds him where the first one went; with one pass a tick a player who drops onto the floor of the map was never reached, and
+    // the script hung. So the look of the second pass is made here, after the pass; its step stays out.
+    constexpr uint32_t kCamera = TOA_A(0x2113E0u), kCamEye = TOA_A(0x5F4F70u), kCamAim = TOA_A(0x5F4F80u), // the camera's two points now
+        kCamEyeThere = TOA_A(0x5D7B00u), kCamAimThere = TOA_A(0x5D7B04u);
+    PS2Runtime::RecompiledFunction g_cameraOrig = nullptr;
+    Whole<uint32_t> g_cameraCall; // the camera object
+    void camera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kCamera)
+        {
+            const uint32_t cam = GPR_U32(ctx, 4);
+            g_cameraCall.open = false;
+            if (cam != 0u && ownTicks() && (load32(rdram, cam + 0xCu) & 0xFFu) == 0u && (load32(rdram, cam + 0x1B4u) & 0xFFu) == 0u && load32(rdram, cam + 0x1C4u) == 0u)
+                g_cameraCall.begin(ctx, cam);
+        }
+        g_cameraOrig(rdram, ctx, runtime);
+        if (!g_cameraCall.ended(ctx))
+            return;
+        const uint32_t cam = g_cameraCall.keep, field = load32(rdram, cam);
+        const bool event = field != 0u && (load32(rdram, field + 0x264u) != 0u || (load32(rdram, field + 8u) & 1u) != 0u);
+        const auto look = [&](uint32_t now, uint32_t wanted, uint32_t there)
+        {
+            const float x = loadF(rdram, now) - loadF(rdram, wanted), y = loadF(rdram, now + 4u) - loadF(rdram, wanted + 4u), z = loadF(rdram, now + 8u) - loadF(rdram, wanted + 8u);
+            if (x * x + y * y + z * z < 1.0f)
+                store32(rdram, there, load32(rdram, there) | (event ? 0xF0u : 0xFu));
+        };
+        look(kCamEye, cam + 0x284u, kCamEyeThere);
+        look(kCamAim, cam + 0x290u, kCamAimThere);
     }
 
     // The party leader's walk / run pick (sub_0021C320, called from the player state update): |per-tick move +0x30..0x38|
@@ -2299,29 +2785,38 @@ namespace
     // NPCs get motions from scripts and the world map party picks run from the stick (> 0.9, FIELD 0x685FF0).
     constexpr uint32_t kWalkRun = TOA_A(0x21C320u);
     std::atomic<uint64_t> g_walkRunScaled{0};
+    struct MoveKeep
+    {
+        uint32_t actor;
+        float real[3], seen[3];
+    };
+    Whole<MoveKeep> g_walkRunCall;
     void walkRun(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const uint32_t actor = GPR_U32(ctx, 4), sys = load32(rdram, kSysPtr);
-        const float step = sys != 0u ? loadF(rdram, sys + 0x70u) : 2.0f;
-        if (ctx->pc != kWalkRun || actor == 0u || !g_active.load(std::memory_order_relaxed) || !(step > 0.25f && step < 1.99f))
+        if (ctx->pc == kWalkRun)
         {
-            sub_0021C320_0x21c320(rdram, ctx, runtime);
-            return;
+            const uint32_t actor = GPR_U32(ctx, 4), sys = load32(rdram, kSysPtr);
+            const float step = sys != 0u ? loadF(rdram, sys + 0x70u) : 2.0f;
+            g_walkRunCall.open = false;
+            if (actor != 0u && g_active.load(std::memory_order_relaxed) && step > 0.25f && step < 1.99f)
+            {
+                MoveKeep k{actor, {}, {}};
+                for (uint32_t i = 0; i < 3u; ++i)
+                    k.real[i] = loadF(rdram, actor + 0x30u + 4u * i), k.seen[i] = k.real[i] * (2.0f / step);
+                g_walkRunCall.begin(ctx, k);
+                if (g_walkRunScaled.fetch_add(1u, std::memory_order_relaxed) == 0u)
+                    std::fprintf(stderr, "[field60] walk/run pick sees the 30-tick move at 60 (first time)\n");
+            }
         }
-        const float k = 2.0f / step;
-        float real[3], seen[3];
-        for (uint32_t i = 0; i < 3u; ++i)
+        const auto swap = [&](uint32_t actor, const float (&from)[3], const float (&to)[3])
         {
-            real[i] = loadF(rdram, actor + 0x30u + 4u * i);
-            seen[i] = real[i] * k;
-            storeF(rdram, actor + 0x30u + 4u * i, seen[i]);
-        }
-        sub_0021C320_0x21c320(rdram, ctx, runtime);
-        for (uint32_t i = 0; i < 3u; ++i)
-            if (loadF(rdram, actor + 0x30u + 4u * i) == seen[i]) // a value the state change wrote stays
-                storeF(rdram, actor + 0x30u + 4u * i, real[i]);
-        if (g_walkRunScaled.fetch_add(1u, std::memory_order_relaxed) == 0u)
-            std::fprintf(stderr, "[field60] walk/run pick sees the 30-tick move at 60 (first time)\n");
+            for (uint32_t i = 0; i < 3u; ++i)
+                if (loadF(rdram, actor + 0x30u + 4u * i) == from[i]) // a value the state change wrote stays
+                    storeF(rdram, actor + 0x30u + 4u * i, to[i]);
+        };
+        g_walkRunCall.run(
+            &sub_0021C320_0x21c320, rdram, ctx, runtime, [&](const MoveKeep &k) { swap(k.actor, k.real, k.seen); },
+            [&](const MoveKeep &k) { swap(k.actor, k.seen, k.real); });
     }
 
     // The leader's push-through (collision test sub_0028DDB0): while the leader (flag 0x20) keeps walking into a pushable
@@ -2329,27 +2824,33 @@ namespace
     // 0.5 s instead of 1 s, so at 60 the game sees half of a host-side count (60 blocked ticks = 1 s go through).
     constexpr uint32_t kPushTest = TOA_A(0x28DDB0u), kPushCount = TOA_A(0x5D7BC0u);
     uint32_t g_pushTicks = 0u; // EE thread only
+    struct PushKeep
+    {
+        uint32_t before;
+        bool at60;
+    };
+    Whole<PushKeep> g_pushCall;
     void pushTest(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        const bool entry = ctx->pc == kPushTest; // a resume inside the function (a state saved there) is left alone
-        if (!entry || !g_active.load(std::memory_order_relaxed))
+        if (ctx->pc == kPushTest)
         {
-            sub_0028DDB0_0x28ddb0(rdram, ctx, runtime);
-            if (entry)
-                g_pushTicks = load32(rdram, kPushCount) * 2u;
-            return;
+            const uint32_t before = load32(rdram, kPushCount);
+            const bool now60 = g_active.load(std::memory_order_relaxed);
+            if (now60 && before != g_pushTicks / 2u)
+                g_pushTicks = before * 2u; // the counter was set elsewhere (a state load, a 30-tick stretch)
+            g_pushCall.begin(ctx, {before, now60});
         }
-        const uint32_t before = load32(rdram, kPushCount);
-        if (before != g_pushTicks / 2u)
-            g_pushTicks = before * 2u; // the counter was set elsewhere (a state load, a 30-tick stretch)
         sub_0028DDB0_0x28ddb0(rdram, ctx, runtime);
+        if (!g_pushCall.ended(ctx))
+            return;
+        const auto [before, was60] = g_pushCall.keep;
         const uint32_t after = load32(rdram, kPushCount);
-        if (after == before + 1u)
+        if (was60 && after == before + 1u)
         {
             ++g_pushTicks;
             store32(rdram, kPushCount, g_pushTicks / 2u);
         }
-        else if (after != before)
+        else if (!was60 || after != before)
             g_pushTicks = after * 2u; // a reset (0) or a change this hook does not know
     }
 
@@ -2405,6 +2906,8 @@ void setLearnFile(const std::filesystem::path &path)
 
 bool sceneOn() { return g_scene; }
 bool at60() { return g_active.load(std::memory_order_relaxed); }
+bool walkSpeeds30() { return g_npcOn; }
+void wholeStep(uint32_t actor) { g_npcWhole = actor; }
 
 void install(PS2Runtime &runtime)
 {
@@ -2430,6 +2933,9 @@ void install(PS2Runtime &runtime)
     {
         if (!v.empty() && v != "0")
             std::fprintf(stderr, "[field60] PS2X_FIELD_60=%s: not 0, 1 or 2, off\n", value);
+        g_uvTickOrig = runtime.lookupFunction(kUvTick);
+        if (g_uvTickOrig)
+            runtime.replaceFunction(kUvTick, &uvTick); // does nothing before offPutBack has met such a state
         runtime.replaceFunction(kTiming, &offPutBack); // a state saved at 60 loaded at off (GitHub issue 25)
         return;
     }
@@ -2439,6 +2945,12 @@ void install(PS2Runtime &runtime)
         g_halve = std::string_view(h) == "none" ? std::vector<uint32_t>{} : parseList(h);
     else
         g_halve = {TOA_A(0x5D0BD0u)};
+    if (const char *d = std::getenv("PS2X_FIELD_60_DRAW_SHARE"); d && *d)
+    {
+        const double share = std::atof(d);
+        g_drawShare = share >= 0.1 && share <= 1.0 ? share : g_drawShare;
+        std::fprintf(stderr, "[field60] the wait for the last picture counts %.2f of its drawing time at 60 (PS2X_FIELD_60_DRAW_SHARE)\n", g_drawShare);
+    }
     if (const char *g = std::getenv("PS2X_FIELD_60_GUARD"); g && std::string_view(g) == "0")
         g_guard = false;
     if (const char *g = std::getenv("PS2X_FIELD_60_GUARD_AUDIO"); g && std::string_view(g) == "0")
@@ -2448,6 +2960,9 @@ void install(PS2Runtime &runtime)
         g_entryFast = false;
         std::fprintf(stderr, "[field60] entry: old (60 + 60 ticks at 30 on every entry; PS2X_FIELD_60_ENTRY=0)\n");
     }
+    if (const char *g = std::getenv("PS2X_FIELD_60_SECOND_LOOK"); g && std::string_view(g) == "0")
+        g_lookOn = false;
+    std::fprintf(stderr, "[field60] second look at a held entry: %s (PS2X_FIELD_60_SECOND_LOOK)\n", g_lookOn ? "on" : "off");
     if (const char *g = std::getenv("PS2X_FIELD_60_GUARD_DIAG"); g && std::string_view(g) == "1")
     {
         g_diag = true;
@@ -2455,9 +2970,7 @@ void install(PS2Runtime &runtime)
     }
     if (const char *g = std::getenv("PS2X_FIELD_60_GUARD_ROOM"); g && std::string_view(g) == "0")
         g_guardRoom = false;
-    if (const char *r = std::getenv("PS2X_FRAME_RATE"); r && *r && std::strtol(r, nullptr, 10) != 60) // above 60 (or unlocked): not measured there, as before
-        g_guardRoom = false;
-    std::fputs(g_guardRoom ? "[field60] guard: a short break of the sound with room to spare waits one more window (PS2X_FIELD_60_GUARD_ROOM=1, at 60 only)\n"
+    std::fputs(g_guardRoom ? "[field60] guard: a short break of the sound with room to spare waits one more window (PS2X_FIELD_60_GUARD_ROOM=1, at every frame rate)\n"
                            : "[field60] guard: a break of the sound falls back at once (PS2X_FIELD_60_GUARD_ROOM=0)\n", stderr);
     if (g_guard)
         std::fprintf(stderr, "[field60] guard: quick retry, %.0f s after a fall-back, doubled up to %.0f s on a fall within %.0f s of a step up, %.0f s at 60 resets it\n",
@@ -2524,23 +3037,38 @@ void install(PS2Runtime &runtime)
     const bool w = g_level >= 2 && bindWorldMap();
     if (g_level >= 2 && !w)
         std::fprintf(stderr, "[field60] world map: party move NOT bound (FIELD table slot 0x%x): the party moves 2x at 60\n", kWmTurn);
-    const bool i = runtime.replaceFunction(kIntegrator, &integrator) && runtime.replaceFunction(kVelocity, &velocity);
-    if (!runtime.replaceFunction(kPushTest, &pushTest))
+    const bool i = runtime.replaceFunction(kIntegrator, &integrator) && bindEntries(runtime, kVelocity, &velocity);
+    if (!bindEntries(runtime, kPushTest, &pushTest))
         std::fprintf(stderr, "[field60] push-through test 0x%x NOT bound: walking into an NPC goes through after 0.5 s at 60\n", kPushTest);
-    if (!runtime.replaceFunction(kWalkRun, &walkRun))
+    if (!bindEntries(runtime, kWalkRun, &walkRun))
         std::fprintf(stderr, "[field60] walk/run pick 0x%x NOT bound: the leader walks at full stick at 60\n", kWalkRun);
     const auto hook = [&](uint32_t address, PS2Runtime::RecompiledFunction fn, PS2Runtime::RecompiledFunction &orig, const char *what)
     {
         orig = runtime.lookupFunction(address);
-        if (!orig || !runtime.replaceFunction(address, fn))
+        if (!orig || !bindEntries(runtime, address, fn))
             std::fprintf(stderr, "[field60] %s 0x%x NOT bound: it runs too fast at 60\n", what, address);
     };
+    if (const char *n = std::getenv("PS2X_FIELD_60_NPC"); !n || std::string_view(n) != "0") // =0 (tests): patrols and turns as before
+    {
+        hook(kSpeedUnits[0], &speedUnit<0>, g_speedUnitOrig[0], "walk speed (read)");
+        hook(kSpeedUnits[1], &speedUnit<1>, g_speedUnitOrig[1], "walk speed");
+        hook(kSpeedUnits[2], &speedUnit<2>, g_speedUnitOrig[2], "walk time");
+        hook(kSpeedUnits[3], &speedUnit<3>, g_speedUnitOrig[3], "walk time (path)");
+        hook(kLeave, &leave, g_leaveOrig, "walk out of a map");
+        hook(kTurn, &turn, g_turnOrig, "turning");
+        g_npcOn = true;
+    }
+    if (const char *c = std::getenv("PS2X_FIELD_60_CAMERA"); !c || std::string_view(c) != "0") // =0 (tests): one look a tick
+        hook(kCamera, &camera, g_cameraOrig, "camera follow");
     hook(kAdvance, &advance, g_advanceOrig, "clip blending");
     hook(kParticleMake, &particleMake, g_particleMakeOrig, "effect particles");
     hook(kParticleTick, &particleTick, g_particleTickOrig, "effect particle steps");
     hook(kEffects, &effects, g_effectsOrig, "effect manager");
     hook(kPictureMake, &pictureMake, g_pictureMakeOrig, "picture fade set-up");
     hook(kPictureTick, &pictureTick, g_pictureTickOrig, "picture fade");
+    const char *uv = std::getenv("PS2X_FIELD_60_UV"); // =0 (tests): moving textures as before
+    if (!uv || std::string_view(uv) != "0")
+        hook(kUvTick, &uvTick, g_uvTickOrig, "moving textures");
     std::fprintf(stderr, "[field60] on: %s at 60 game ticks, %zu actor class(es) with halved per-call moves, guard %s (%.1f ms)%s%s\n",
                  g_level >= 2 ? "towns, dungeons and the world map" : "towns and dungeons", g_halve.size(), g_guard ? "on" : "off", g_limitMs,
                  t ? "" : " (timing NOT bound: off)", i ? "" : " (integrator NOT bound)");

@@ -23,22 +23,32 @@
 #include "se_bank_ready.h"
 #include "save_commit.h"
 #include "wm_music.h"
+#include "wm_tiles.h"
 #include "autosave.h"
 #include "autosave_card.h"
+#include "battle_difficulty.h"
+#include "sound_menu.h"
 #include "title_menu.h"
 #include "npc_unstick.h"
 #include "extra_artes.h"
 #include "l2_switch.h"
+#include "mystic_place.h"
+#include "battle_end.h"
+#include "battle_shake.h"
 #include "battle_subs.h"
 #include "hle.h"
 #include "button_icons_data.h"
 #include "overlays.h"
 #include "status.h"
 #include "cheats.h"
+#include "overlay/panel_binds.h"
+#include "overlay/panel_live.h"
 #include "overlay/port_overlay.h"
 #include "cutscene_skip.h"
 #include "side_quests.h"
+#include "achievements.h"
 #include "sq_map_marks.h"
+#include "skit_fix.h"
 #include "skit_player.h"
 #include "extras_menu.h"
 #include "bgm_player.h"
@@ -136,6 +146,7 @@ static int frameRateForDefaults(int rateNow, double monitorHz)
 #ifdef TOA_VU1_PROGRAMS
 // generated/vu1/vu1_programs.cpp (vu1_recomp): the VU1 microprograms (tools/vu1_scan.py) as C++, found by image hash.
 void registerGeneratedVu1Programs();
+void warmVu1ImageMaps(); // ps2_vu1_core.cpp
 #endif
 
 namespace
@@ -356,23 +367,21 @@ namespace
         setDefault("PS2X_PCSX2_VSYNC", get("Display", "Vsync"));               // 0 off, 1 FIFO, 2 mailbox
         setDefault("PS2X_ASPECT", get("Display", "Aspect"));                   // 4:3, 16:9, stretch
         setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 43:18, 32:9 (ps2_widescreen.h)
-        // Towns, dungeons and the world map at 60 game ticks (field60): experimental, off by default since GitHub issue 25 (the
-        // launcher's [Game] Field60 = 1 turns it on as PS2X_FIELD_60=2; the load guard goes back to 30 where the computer is too
-        // slow). No key, 0 or anything else: off. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) does not
-        // take the ini value, so its results stay those of the game at its own rate.
+        // Towns, dungeons and the world map at 60 game ticks (field60): on by default (PS2X_FIELD_60=2; the load guard goes back
+        // to 30 where the computer is too slow). Only [Game] Field60 = 0, the launcher's switch, turns it off: no toa.ini, no key,
+        // 1 or anything else is on. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) stays at the game's own
+        // rate unless the environment asks for 60, so its results stay comparable.
         if (const char *mtvu = environment("PS2X_MTVU"); mtvu && std::string_view(mtvu) == "0")
         {
-            if (!environment("PS2X_FIELD_60") && get("Game", "Field60") == "1")
+            if (!environment("PS2X_FIELD_60") && get("Game", "Field60") != "0")
                 std::fprintf(stderr, "[config] field at 60 left off: PS2X_MTVU=0 (test run)\n");
         }
         else
-            setDefault("PS2X_FIELD_60", get("Game", "Field60") == "1" ? "2" : "0");
+            setDefault("PS2X_FIELD_60", get("Game", "Field60") == "0" ? "0" : "2");
         setDefault("PS2X_PCSX2_FXAA", get("Display", "FXAA"));
         setDefault("PS2X_PCSX2_ANISOTROPY", get("Display", "Anisotropy"));
-        // Native (Vulkan) edge smoothing and anisotropic filter (own keys, default off; a missing key, 0 or anything but the
-        // allowed values leaves the variable unset; the environment wins). PCSX2 GS keeps Display.FXAA / Display.Anisotropy above.
-        if (get("Display", "NativeFXAA") == "1")
-            setDefault("PS2X_NATIVE_FXAA", "1");
+        // Native (Vulkan) anisotropic filter (own key, default off; a missing key, 0 or anything but the allowed values leaves the
+        // variable unset; the environment wins). The native renderer's edge smoothing is always on, with its other defaults below. PCSX2 GS keeps Display.FXAA / Display.Anisotropy above.
         const std::string nativeAniso = get("Display", "NativeAnisotropy");
         if (nativeAniso == "2" || nativeAniso == "4" || nativeAniso == "8" || nativeAniso == "16")
             setDefault("PS2X_NATIVE_ANISOTROPY", nativeAniso);
@@ -617,7 +626,8 @@ namespace
                 std::fprintf(stderr, "[display] per-rate defaults: set rate %d, monitor Hz unknown, decided on %d (the set rate): above-60 group %s\n",
                              rateSet, rateDefault, rateDefault > 60 ? "on" : "off");
             // Level B (levelb-default-1128, on the user's word): PS2X_LEVELB=1 above 60, with PS2X_FRAME_RATE_COOKED60=0 in place of
-            // the list's COOKED60=1 below (level B needs the raw GIF stream on the GS thread). PC at 144, chain90: Grand Chokmah
+            // the list's COOKED60=1 below (level B needed the raw GIF stream on the GS thread; since cook144-1224 it takes the cooked one,
+            // PS2X_LEVELB_COOKED=0: raw, as before). PC at 144, chain90: Grand Chokmah
             // presents/s +13.9 with the VU thread 85 -> 54 % busy, sai_t00e +4.8 with 91 -> 34 %, 0 CPU check fails. Off at 60 and
             // below, and when COOKED60 other than 0 is in the environment; PS2X_LEVELB in the environment (0 or 1) = no default, but
             // with 1 the list still sets COOKED60=0 where it is unset. Level B itself starts in main() after this list
@@ -628,15 +638,18 @@ namespace
                 const int rateNow = rateDefault;
                 const char *levelbEnv = environment("PS2X_LEVELB");
                 const char *cookedEnv = environment("PS2X_FRAME_RATE_COOKED60");
-                const bool cookedOn = cookedEnv && std::atoi(cookedEnv) != 0;
+                const bool cookedOn = cookedEnv && std::atoi(cookedEnv) != 0 && !toa_lbgpu::cookedAbove60();
+                const char *const cooked = toa_lbgpu::cookedAbove60() ? "1" : "0"; // cook144-1224: level B takes the cooked stream above 60 too
                 // At 60 (heavy-1222): with field60 on by itself where the GPU has room (below); else by hand only (PS2X_LEVELB_AT60=1): it takes
                 // load off the CPU, but where the GPU is the limit (Engeve) the pictures come less evenly. Never next to a test output that needs every run (gs_levelb.h needsEveryRun).
                 const char *levelb60 = environment("PS2X_LEVELB_AT60");
+                const char *lbFightEnv = environment("PS2X_LEVELB_FIGHT");
+                const bool lbFight = !(lbFightEnv && std::strcmp(lbFightEnv, "0") == 0);
                 if (levelbEnv)
                 {
                     std::fprintf(stderr, "[lbgpu] level B: set by the environment (PS2X_LEVELB=%s), no default\n", levelbEnv);
                     if (rateNow > 60 && std::string(levelbEnv) == "1")
-                        setDefault("PS2X_FRAME_RATE_COOKED60", "0");
+                        setDefault("PS2X_FRAME_RATE_COOKED60", cooked);
                 }
                 else if (rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0) && levelb60 && std::strcmp(levelb60, "1") == 0 && !toa_lbgpu::needsEveryRun())
                 {
@@ -646,10 +659,11 @@ namespace
                     std::fprintf(stderr, "[lbgpu] level B: on at 60 fps (PS2X_LEVELB_AT60=1)\n");
                 }
                 else if (const char *f60 = environment("PS2X_FIELD_60");
-                         rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0) && (!levelb60 || !*levelb60 || std::strcmp(levelb60, "auto") == 0) && f60 &&
-                         (std::strcmp(f60, "1") == 0 || std::strcmp(f60, "2") == 0) && !toa_lbgpu::needsEveryRun())
+                         rateSet == 60 && (!rate || std::strcmp(rate, "60") == 0) && (!levelb60 || !*levelb60 || std::strcmp(levelb60, "auto") == 0) &&
+                         ((f60 && (std::strcmp(f60, "1") == 0 || std::strcmp(f60, "2") == 0)) || lbFight) && !toa_lbgpu::needsEveryRun())
                 {
                     // tat302-1222: with field60 on, level B by itself where the GPU has room (field60.cpp levelBTick); PS2X_LEVELB_AT60=0: off.
+                    // fightlb-1225: in fights with field60 off too (levelBFightTick; PS2X_LEVELB_FIGHT=0: as before).
                     setDefault("PS2X_LEVELB_AT60", "auto");
                     setDefault("PS2X_LEVELB", "1");
                     std::fprintf(stderr, "[lbgpu] level B: by itself at 60 fps where the GPU has room (PS2X_LEVELB_AT60=auto)\n");
@@ -663,8 +677,8 @@ namespace
                 else
                 {
                     setDefault("PS2X_LEVELB", "1");
-                    setDefault("PS2X_FRAME_RATE_COOKED60", "0");
-                    std::fprintf(stderr, "[lbgpu] level B: default on at %d fps (PS2X_LEVELB=1, PS2X_FRAME_RATE_COOKED60=0)\n", rateNow);
+                    setDefault("PS2X_FRAME_RATE_COOKED60", cooked);
+                    std::fprintf(stderr, "[lbgpu] level B: default on at %d fps (PS2X_LEVELB=1, PS2X_FRAME_RATE_COOKED60=%s)\n", rateNow, cooked);
                 }
             }
 #else
@@ -726,6 +740,7 @@ namespace
                 {
                     setDefault("PS2X_NATIVE_SUBMIT_CHUNK_MS", "1");
                     setDefault("PS2X_NATIVE_SCOPE_DEFER", "0");
+                    setDefault("PS2X_NATIVE_SUBMIT_ADAPT", "1"); // submit_adapt.h: whole fields while the GS thread is nearly full in a town; 0: never
                     std::fprintf(stderr, "[native] submit chunks: default on at Scale %d, %d fps (PS2X_NATIVE_SUBMIT_CHUNK_MS=1, "
                                          "PS2X_NATIVE_SCOPE_DEFER=0)\n", scaleNow, rateNow);
                 }
@@ -736,6 +751,7 @@ namespace
             presentSharpDefault();
             if (hdIcons != "0") // HD button icons (btn-hd-1130): on unless toa.ini says NativeHdIcons=0
                 setDefault("PS2X_NATIVE_HD_ICONS", "1");
+            setDefault("PS2X_NATIVE_FXAA", "1"); // edge smoothing: always on, no setting (edges-1224; =0 in the environment: tests)
             for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_NATIVE_MASKED_WRITE=1", "PS2X_NATIVE_CLUT_CPU=1",
                                      "PS2X_NATIVE_FAST_UPLOAD=1", "PS2X_NATIVE_PALETTE_CACHE=1", "PS2X_GS_WAKE_BATCH=1",
                                      "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1", "PS2X_NATIVE_SWAP_KEEP=1",
@@ -768,6 +784,7 @@ namespace
             presentSharpDefault();
             if (hdIcons != "0")
                 setDefault("PS2X_NATIVE_HD_ICONS", "1");
+            setDefault("PS2X_NATIVE_FXAA", "1"); // edge smoothing: always on, no setting (edges-1224; =0 in the environment: tests)
             for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_GS_WAKE_BATCH=1", "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1",
                                      "PS2X_NATIVE_SWAP_KEEP=1", "PS2X_GS_PACKET_LOCK=1", "PS2X_NATIVE_RT_SCALE=1",
                                      "PS2X_VIF_UNPACK_WIDE=1", "PS2X_GS_FLIP_INBAND=3"})
@@ -795,11 +812,13 @@ namespace
         setDefault("PS2X_BUTTON_ICONS", get("Input", "ButtonIcons"));
         setDefault("PS2X_FAST_LOAD", get("Game", "FastLoad"));      // 0 off, log: with diagnostics; empty: on (since 2026-11-14)
         setDefault("PS2X_SKIP_INTRO", get("Game", "SkipIntro"));    // 1: logos, and the movie when a save exists
+        setDefault("PS2X_BATTLE_SUBS", get("Game", "BattleSubs")); // subtitles for battle voices: 0 off, 1 (empty) Mystic Artes and victory, 2 all
+        setDefault("PS2X_SOFT_SHAKE", get("Game", "SoftShake"));   // the camera shake in battle: 1 (empty) half as high, 0 as on the disc. No row in the launcher
         setDefault("TOA_AUTOSAVE", get("Game", "Autosave"));        // on (empty) | off | log
-        setDefault("TOA_TITLE_MENU", get("Game", "TitleMenu"));     // on (empty) | off
+        setDefault("TOA_AUTOSAVE_ICON", get("Game", "AutosaveIcon")); // 0: no save icon while an autosave writes; empty or anything else: on
         setDefault("TOA_NGPLUS_GRADE", get("Game", "NewGamePlusGrade")); // Grade the New Game+ shop shows (empty: 10000)
         setDefault("PS2X_EXTRA_ARTES", get("Game", "ExtraArtes"));  // 1: a second page of artes, L1 in battle (issue 12); empty: off
-        setDefault("PS2X_L2_SWITCH", get("Game", "L2Switch"));     // 1: L2 + D-pad left / right changes the character in battle (Moon Selector); empty: off
+        setDefault("PS2X_L2_SWITCH", get("Game", "L2Switch"));     // L2 + D-pad changes the character in battle (Moon Selector): 1 left / right = previous / next, 2 one direction each; empty: off
         setDefault("PS2X_SIDEQUEST_MARKERS", get("Game", "SideQuestMarkers")); // off | missable (empty) | all; toa_jp: always off
         setDefault("PS2X_STORY_MARKER", get("Game", "StoryMarker")); // on (empty) | off: the main quest's star on the world map
         // Save format: one file per save (savedata/SLUS-21386, with save-NN.json) is the default since 2026-11-17.
@@ -944,6 +963,13 @@ int main(int argc, char *argv[])
     panelStart.envFps = environment("PS2X_SHOW_FPS") != nullptr;
     panelStart.envRenderer = environment("PS2X_GS_RENDERER") != nullptr;
     panelStart.envWidescreen = environment("PS2X_WIDESCREEN") != nullptr;
+    panelStart.envPad = environment("PS2X_PAD1") != nullptr;
+    for (const toa::overlay::panel_binds::Action &action : toa::overlay::panel_binds::kActions)
+    {
+        std::string name = std::string("PS2X_PAD1_") + action.key;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        panelStart.envPad = panelStart.envPad || environment(name.c_str()) != nullptr;
+    }
     applySettings(settings);
     {
         const char *renderer = environment("PS2X_GS_RENDERER");
@@ -963,6 +989,11 @@ int main(int argc, char *argv[])
         panelStart.autoFrameRate = g_autoFrameRate;
         panelStart.sharp = sharp && *sharp == '1';
         panelStart.texUpscale = tex && *tex ? tex : "off";
+        // The panel's look follows the launcher's theme ([Launcher] Theme); PS2X_PANEL_THEME=abyss|score|dark wins (test runs).
+        if (const char *look = environment("PS2X_PANEL_THEME"); look && *look)
+            panelStart.theme = look;
+        else if (const auto launcher = settings.find("Launcher"); launcher != settings.end() && launcher->second.count("Theme"))
+            panelStart.theme = launcher->second.at("Theme");
         {
             // The notice at every start while Autosave is on (v0.7.0; it was once only, toa.ini AutosaveNotice=shown: that
             // key is no longer read or written, an old toa.ini that has it still loads)
@@ -972,6 +1003,7 @@ int main(int argc, char *argv[])
             const char *cardDir = environment("PS2X_MEMCARD_DIR"); // as paths.mcRoot below
             panelStart.autosaveSlotTaken = on && toa::autosave_card::slotHoldsOtherSave(cardDir && *cardDir ? std::filesystem::path(cardDir) : exeDir / TOA_S("memcards"));
             const char *noticeEnv = environment("TOA_AUTOSAVE_NOTICE"); // 0: never (test runs), 1: always (the default)
+            panelStart.autosaveIcon = toa::overlay::panel_live::gameOn(toa::overlay::panel_live::AutosaveIcon, environment("TOA_AUTOSAVE_ICON"));
             panelStart.autosaveNotice = on && (noticeEnv && *noticeEnv ? *noticeEnv == '1' : true);
         }
         toa::overlay::install(panelStart);
@@ -1314,6 +1346,7 @@ int main(int argc, char *argv[])
         toa::save_thumb::install(runtime);    // the picture of a save, taken when the game opens its menu (sf-thumb)
         toa::se_bank_ready::install(runtime); // the world map's sound bank wait (finding 022)
         toa::wm_music::install(runtime);      // world map theme, Katsbert ferry .. Akzeriuth (issue 11)
+        toa::skit_fix::install(runtime);      // the skit "Poor Thing" can be offered (issue 34)
         {
             const char *renderer = std::getenv("PS2X_GS_RENDERER");
             const std::string_view r = renderer ? renderer : "";
@@ -1324,13 +1357,18 @@ int main(int argc, char *argv[])
         toa::undub_talk::install(runtime); // undubbed image: the skits' talk keeps its voice
         toa::extra_artes::install(runtime);   // PS2X_EXTRA_ARTES=1: second arte / shortcut page (issue 12)
         toa::l2_switch::install(runtime);     // PS2X_L2_SWITCH=1: change the character with L2 + D-pad in battle
+        toa::mystic_place::install();         // a Mystic Arte extension lets its load place go (issue 11)
+        toa::battle_end::install();           // a battle can end while an enemy lets a spell go
+        toa::battle_shake::install();         // the camera shake in battle at half height
         toa::battle_subs::install(runtime);   // subtitles for victory talks and Mystic Arte lines (issues 11, 15)
         toa::side_quests::install(runtime);   // side-quest toasts / area notes, the panel's Side quests tab
         toa::sq_map_marks::install(runtime);  // side-quest marks on the 2D world map
+        toa::wm_tiles::install(runtime);      // world map: a ground tile out of view is dropped a few ticks later
         toa::state_image::install(runtime); // a save state of another disc image is refused, not loaded
         {
             const char *autosave = std::getenv("TOA_AUTOSAVE");
             toa::autosave::install(autosave ? autosave : ""); // a game save into slot 50 after map changes
+            toa::autosave::setIcon(toa::overlay::panel_live::gameOn(toa::overlay::panel_live::AutosaveIcon, std::getenv("TOA_AUTOSAVE_ICON")));
         }
         toa::autosave_card::install(runtime, paths.mcRoot.parent_path()); // the writer of those saves
         if (!toa::autosave_card::available())
@@ -1338,8 +1376,10 @@ int main(int argc, char *argv[])
         toa::skit_player::install(runtime); // replay of a seen skit (issue 11)
         toa::bgm_player::install(runtime);
         toa::extras_menu::install(runtime, paths.cdImage, dataDir); // the camp menu's Extras: skits to replay, music (issue 11)
+        toa::sound_menu::install(runtime, panelStart.ini); // Config > Sound: the volume of the movies (issue 11)
         toa::text_log::install(runtime);      // the last lines of the message windows (issue 11)
         toa::title_menu::install(runtime, paths.cdImage); // Continue, New Game+ and Load Game in the title menu
+        toa::battle_difficulty::install(runtime); // the difficulty Chaos; after title_menu
         toa::log_page::install(runtime);      // the log as a menu page, also over a talk or a skit; after title_menu
         toa::skip_intro::install(runtime, paths.mcRoot.parent_path() / "Mcd001.ps2"); // SkipIntro=1
         if (const char *f60 = std::getenv("PS2X_FIELD_60"); f60 && (std::string_view(f60) == "1" || std::string_view(f60) == "2"))
@@ -1354,13 +1394,16 @@ int main(int argc, char *argv[])
         // Cheats (cheats-1211): toa.ini [Cheats] (the launcher's Cheats page) or PS2X_PNACH; nothing when neither is set.
         const auto cheatsSection = settings.find("Cheats");
         toa::cheats::install(runtime, cheatsSection == settings.end() ? nullptr : &cheatsSection->second, dataDir);
+        toa::achievements::install(runtime, dataDir, toa::cheats::anyOn()); // reads only; after autosave_card and cheats
 #ifdef TOA_VU1_PROGRAMS
         registerGeneratedVu1Programs(); // PS2X_VU1_RECOMP=0 runs them in the interpreter instead
+        warmVu1ImageMaps();
 #endif
         std::cout << "disc image " << pathUtf8(paths.cdImage) << "\nstarting guest at 0x" << std::hex
                   << runtime.cpu().pc << std::dec << std::endl;
         toa::StatusReporter status(runtime); // TOA_STATUS=<seconds>
         runtime.run();
+        toa::achievements::close();
         std::cout << "runtime exited" << std::endl;
     }
     catch (const std::exception &e)

@@ -22,6 +22,13 @@
 namespace toa::field60::rules
 {
 constexpr int kLateMax = 6;        // more late frames than this in a 60-frame window: a late window
+// The game thread's work a tick, measured at 30, under which a map steps up to 60. A map that never ran at 60 here is a
+// probe. One that did waits until there is more room, so that it does not bounce. The world map ran at 60 above that mark
+// (16.5 ms seen at 30, 14.1 to 14.8 at 60: half of its wait for the sound processor falls away), and then stayed at 30 for
+// good after one fall; two falls park it all the same.
+constexpr double kProbeMax = 17.0, kRetryWorkMax = 15.5, kRetryWorldMax = 16.8;
+constexpr uint32_t kWorldMap = 8000u;
+constexpr double stepUpLimit(bool ranAt60, uint32_t map) { return !ranAt60 ? kProbeMax : map == kWorldMap ? kRetryWorldMax : kRetryWorkMax; }
 constexpr double kMeanMax = 17.0;  // a mean frame over this runs under ~98 % of real time: a late window
 constexpr int kSustainLate = 2, kSustainSpan = 4;
 constexpr int kHitchMax = 3;       // frames over kHitchMs in one window: visible double frames
@@ -211,6 +218,9 @@ inline Verdict judge(uint32_t &hist, const Window &w, Visit &visit)
 // computer's own; the limits belong to the 16.7 ms of a tick, not to a card. What level B costs the GPU is a guess by the amount of VU work until this map has shown it (Engeve 0.2
 // to 0.4, Engeve's farm 0.4, Tataroo 0.4 to 0.7 ms per million cycles), then the measured step. The VU thread's need while it is on = its cycles x its time per cycle from before.
 constexpr double kLbNeedOn = 12.0, kLbNeedOff = 9.0;  // ms of VU jobs a tick
+// gsrule-1224: also where the GS thread is the limit. A run level B takes sends no vertices, so the GS thread's work falls with it (PC, ms a tick at 60: Keterburg's casino, map 519, 15.6 to
+// 5.7; Belkend, map 445, 14.7 to 4.7). A reading at 30 has the in-betweens in it: there from kLbSlack30 more.
+constexpr double kLbGsOn = 13.5, kLbGsOff = 10.5;     // ms of the GS thread a tick, without level B
 constexpr double kLbGpuOn = 16.1, kLbGpuOff = 16.5;   // ms of GPU a picture at 60, level B's own work included
 // lbfast-1223 (the plaza of Grand Chokmah, map 582: 24 to 32 ms of VU jobs a tick, 13 to 14 ms of GPU a picture, one refused try after another). Where the game runs slow even at 30 (kLbTickSlow)
 // and the VU thread needs kLbNeedMust (37 to 48 ms a tick there, 33.4 with it), it comes on after kLbMust windows, whatever 60 would say: at 30 a picture has 33 ms of GPU time (kLbGpuMust).
@@ -232,6 +242,7 @@ struct LevelBSeen
     double pic = -1.0, present = 0.0, vuMs = 0.0, vuMc = 0.0, now = 0.0;
     bool at60 = true;
     double tick = 0.0; // ms a game tick took, the wait for its time included; 0: not known
+    double gsMs = -1.0; // the GS thread's ms a tick; -1: not known
 };
 struct LevelBAuto
 {
@@ -242,6 +253,8 @@ struct LevelBAuto
     unsigned said = 0;                // the reasons (LbOff, a bit each) this visit's log has
     double changedAt = -1e9;
     double nsPerCycle = kLbNsPerCycle;
+    double gsPerMc = 0.0;             // the GS thread's ms per million VU cycles without level B; 0: not seen yet
+    bool idled = false, stay = false; // this visit: it went off for want of use; the GS thread needed it again after that
     double cost = -1.0;               // measured GPU step of level B on this map, -1: not yet
     bool before60 = true;             // `before` is of windows at 60
     double before = -1.0, after = 0.0; // pictures' GPU ms in the last windows without it; the sum of the first ones with it
@@ -252,6 +265,9 @@ struct LevelBAuto
     int seen = kLbSettle + kLbAfter + 1; // windows since it came on (past the measuring ones: nothing to measure)
 };
 inline double levelBNeed(const LevelBAuto &a, const LevelBSeen &w) { return a.on ? w.vuMc * a.nsPerCycle : w.vuMs; }
+// What the GS thread needs without level B. While it is on, the reading has its gain in it, so it is the cycles x the time per cycle from before, as for the VU thread.
+inline double levelBGsNeed(const LevelBAuto &a, const LevelBSeen &w) { return a.on ? w.vuMc * a.gsPerMc : w.gsMs; }
+inline bool levelBWanted(const LevelBAuto &a, const LevelBSeen &w) { return levelBNeed(a, w) >= kLbNeedOn || levelBGsNeed(a, w) >= kLbGsOn + (w.at60 ? 0.0 : kLbSlack30); }
 inline double levelBCost(const LevelBAuto &a, const LevelBSeen &w) { return a.cost >= 0.0 ? a.cost : kLbCostPerMc * w.vuMc; }
 // The GPU ms a picture at 60 with level B on, as well as it is known: at 60 as measured; at 30 the last reading at 60 plus what the reading at 30 has moved since; without
 // one the reading at 30 itself (then the limits are looser, levelBSlack).
@@ -266,11 +282,11 @@ inline double levelBSlack(const LevelBAuto &a, const LevelBSeen &w) { return w.a
 // What the windows at 30 show with level B on (or if it came on): this rate's own GPU time, not the one at 60.
 inline double levelBGpu30(const LevelBAuto &a, const LevelBSeen &w) { return w.pic < 0.0 ? -1.0 : w.pic + w.present + (a.on ? 0.0 : levelBCost(a, w)); }
 inline bool levelBMust(const LevelBAuto &a, const LevelBSeen &w) { return a.offs < kLbOffsMax && !w.at60 && w.tick >= kLbTickSlow && w.pic >= 0.0 && levelBNeed(a, w) >= kLbNeedMust && levelBGpu30(a, w) <= kLbGpuMust; }
-// Why it is off although the VU thread needs it (levelBNeed >= kLbNeedOn), for the log.
+// Why it is off although the VU or the GS thread needs it (levelBWanted), for the log.
 enum class LbOff { None, NoGpuTime, Gpu, Offs, Waiting };
 inline LbOff levelBOff(const LevelBAuto &a, const LevelBSeen &w)
 {
-    if (a.on || levelBNeed(a, w) < kLbNeedOn)
+    if (a.on || !levelBWanted(a, w))
         return LbOff::None;
     return w.pic < 0.0 ? LbOff::NoGpuTime : a.offs >= kLbOffsMax ? LbOff::Offs : !a.fits && !levelBMust(a, w) ? LbOff::Gpu : LbOff::Waiting;
 }
@@ -283,6 +299,7 @@ inline void levelBVisit(LevelBAuto &a)
     a.cost = held ? a.cost : -1.0;
     a.entry = held ? -1 : 0;
     a.hot = a.cool = a.idle = a.offs = a.must = 0;
+    a.idled = a.stay = false;
     a.said = 0u;
     a.seen = kLbSettle + kLbAfter + 1; // the step is measured only where it comes on
     a.changedAt = -1e9;
@@ -306,12 +323,14 @@ inline bool levelBWindow(LevelBAuto &a, const LevelBSeen &w)
     {
         if (w.vuMc > 0.2 && w.vuMs > 0.0)
             a.nsPerCycle += 0.25 * (w.vuMs / w.vuMc - a.nsPerCycle);
+        if (w.vuMc > 0.2 && w.gsMs > 0.0 && (w.at60 || a.gsPerMc <= 0.0))
+            a.gsPerMc = a.gsPerMc <= 0.0 ? w.gsMs / w.vuMc : a.gsPerMc + 0.25 * (w.gsMs / w.vuMc - a.gsPerMc);
         if (known)
         {
             a.before = a.before < 0.0 || a.before60 != w.at60 ? w.pic : a.before + 0.5 * (w.pic - a.before);
             a.before60 = w.at60;
         }
-        const bool fits = need >= kLbNeedOn && a.fits;
+        const bool fits = levelBWanted(a, w) && a.fits;
         if (a.entry >= 0 && !known)
             ; // the entry goes on
         else if (a.entry >= 0)
@@ -327,7 +346,10 @@ inline bool levelBWindow(LevelBAuto &a, const LevelBSeen &w)
         a.must = levelBMust(a, w) ? a.must + 1 : 0;
         a.on = a.on || (a.must >= kLbMust && w.now - a.changedAt >= kLbMinS);
         if (a.on)
+        {
             a.entry = -1;
+            a.stay = a.idled && need < kLbNeedOn;
+        }
     }
     else
     {
@@ -345,10 +367,11 @@ inline bool levelBWindow(LevelBAuto &a, const LevelBSeen &w)
         }
         const bool keep = known && need >= kLbNeedKeep && (w.at60 || levelBGpu30(a, w) <= kLbGpuMust);
         a.hot = !keep && (!known || gpu >= kLbGpuOff + slack) ? a.hot + 1 : 0;
-        a.idle = need < kLbNeedOff ? a.idle + 1 : 0;
+        a.idle = need < kLbNeedOff && levelBGsNeed(a, w) < kLbGsOff && !a.stay ? a.idle + 1 : 0;
         if (w.now - a.changedAt >= kLbMinS && (a.hot >= kLbHot || a.idle >= kLbIdle))
         {
             a.on = false;
+            a.idled = a.idled || a.idle >= kLbIdle;
             a.offs += known && a.hot >= kLbHot ? 1 : 0; // no use for it is no fault, nor is a stretch without GPU times (fast forward)
         }
     }
@@ -358,6 +381,53 @@ inline bool levelBWindow(LevelBAuto &a, const LevelBSeen &w)
     a.hot = a.cool = a.idle = a.must = a.seen = 0;
     a.after = 0.0;
     return true;
+}
+// fightlb-1225: level B in fights (fights run at 60, so no try and no guard). It is on from the first picture, whatever the VU load is, and goes off once where the card has no room
+// (the field's kLbGpuOff). It stays off for the rest of that fight; the next one starts with it as soon as windows without it have shown room (kLbFightBack, with its cost).
+constexpr double kLbFightBack = 15.0;
+constexpr int kLbFightCool = 5, kLbFightBlind = 4; // windows of 30 frames
+struct LevelBFight
+{
+    bool on = false;
+    bool noRoom = false; // the card had none the last time: the next fight starts without it
+    int hot = 0, cool = 0, blind = 0;
+    double cost = -1.0;  // its GPU ms a picture, from the step when it went off; -1: not seen
+    double last = -1.0;  // the GPU ms of the last window with it
+};
+inline void levelBFightStart(LevelBFight &a, bool timed)
+{
+    a.on = timed && !a.noRoom;
+    a.hot = a.cool = a.blind = 0;
+    a.last = -1.0;
+}
+// One window of a fight ended (w.pic < 0: no GPU times). True: it went off.
+inline bool levelBFightWindow(LevelBFight &a, const LevelBSeen &w)
+{
+    const double gpu = w.pic + w.present, guess = kLbCostPerMc * w.vuMc;
+    if (w.pic < 0.0)
+    {
+        a.blind = a.on ? a.blind + 1 : 0;
+        a.on = a.on && a.blind < kLbFightBlind;
+        return a.blind >= kLbFightBlind;
+    }
+    a.blind = 0;
+    if (!a.on)
+    {
+        if (a.last >= 0.0) // the first window without it: the step
+        {
+            a.cost = std::clamp(a.last - gpu, 0.5 * guess, 2.0 * guess);
+            a.last = -1.0;
+        }
+        a.cool = gpu + (a.cost >= 0.0 ? a.cost : guess) <= kLbFightBack ? a.cool + 1 : 0;
+        a.noRoom = a.noRoom && a.cool < kLbFightCool;
+        return false;
+    }
+    a.last = gpu;
+    const bool keep = w.vuMc * kLbNsPerCycle >= kLbNeedKeep && gpu <= kLbGpuMust; // 60 cannot be held without it either
+    a.hot = gpu >= kLbGpuOff && !keep ? a.hot + 1 : 0;
+    a.on = a.hot < kLbHot;
+    a.noRoom = !a.on;
+    return !a.on;
 }
 // The try at 60 of a map that waits at 30 (beside room(), which knows the GPU alone): without level B the VU thread's jobs must fit into the tick too. They take the
 // same time at 30 as at 60 (Engeve's farm, map 60: 18.4 at both); a try over the limit fell every time. vuMs <= 0: not measured (no VU thread).
@@ -636,6 +706,18 @@ inline void forceHeld(Hold &h)
     h.fails = 0;
     h.proven = true;
 }
+// entryprobe-1225: a map whose entry is held by the game thread's estimate alone, and by little, is measured on in windows of 2 s
+// (kFullWindow) and steps up once one of them is at most kLookLine over the limit. What is measured at 30 lies about 1 ms over what the
+// same place needs at 60 (0.9 in the middle of 139 step ups on the world map, 0.4 to 1.7 on others), so the 13 recorded entries that
+// were held at Chesedonia (17.0 to 18.3 ms) stayed over 17.0 for the whole visit; 12 of them come under 17.6 within 4 s. After a fall
+// of the map it is over for this session. Not for a parked map, not for the VU thread's work, and not where the map's own share at 60
+// is known (its limit is another one), but for the world map.
+constexpr double kLookOver = 1.5, kLookLine = 0.6;
+inline bool looksAgain(bool fell, bool parked, bool vuHeld, bool ranAt60, uint32_t map, double over)
+{
+    return !fell && !parked && !vuHeld && (!ranAt60 || map == kWorldMap) && over <= kLookOver;
+}
+constexpr double lookLimit(bool looks, double limit) { return looks ? limit + kLookLine : limit; }
 inline bool forceCalm(int late30, bool underrun) { return calm30(late30, underrun); } // as calm as a normal try needs (PC: 0-3 frames over 36 ms)
 // GitHub #23: scripted scenes that never end at 60 game ticks stay at 30 while they run (map + story step of the
 // event). Sheridan hangar MEI_I06 (map 395) at story 2021070: at 60 the party's walk to the lift after the old man's

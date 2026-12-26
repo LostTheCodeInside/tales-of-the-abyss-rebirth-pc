@@ -542,9 +542,9 @@ namespace ps2x::fliphold
         static const bool on = []
         {
             const char *v = std::getenv("PS2X_FLIP_HOLD");
-            const bool off = v && *v == '0';
-            std::fprintf(stderr, "[gs] flip hold: %s\n", off ? "off (PS2X_FLIP_HOLD=0)" : "on");
-            return !off;
+            const bool inBand = (ps2x::asyncvif::flipInbandMode() & 2u) != 0u, want = wanted(v, inBand);
+            std::fprintf(stderr, "[gs] flip hold: %s\n", v && *v ? (want ? "on (PS2X_FLIP_HOLD)" : "off (PS2X_FLIP_HOLD=0)") : want ? "on" : "off (the flips travel in band, behind their draws)");
+            return want;
         }();
         return on;
     }
@@ -1648,6 +1648,7 @@ namespace
         std::vector<uint8_t> original; // the game's bytes, to switch back to PS
         std::array<std::vector<uint8_t>, bi::SetCount> art;
         uint32_t artLabel = 0u; // the key label art[Keyboard] was drawn with
+        uint32_t shownLabel = 0u; // artLabel at the last upload
     };
 
     struct IconClut // the CLUT of Table::clut, as IconSlot
@@ -1669,6 +1670,7 @@ namespace
         uint32_t lo = 0u, hi = 0u;
         bool reuploading = false;
         uint8_t shown = bi::PlayStation; // the set the last switch went to
+        uint32_t labelEpoch = 0u;        // bi::g_labelEpoch at that switch
         std::array<IconSlot, bi::ButtonCount> slots;
         IconClut clut;
         struct Patch
@@ -1894,6 +1896,7 @@ namespace
         const bi::Set set = bi::wantedSet();
         const std::vector<uint8_t> *art = iconArt(slot, *icon, set);
         slot.shownSet = art ? set : bi::PlayStation;
+        slot.shownLabel = slot.artLabel;
         if (!art)
             return data;
         ++h.swapped;
@@ -1930,6 +1933,7 @@ namespace
         IconHook &h = g_iconHook;
         const bi::Set set = bi::wantedSet();
         h.shown = set;
+        h.labelEpoch = bi::g_labelEpoch.load(std::memory_order_acquire);
         std::vector<uint8_t> packet;
         const bi::Table *table = bi::g_table.load(std::memory_order_acquire);
         if (!table)
@@ -1958,10 +1962,11 @@ namespace
                 continue;
             const std::vector<uint8_t> *art = iconArt(slot, icon, set);
             const uint8_t shownNow = art ? set : bi::PlayStation;
-            if (shownNow == slot.shownSet)
+            if (shownNow == slot.shownSet && (shownNow != bi::Keyboard || slot.shownLabel == slot.artLabel))
                 continue;
             upload(slot, art ? *art : slot.original);
             slot.shownSet = shownNow;
+            slot.shownLabel = slot.artLabel;
             ++h.reuploads;
         }
         if (h.clut.placed && h.clut.epoch == epoch && h.clut.shownXbox != (set == bi::Xbox))
@@ -1995,7 +2000,8 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
-    if (iconsOn() && !g_iconHook.reuploading && g_iconHook.shown != bi::wantedSet() && !isolatedOf(this) && !t_stallReplaying &&
+    if (iconsOn() && !g_iconHook.reuploading &&
+        (g_iconHook.shown != bi::wantedSet() || g_iconHook.labelEpoch != bi::g_labelEpoch.load(std::memory_order_relaxed)) && !isolatedOf(this) && !t_stallReplaying &&
         !g_gifCont.active)
     {
         bool stalled = false;

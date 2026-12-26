@@ -5,8 +5,10 @@
 #include "runtime/gs/gs_levelb.h"
 #include "runtime/gs/gs_state_padding.h"
 #include "runtime/ps2_button_icons.h"
+#include "gs_tex_title.h"
 #include "runtime/ps2_widescreen.h"
 
+#include <bit>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -99,6 +101,8 @@ namespace toa::render
         constexpr uint32_t kUpMagTris = 64u;
         constexpr float kUpMagRule = 3.0f;
         constexpr uint32_t kUpMagDraws = 32u; // R1 measures at most this many draws of a place per version of its texels
+
+        const bool g_upNotes = [] { const char *v = std::getenv("PS2X_NATIVE_UP_NOTES"); return !v || *v != '0'; }(); // upnotes-1224
 
         // A texture's place in GS memory (m_upMotion): TBP0, TBW, PSM, width, height of its key.
         uint64_t upPlace(const std::vector<uint64_t> &key)
@@ -383,6 +387,7 @@ namespace toa::render
         close(EndFrame);
         m_upWaiting.clear();
         m_upMotion.clear();
+        m_upNotes.fill({});
         if (m_upscaler)
             m_upscaler->cancelAll();
         m_textures.clear();
@@ -409,6 +414,12 @@ namespace toa::render
         // is also part of their key on disk.
         const uint32_t aiScale = std::clamp(m_scale, 2u, 4u);
         m_upscaler = std::make_unique<TexUpscaler>(mode, kUpHostBudget, aiScale);
+        m_known.clear();
+        m_knownGoing.clear();
+        m_knownBytes = 0;
+        m_knownOn = mode == TexUpscaleMode::Esrgan && titleTexOn() && m_scale > 1u;
+        if (m_knownOn)
+            std::fprintf(stderr, "[tex-upscale] title screen through the network: on (PS2X_NATIVE_TITLE_ESRGAN), %ux\n", aiScale);
         const char *lazy = std::getenv("PS2X_NATIVE_TEX_LAZY");
         m_upLazy = !(lazy && lazy[0] == '0');
         const char *afCopy = std::getenv("PS2X_NATIVE_AF_COPY");
@@ -428,6 +439,169 @@ namespace toa::render
         {
             static const bool on = [] { const char *v = std::getenv("PS2X_ESRGAN_B3_LOG"); return v && *v == '1'; }();
             return on;
+        }
+    }
+
+    bool GSRenderer::knownBind(const GSDrawState &st, CachedTexture &slot, const std::vector<uint64_t> &key, const std::bitset<512> &pages, uint32_t partCount)
+    {
+        const GSTex0Reg &t = st.context.tex0;
+        const uint32_t w = st.textureWidth, h = st.textureHeight, wms = static_cast<uint32_t>(st.context.clamp & 3u), wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3u);
+        if (!m_knownOn || t.psm != GS_PSM_T8 || partCount || !slot.upHash || !titleSize(w, h) || wms > 1u || wmt > 1u)
+            return false;
+        const uint8_t wrap = static_cast<uint8_t>((wms == 0u ? kTexUpscaleWrapU : 0u) | (wmt == 0u ? kTexUpscaleWrapV : 0u));
+        // The pages' bytes, the palette read through this TEX0 (key[8]) and how they are read.
+        uint64_t id = slot.upHash;
+        for (const uint64_t v : {key[8], static_cast<uint64_t>(w) << 32u | h, static_cast<uint64_t>(t.tbw) << 8u | wrap, static_cast<uint64_t>(t.tbp0 & 31u)})
+            id = (id ^ v) * 0x9E3779B97F4A7C15ull, id ^= id >> 29u;
+        KnownCopy &k = m_known[id];
+        k.used = m_field;
+        if (k.state == 0u && (pages & m_cpuStale).none())
+        {
+            const size_t bytes = pages.count() * kGsPageBytes;
+            if (!m_upSync && m_upFieldPages != 0u && m_upFieldPages + bytes > kUpFieldPages)
+                return false; // a later field
+            TexUpscaleJob job;
+            job.known = true;
+            job.key = {~0ull, id};
+            job.tex0 = t;
+            job.texa = st.texa;
+            job.width = w;
+            job.height = h;
+            job.wrap = wrap;
+            job.pages = pages;
+            job.bytes.resize(bytes);
+            size_t at = 0;
+            for (uint32_t page = 0; page < 512u; ++page)
+                if (pages[page])
+                {
+                    std::memcpy(job.bytes.data() + at, m_memory.data() + static_cast<size_t>(page) * kGsPageBytes, kGsPageBytes);
+                    at += kGsPageBytes;
+                }
+            job.clut = m_memory.clut();
+            job.clutCbp = m_memory.clutCbp();
+            if (!m_upscaler->submit(std::move(job)))
+                return false;
+            k.state = 2u;
+            ++m_knownAsked;
+            m_upFieldPages += bytes;
+            if (m_upSync)
+            {
+                m_upscaler->waitIdle();
+                upscaleTake();
+                while (m_known[id].state == 4u)
+                    knownUpload();
+            }
+        }
+        const KnownCopy &c = m_known[id];
+        if (c.state != 5u)
+            return false;
+        m_textureUp = c.texture.get();
+        m_textureUpWrap = c.wrap;
+        if (c.library)
+            m_libraryField = m_field;
+        ++m_knownDraws;
+        return true;
+    }
+
+    bool GSRenderer::titleBlur(const GSDrawState &st) const
+    {
+        // Only in a picture of the title: one of the library's textures was drawn with its copy in this field or the one before (a picture's draws may lie on both sides of
+        // the field's end). There it is this one pass: sprites with a 256 x 256 CT32 picture of block 14560 (half the size, softened), (Cs - Cd) x Ad + Cd, Ad from the depth.
+        if (!m_libraryField || m_field > m_libraryField + 1u)
+            return false;
+        const GSContext &c = st.context;
+        return st.prim.type == GS_PRIM_SPRITE && st.prim.tme && st.prim.abe && st.prim.fst && c.tex0.tbp0 == 14560u && c.tex0.psm == GS_PSM_CT32 && st.textureWidth == 256u && st.textureHeight == 256u &&
+               (c.alpha & 0xFFu) == 0x54u;
+    }
+
+    void GSRenderer::knownTake(TexUpscaleResult &&r)
+    {
+        const auto it = m_known.find(r.key[1]);
+        if (it == m_known.end() || it->second.state >= 4u)
+            return;
+        KnownCopy &k = it->second;
+        k.state = r.known;
+        if (r.known != 2u)
+            return; // 1: not one of them, 3: later
+        k.state = 3u;
+        if (!r.texels)
+            return;
+        const bool levels = m_afCopyOn && r.levels > 1u && r.mips;
+        const uint32_t w = r.width * r.scale, h = r.height * r.scale;
+        k.texture = m_device.beginTextureLevels(w, h, levels ? r.levels : 1u);
+        if (!k.texture)
+            return; // no memory, or a device without it: today's texture
+        k.wrap = static_cast<uint16_t>(r.wrap | (r.scale != 2u ? (r.scale & 15u) << 2u : 0u) | kUpAi | kUpPicture | (r.flatAlpha ? kUpFlatAlpha : 0u));
+        k.bytes = (r.texels->size() + (levels ? r.mips->size() : 0u)) * 4u;
+        k.copy = std::move(r);
+        k.library = k.copy.library;
+        k.level = k.row = 0u;
+        k.at = 0u;
+        k.state = 4u;
+        m_knownBytes += k.bytes;
+        m_knownPeak = std::max(m_knownPeak, m_knownBytes);
+        m_knownGoing.push_back(it->first);
+    }
+
+    void GSRenderer::knownUpload()
+    {
+        constexpr size_t kKnownRows = 3u << 20u; // a field
+        size_t left = kKnownRows;
+        while (!m_knownGoing.empty() && left)
+        {
+            const auto it = m_known.find(m_knownGoing.front());
+            if (it == m_known.end() || it->second.state != 4u)
+            {
+                m_knownGoing.erase(m_knownGoing.begin());
+                continue;
+            }
+            KnownCopy &k = it->second;
+            const uint32_t w = std::max(k.texture->width >> k.level, 1u), h = std::max(k.texture->height >> k.level, 1u);
+            const uint32_t rows = std::min(h - k.row, std::max<uint32_t>(1u, static_cast<uint32_t>(left / (static_cast<size_t>(w) * 4u))));
+            const uint32_t *from = (k.level ? k.copy.mips->data() + k.at : k.copy.texels->data()) + static_cast<size_t>(k.row) * w;
+            if (!m_device.uploadRows(*k.texture, k.level, k.row, rows, from))
+            {
+                k.state = 3u;
+                m_upRetired.push_back(std::move(k.texture));
+                k.copy = {};
+                m_knownBytes -= k.bytes;
+                k.bytes = 0;
+                continue;
+            }
+            left -= std::min(left, static_cast<size_t>(w) * rows * 4u);
+            k.row += rows;
+            if (k.row < h)
+                continue;
+            k.at += k.level ? static_cast<size_t>(w) * h : 0u;
+            k.row = 0u;
+            if (++k.level < k.texture->levels)
+                continue;
+            k.state = 5u;
+            k.copy = {};
+            m_knownGoing.erase(m_knownGoing.begin());
+        }
+    }
+
+    void GSRenderer::knownEndField()
+    {
+        if (!m_knownOn || m_known.empty() || m_field == m_knownField)
+            return;
+        m_knownField = m_field;
+        knownUpload();
+        if (m_field % 60u)
+            return;
+        for (auto it = m_known.begin(); it != m_known.end();)
+        {
+            KnownCopy &k = it->second;
+            if (m_field - k.used < 900u || k.state == 2u) // 15 s without a draw: the title is over
+            {
+                ++it;
+                continue;
+            }
+            if (k.texture)
+                m_upRetired.push_back(std::move(k.texture)); // kept draws may still read it
+            m_knownBytes -= k.bytes;
+            it = m_known.erase(it);
         }
     }
 
@@ -650,6 +824,46 @@ namespace toa::render
         {
             m_textureUp = slot.hdIcon.get();
             m_textureUpWrap = static_cast<uint8_t>(kUpHdIcon | (slot.hdScale << 2u));
+        }
+    }
+
+    void GSRenderer::noteUi(const GSDrawState &st, bool vertices, bool fromTarget, bool perspective)
+    {
+        const GSContext &c = st.context;
+        if (c.frame.fbp >= m_uiCells.size() || c.frame.fbw < 8u) // a smaller one: a helper picture of the glow, never shown
+            return;
+        UiCells &cells = m_uiCells[c.frame.fbp];
+        if (cells.shown)
+            cells = {};
+        const double cw = static_cast<double>(m_width) / 32.0, ch = 16.0;
+        if (fromTarget && st.prim.tme && c.tex0.tbp0 % 32u == 0u && c.tex0.tbp0 / 32u < m_uiCells.size() && c.tex0.tbp0 / 32u != c.frame.fbp && c.tex0.tbw == c.frame.fbw &&
+            m_box[2] - m_box[0] >= static_cast<int32_t>(m_width) * 9 / 10) // the whole picture drawn into another buffer: its text goes along
+        {
+            const UiCells &from = m_uiCells[c.tex0.tbp0 / 32u];
+            for (size_t y = 0; y < cells.rows.size(); ++y)
+                cells.rows[y] |= from.rows[y];
+            return;
+        }
+        // The game draws text, menus and HUD on the camera's near plane: one Q, 1 / its distance (150 in towns, 100 in battles, 500 on the world
+        // map), where the scene is cut off. Nearly all have the nearest depth too; the world map's small map has a depth of its own and is known
+        // by that Q. Glows, smoke and the like are further away, and are smoothed.
+        if (perspective || fromTarget || !vertices || (c.frame.fbmsk & 0xFFFFFFu) == 0xFFFFFFu) // alpha alone (the depth of field's mask): nothing to see
+            return;
+        const bool own = st.prim.tme && !st.prim.fst && !m_ownIssue; // else the vertices carry a Q of 1 made here, not the game's
+        for (const UiTri &t : m_uiTris)
+        {
+            if (t.z >= m_zMax - 1.0f)
+                m_uiQ = own ? t.q : m_uiQ;
+            else if (!own || !(m_uiQ > 0.0f) || !(std::fabs(t.q - m_uiQ) <= t.q * 1e-5f))
+                continue;
+            const double x0 = t.x0, x1 = t.x1, y0 = static_cast<double>(t.y0) - m_yOffset, y1 = static_cast<double>(t.y1) - m_yOffset;
+            if (!(x1 >= 0.0) || !(y1 >= 0.0) || !(x0 < m_width) || !(y0 < 448.0) || ((x1 - x0) >= m_width * 0.9 && (y1 - y0) >= 400.0)) // a fade
+                continue;
+            const int cx0 = std::max(0, static_cast<int>((x0 - 1.0) / cw)), cx1 = std::min(31, static_cast<int>((x1 + 1.0) / cw));
+            const int cy0 = std::max(0, static_cast<int>((y0 - 1.0) / ch)), cy1 = std::min(27, static_cast<int>((y1 + 1.0) / ch));
+            const uint32_t bits = static_cast<uint32_t>(((uint64_t{1} << (cx1 - cx0 + 1)) - 1u) << cx0);
+            for (int y = cy0; y <= cy1; ++y)
+                cells.rows[static_cast<size_t>(y)] |= bits;
         }
     }
 
@@ -920,6 +1134,7 @@ namespace toa::render
             m_texturePlace = place;
         const auto [it, fresh] = m_upMotion.try_emplace(place);
         UpMotion &motion = it->second;
+        upNote(place) = {};
         const uint32_t csa = static_cast<uint32_t>(key[7]);
         if (fresh)
             motion = {m_field, m_field, key[8], slot.version, cbp, csa, 0u, 0u, false};
@@ -960,10 +1175,24 @@ namespace toa::render
         slot.filled = m_field;
     }
 
+    bool GSRenderer::magWanted(uint64_t place)
+    {
+        static const bool on = [] { const char *v = std::getenv("PS2X_NATIVE_MAG_HOST"); return !v || *v != '0'; }();
+        if (!on || (g_upNotes && upNote(place).done))
+            return false;
+        const auto it = m_upMotion.find(place);
+        return it != m_upMotion.end() && !it->second.magDone && it->second.magDraws < kUpMagDraws && !it->second.animated;
+    }
+
     void GSRenderer::noteMag(const GSDrawState &st, const Draw &d, uint64_t place)
     {
         // R1: screen px per texel of each triangle (linear: the square root of screen area over UV area, both at 1x), into the
         // place's histogram weighted by screen area. A long batch: kUpMagTris triangles spread over it, weighted for the rest.
+        if (g_upNotes && d.vertices && upNote(place).done)
+        {
+            ++m_upMagSkipped;
+            return;
+        }
         const auto it = m_upMotion.find(place);
         if (it == m_upMotion.end())
             return;
@@ -977,6 +1206,7 @@ namespace toa::render
         if (m.magDone || m.magDraws >= kUpMagDraws || m.animated)
         {
             ++m_upMagSkipped;
+            upNote(place).done = true;
             return;
         }
         ++m.magDraws;
@@ -1104,6 +1334,11 @@ namespace toa::render
         for (; i < m_upWaiting.size(); ++i)
         {
             const TexUpscaleResult &r = m_upWaiting[i];
+            if (r.key.size() == 2u && r.key[0] == ~0ull)
+            {
+                knownTake(std::move(m_upWaiting[i]));
+                continue;
+            }
             ++m_upResults;
             const auto it = m_textures.find(r.key);
             // An upgrade (esrgan: the network's copy after the xbrz2 one) finds its slot done (2); every other result one asked (1).
@@ -1202,6 +1437,8 @@ namespace toa::render
                 m_upRetired.push_back(std::move(slot.upscaled)); // kept draws may still read it
                 ++m_upUpgrades;
             }
+            if (m_addEarly && slot.boundsWanted && r.width * r.height <= kBoundsTexels)
+                texture->bounds = makeBounds(r.texels->data(), r.width, r.height, r.scale); // its smaller levels are means of these texels
             slot.upscaled = std::move(texture);
             slot.upBytes = bytes;
             // bits 2-5: a scale other than 2; kUpAi: the network's
@@ -1221,6 +1458,7 @@ namespace toa::render
         if (m_modeChosen)
             return;
         m_exact = m_wantExact && m_device.exactSupported();
+        m_addBlend = m_device.addBlendSupported();
         m_mirror = m_exact && m_gpuTextures && m_wantMirror && m_device.gsMemorySupported();
         m_modeChosen = true;
     }
@@ -1230,6 +1468,14 @@ namespace toa::render
         close(EndOther);
         if (m_pack)
             packLine(true);
+        if (m_earlyDraws)
+            std::fprintf(stderr, "[gs] native add early draws: %llu, with bounds %llu on the texture and %llu on its copy; bounds made for %llu textures and %llu copies, %.1f ms in all, at most %.2f ms\n",
+                         static_cast<unsigned long long>(m_earlyDraws), static_cast<unsigned long long>(m_earlyBounds[0]), static_cast<unsigned long long>(m_earlyBounds[1]),
+                         static_cast<unsigned long long>(m_boundsMade[0]), static_cast<unsigned long long>(m_boundsMade[1]), m_boundsUs / 1000.0, m_boundsMaxUs / 1000.0);
+        if (m_boxLooked)
+            std::fprintf(stderr, "[gs] native add box draws: %llu, %llu triangles looked at, %llu runs, %.1f screens left out, %llu hulls, %.2f ms in all, at most %.3f ms a draw\n",
+                         static_cast<unsigned long long>(m_boxDraws), static_cast<unsigned long long>(m_boxLooked), static_cast<unsigned long long>(m_boxRuns), m_boxSaved / 229376.0,
+                         static_cast<unsigned long long>(m_boxHulls), m_boxNs / 1e6, m_boxMaxNs / 1e6);
         if (m_hdText || m_cubic)
             std::fprintf(stderr, "[gs] native hd text %s, cubic %s at %ux: %llu text draws (%llu nearest; %llu 2D draws of other formats not flagged), %llu cubic draws, %llu left out (target, REGION, scaled texture)\n",
                          m_hdText ? "on" : "off", m_cubic ? "on" : "off", m_scale, static_cast<unsigned long long>(m_hdTextDraws),
@@ -1239,6 +1485,9 @@ namespace toa::render
             std::fprintf(stderr, "[gs] native anisotropy: up to %ux, %llu draws filtered, %llu not (2D: one Q), %llu not (a texture drawn by the GS)\n", m_anisotropy,
                          static_cast<unsigned long long>(m_anisoDraws), static_cast<unsigned long long>(m_anisoFlat),
                          static_cast<unsigned long long>(m_anisoTarget));
+        if (m_knownOn)
+            std::fprintf(stderr, "[gs] title screen copies: %llu contents asked, %llu lookups with a copy, at most %.1f MB on the card\n", static_cast<unsigned long long>(m_knownAsked),
+                         static_cast<unsigned long long>(m_knownDraws), m_knownPeak / 1048576.0);
         if (m_upscaler && m_upscaler->mode() == TexUpscaleMode::Esrgan)
         {
             const ItemPictureCounts pc = itemPictureCounts();
@@ -2251,6 +2500,8 @@ namespace toa::render
                     {
                         if (p.draw.vertexCount && !p.draw.pipeline.vu1)
                             p.draw.vertices = m_pendingVertices.data() + p.vertices;
+                        if (p.draw.boxCount)
+                            p.draw.boxes = m_pendingBoxes.data() + p.boxes;
                         m_device.draw(p.draw);
                     }
                     if (!m_device.endFrame())
@@ -2258,6 +2509,7 @@ namespace toa::render
                 }
             }
             m_pending.clear();
+            m_pendingBoxes.clear();
             m_pendingVertices.clear();
             m_batchStart = 0; // flush() above issued the pending batch
             m_pendingTextures.clear();
@@ -2649,7 +2901,7 @@ namespace toa::render
                     const GpuVertex &v = d.vertices[i];
                     std::fprintf(stderr, "; v%u xyz %.1f %.1f %.1f rgba %.1f %.1f %.1f %.1f stq %.4f %.4f %.4f", i, v.x, v.y, v.z, v.r, v.g, v.b, v.a, v.s, v.t, v.q);
                 }
-            if (texOk && d.vertices && d.vertexCount == 6u && (d.constants.flags & (1u << 17)) == 0u && d.pipeline.packed() == 0x10000u && (d.constants.test & 1u) == 0u &&
+            if (texOk && d.vertices && d.vertexCount == 6u && (d.constants.flags & (1u << 17)) == 0u && (d.pipeline.packed() & ~(1u << 22)) == 0x10000u && (d.constants.test & 1u) == 0u &&
                 (d.constants.flags & 0xCu) == 0u && d.constants.fbmsk == 0u) // blend off, no alpha test, tfx 0, no frame mask: the draw is its texture's modulate
                 traceReference(d, texBytes, texW, texH, now, a, m_scale);
             std::fputc('\n', stderr);
@@ -2684,6 +2936,11 @@ namespace toa::render
                 }
                 p.vertices = m_emitOffset;
             }
+        }
+        if (d.boxCount)
+        {
+            p.boxes = m_pendingBoxes.size();
+            m_pendingBoxes.insert(m_pendingBoxes.end(), d.boxes, d.boxes + d.boxCount);
         }
         if (d.texture)
             m_pendingTextures.insert(d.texture);
@@ -3160,6 +3417,8 @@ namespace toa::render
     {
         if (m_wantDepthMask && !m_maskBusy && holdMask(batch))
             return;
+        if (m_libraryField && titleBlur(batch.state))
+            return;
         ++m_stats.batches;
         const GSDrawState &st = batch.state;
         const GSContext &c = st.context;
@@ -3221,7 +3480,7 @@ namespace toa::render
                 m_yOffset == 0u && againRow < rows && m_box[3] >= static_cast<int32_t>(againRow) && !usesDepth(c) &&
                 sameAsKept())
             {
-                const bool direct = m_vertexDirect && m_scopeDefer;
+                const bool direct = batchDirect();
                 const GpuVertex *v = direct ? m_pendingVertices.data() + m_batchStart : m_vertices.data();
                 again.assign(v, v + (direct ? m_pendingVertices.size() - m_batchStart : m_vertices.size()));
                 std::memcpy(againBox, m_box, sizeof(m_box));
@@ -3266,6 +3525,9 @@ namespace toa::render
             m_textureKeptUp = m_textureUp;
             m_textureKeptUpWrap = m_textureUpWrap;
             m_textureKeptPlace = m_texturePlace;
+            m_batchHost = m_vertexDirect && m_textureKeptPlace && magWanted(m_textureKeptPlace);
+            if (m_vertexDirect && m_scopeDefer)
+                m_batchStart = m_pendingVertices.size(); // nothing is pending here
             m_feedbackDrawn[0] = m_feedbackDrawn[1] = INT32_MAX;
             m_feedbackDrawn[2] = m_feedbackDrawn[3] = INT32_MIN;
             m_feedbackEpoch = m_writeEpoch;
@@ -3347,7 +3609,12 @@ namespace toa::render
             m_feedbackDrawn[3] = std::max(m_feedbackDrawn[3], box[3] + 1);
         }
         // n5-4 (setVertexDirect): the batch goes straight to the scope's vertices.
-        const bool toScope = m_vertexDirect && m_scopeDefer;
+        const bool toScope = batchDirect();
+        // Edge smoothing (noteUi): the bounds of what may be 2D, from the values before they are written. Most of the 3D goes out here: its Q differ.
+        bool ui = !m_uiCells.empty() && c.frame.fbw >= 8u && !m_textureKeptFromTarget;
+        if (ui && !sprite && !st.prim.fst)
+            for (int i = 1; i < batch.vertexCount; ++i)
+                ui = ui && std::fabs(batch.vertices[i].q - batch.vertices[0].q) <= std::fabs(batch.vertices[0].q) * 1e-4f;
         const auto add = [&](const GSVertex &v, const GSVertex &colorFrom, const float *cover = nullptr)
         {
             const GSVertex &cv = st.prim.iip ? v : colorFrom; // flat shading: the last vertex's colour
@@ -3379,6 +3646,8 @@ namespace toa::render
                 o.y = cover[2];
                 o.t = cover[3];
             }
+            if (ui)
+                uiVertex(o);
             if (toScope)
                 m_pendingVertices.push_back(o);
             else
@@ -3577,6 +3846,8 @@ namespace toa::render
                     for (int j = 0; j + 1 < bands[1]; ++j)
                     {
                         static constexpr uint8_t cx[6] = {0, 1, 1, 0, 1, 0}, cy[6] = {0, 0, 1, 0, 1, 1};
+                        if (ui) // its two triangles have the same bounds
+                            m_uiTris.push_back({band[0][i][0], band[1][j][0], band[0][i + 1][0], band[1][j + 1][0], z, q});
                         for (int k = 0; k < 6; ++k, ++o)
                         {
                             const float *px = band[0][i + cx[k]], *py = band[1][j + cy[k]];
@@ -3782,6 +4053,34 @@ namespace toa::render
             }
             else
             {
+                if (m_addBox && !covered && triangle && (c.alpha & 0xFFu) == 0x48u && c.zbuf.zmask && !st.prim.fst)
+                {
+                    // addbox-1225: a large one of one colour and one Q is looked at when the batch is drawn.
+                    const int32_t pw = std::min<int32_t>(box[2], c.scissor.x1 + 1) - std::max<int32_t>(box[0], c.scissor.x0);
+                    const int32_t ph = std::min<int32_t>(box[3], static_cast<int32_t>(c.scissor.y1 + m_yOffset) + 1) - std::max<int32_t>(box[1], static_cast<int32_t>(c.scissor.y0 + m_yOffset));
+                    const GSVertex &p0 = batch.vertices[0], &p1 = batch.vertices[1], &p2 = batch.vertices[2];
+                    const auto colour = [](const GSVertex &a, const GSVertex &b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; };
+                    if (pw > 0 && ph > 0 && int64_t(pw) * ph >= kAddBoxSaves && p0.q == p1.q && p0.q == p2.q && p0.q > 1e-8f && (!st.prim.iip || (colour(p0, p2) && colour(p1, p2))) && addsModulated(st))
+                    {
+                        const float most = std::ceil(std::max({static_cast<float>(p2.r), static_cast<float>(p2.g), static_cast<float>(p2.b)})), alpha = std::ceil(static_cast<float>(p2.a));
+                        if (most >= 0.0f && most <= 256.0f && alpha >= 0.0f && alpha <= 256.0f)
+                        {
+                            AddTriangle v;
+                            v.first = toScope ? m_pendingVertices.size() - m_batchStart : m_vertices.size();
+                            for (int i = 0; i < 3; ++i)
+                            {
+                                const GSVertex &p = batch.vertices[i];
+                                v.x[i] = p.x - ox;
+                                v.y[i] = p.y - oy;
+                                v.s[i] = p.s / p.q;
+                                v.t[i] = p.t / p.q;
+                            }
+                            v.weight = static_cast<uint32_t>(most) * static_cast<uint32_t>(alpha);
+                            v.pixels = pw * ph;
+                            m_addTriangles.push_back(v);
+                        }
+                    }
+                }
                 add(batch.vertices[0], batch.vertices[2], covered ? corner[0] : nullptr);
                 add(batch.vertices[1], batch.vertices[2], covered ? corner[1] : nullptr);
                 add(batch.vertices[2], batch.vertices[2], covered ? corner[2] : nullptr);
@@ -3789,6 +4088,119 @@ namespace toa::render
             }
             ++m_stats.primitives;
         }
+    }
+
+    // (Cs * As >> 7) + Cd, clamped, with the alpha and the Z buffer left as they are and no test of the frame's alpha: what such draws do to a pixel is
+    // the same in any order (PipelineKey::add). In a CT24 frame the stored alpha stays anyway. The alpha test counts only where a failing pixel writes something else
+    // than a passing one: with Z and alpha masked that is AFAIL 0 and 2 (no colour), not 1 and 3. A texture on the frame's own pages stays on ps_exact.
+    bool GSRenderer::addsOnly(const GSDrawState &st) const
+    {
+        const GSContext &c = st.context;
+        const bool ct24 = c.frame.psm == GS_PSM_CT24;
+        return m_addBlend && !m_feedback && (ct24 || c.frame.psm == GS_PSM_CT32) && st.prim.abe && !st.pabe && (st.colclamp & 1u) && (c.alpha & 0xFFu) == 0x48u &&
+               c.zbuf.zmask && (ct24 ? (c.frame.fbmsk & 0xFFFFFFu) == 0u : c.frame.fbmsk == 0xFF000000u) && (ct24 || ((c.test >> 14) & 1u) == 0u);
+    }
+
+    bool GSRenderer::addsModulated(const GSDrawState &st) const
+    {
+        const GSContext &c = st.context;
+        return m_addEarly && st.prim.tme && c.tex0.tcc && c.tex0.tfx == 0u && !st.prim.fge && (c.clamp & 2u) == 0u && (c.clamp & 8u) == 0u && addsOnly(st);
+    }
+
+    namespace
+    {
+        uint32_t boundsShift(uint32_t n) // cells of 1 << shift texels: at most 64
+        {
+            uint32_t shift = 0;
+            while (((n - 1u) >> shift) >= 64u)
+                ++shift;
+            return shift;
+        }
+    }
+
+    // Texture::bounds of a `width` x `height` texture from the texels its draws read (scale: of the enlarged copy, scale x scale a texel).
+    std::unique_ptr<Texture> GSRenderer::makeBounds(const uint32_t *texels, uint32_t width, uint32_t height, uint32_t scale)
+    {
+        constexpr uint32_t kReach = 2u; // gs_draw.hlsl's tooWeak
+        const auto from = std::chrono::steady_clock::now();
+        const size_t count = static_cast<size_t>(width) * height;
+        std::vector<uint8_t> most[2] = {std::vector<uint8_t>(count), std::vector<uint8_t>(count)}; // the largest of r, g, b, and of alpha, a texel
+        for (uint32_t y = 0; y < height * scale; ++y)
+        {
+            const uint32_t *row = texels + static_cast<size_t>(y) * width * scale;
+            uint8_t *colour = most[0].data() + static_cast<size_t>(y / scale) * width, *alpha = most[1].data() + static_cast<size_t>(y / scale) * width;
+            for (uint32_t x = 0; x < width; ++x)
+                for (uint32_t k = 0; k < scale; ++k, ++row)
+                {
+                    const uint32_t t = *row;
+                    colour[x] = static_cast<uint8_t>(std::max({static_cast<uint32_t>(colour[x]), t & 0xFFu, (t >> 8) & 0xFFu, (t >> 16) & 0xFFu}));
+                    alpha[x] = static_cast<uint8_t>(std::max(static_cast<uint32_t>(alpha[x]), t >> 24));
+                }
+        }
+        // The largest within kReach texels, over the edges too: right for REPEAT, never too small for CLAMP.
+        std::vector<uint8_t> wide(count);
+        const uint32_t back = kReach % width, up = kReach % height;
+        for (std::vector<uint8_t> &m : most)
+        {
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t x = 0; x < width; ++x)
+                {
+                    uint8_t v = 0;
+                    for (uint32_t k = 0, at = (x + width - back) % width; k <= 2u * kReach; ++k, at = at + 1u == width ? 0u : at + 1u)
+                        v = std::max(v, m[static_cast<size_t>(y) * width + at]);
+                    wide[static_cast<size_t>(y) * width + x] = v;
+                }
+            std::fill(m.begin(), m.end(), uint8_t{0});
+            for (uint32_t y = 0; y < height; ++y)
+                for (uint32_t k = 0, at = (y + height - up) % height; k <= 2u * kReach; ++k, at = at + 1u == height ? 0u : at + 1u)
+                    for (uint32_t x = 0; x < width; ++x)
+                        m[static_cast<size_t>(y) * width + x] = std::max(m[static_cast<size_t>(y) * width + x], wide[static_cast<size_t>(at) * width + x]);
+        }
+        const uint32_t sx = boundsShift(width), sy = boundsShift(height), w = ((width - 1u) >> sx) + 1u, h = ((height - 1u) >> sy) + 1u;
+        std::vector<uint32_t> cells(static_cast<size_t>(w) * h);
+        for (uint32_t y = 0; y < height; ++y)
+            for (uint32_t x = 0; x < width; ++x)
+            {
+                const size_t at = static_cast<size_t>(y) * width + x;
+                uint32_t &cell = cells[static_cast<size_t>(y >> sy) * w + (x >> sx)];
+                cell = std::max(cell, static_cast<uint32_t>(most[0][at]) * most[1][at]);
+            }
+        std::shared_ptr<AddTable> table;
+        if (m_addBox)
+        {
+            table = std::make_shared<AddTable>();
+            table->cellsX = w;
+            table->cellsY = h;
+            table->shiftX = sx;
+            table->shiftY = sy;
+            table->cells = cells;
+        }
+        for (uint32_t &cell : cells)
+            cell = (cell >> 8) | ((cell & 0xFFu) << 8);
+        std::unique_ptr<Texture> made = m_device.createTexture(w, h, cells.data(), false); // none: its draws read the texture as before
+        if (made)
+            made->table = std::move(table);
+        const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
+        m_boundsUs += us;
+        m_boundsMaxUs = std::max(m_boundsMaxUs, us);
+        m_boundsMade[scale > 1u ? 1 : 0] += made ? 1u : 0u;
+        return made;
+    }
+
+    // An additive draw reads this texture: its bounds from GS memory as the CPU has it, in a later field than its last fill (not for one filled every field).
+    void GSRenderer::boundsHit(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount)
+    {
+        slot.boundsWanted = true;
+        if (slot.boundsDone || slot.boundsFill >= m_field || m_boundsField == m_field || slot.upscaled || (pages & m_cpuStale).any())
+            return; // one table a field at most
+        slot.boundsDone = true;
+        const uint32_t w = st.textureWidth, h = st.textureHeight;
+        if (partCount || slot.scale != 1u || !w || !h || w * h > kBoundsTexels)
+            return;
+        m_boundsField = m_field;
+        std::vector<uint32_t> texels;
+        if (m_memory.decodeTexture(st.context.tex0, st.texa, w, h, texels) && texels.size() == static_cast<size_t>(w) * h)
+            slot.texture->bounds = makeBounds(texels.data(), w, h, 1u);
     }
 
     bool GSRenderer::feedbackClean(const GSPrimitiveBatch &batch, bool sprite) const
@@ -3891,6 +4303,7 @@ namespace toa::render
         }
         if (m_upscaler && (m_upscaler->ready() || !m_upWaiting.empty()))
             upscaleTake();
+        knownEndField();
         // prepareTexture's sources (n4-b b7: up to kTexelSources, in GS memory order).
         std::array<TexelSource, kTexelSources> parts{};
         uint32_t partCount = 0;
@@ -4103,7 +4516,9 @@ namespace toa::render
             if (g_drawTrace.on)
                 traceTextureInfo(st, parts, partCount, wms, wmt, found->second.scale, true, false, false, 0u, found->second.storage, false);
             m_lastKey = key;
-            if (m_upscaler)
+            if (m_addEarly && addsModulated(st))
+                boundsHit(st, found->second, pages, partCount);
+            if (m_upscaler && !knownBind(st, found->second, key, pages, partCount))
                 upscaleHit(st, found->second, key, pages, partCount);
             if (m_hdIcons)
                 hdIconCheck(st, found->second, pages, partCount);
@@ -4297,6 +4712,10 @@ namespace toa::render
         for (uint32_t i = 0; i < kTexelSources; ++i)
             slot.parts[i] = i < partCount ? CachedTexture::Part{parts[i].target->id, parts[i].target->version, parts[i].area} : CachedTexture::Part{};
         slot.decoded = !whole;
+        slot.texture->bounds.reset(); // of the texels before
+        slot.boundsDone = false;
+        slot.boundsFill = m_field;
+        slot.boundsWanted = slot.boundsWanted || addsModulated(st);
         m_textureScale = m_rtScale ? slot.scale : 1u;
         // anisotropy: made from targets, or decoded from pages a draw was the last to write.
         slot.fromTarget = partCount != 0;
@@ -4306,7 +4725,10 @@ namespace toa::render
         m_textureFromTarget = slot.fromTarget;
         slot.upHash = upHashable ? (upHash ? upHash : upPagesHash(m_memory.data(), pages)) : 0u;
         if (m_upscaler)
+        {
             upscaleFilled(slot, known, key, t.cbp);
+            knownBind(st, slot, key, pages, partCount);
+        }
         if (slot.hdIcon)
             m_upRetired.push_back(std::move(slot.hdIcon)); // kept draws may still read it
         if (m_pack)
@@ -4717,6 +5139,7 @@ namespace toa::render
         m_upBytes = 0;
         m_upWaiting.clear(); // results for slots that are gone
         m_upMotion.clear();
+        m_upNotes.fill({});
         if (m_upscaler)
             m_upscaler->cancelAll();
         m_textureUp = m_textureKeptUp = nullptr;
@@ -4829,6 +5252,17 @@ namespace toa::render
         return true;
     }
 
+    void GSRenderer::changeScopeDefer(bool on)
+    {
+        if (on == m_scopeDefer || m_open || !m_pending.empty() || !m_vertices.empty())
+            return; // not between two fields: the next call does it
+        m_pendingVertices.clear(); // the kept draws' list is empty; an open device span ends here
+        m_batchStart = 0;
+        m_emitSource = nullptr;
+        m_haveState = false; // the next draw starts its batch in the list of the new way
+        m_scopeDefer = on;
+    }
+
     void GSRenderer::trim()
     {
         settleMask(MaskPictureEnd);
@@ -4874,8 +5308,11 @@ namespace toa::render
             packLine(false);
         // Places not filled for kUpMotionFields fields are forgotten (an animated one is marked again if it changes again).
         if (m_field % kUpAnimatedFields == 0u)
+        {
+            m_upNotes.fill({});
             for (auto it = m_upMotion.begin(); it != m_upMotion.end();)
                 it = it->second.seen + kUpMotionFields < m_field ? m_upMotion.erase(it) : std::next(it);
+        }
         // Textures changed in place keep their key (texture()); unused ones go after kTextureFields fields, and one made
         // from a target that went at once (its key can never be found again).
         for (auto it = m_textures.begin(); it != m_textures.end();)
@@ -4934,7 +5371,7 @@ namespace toa::render
     void GSRenderer::flush()
     {
         ClassScope clsScope_(m_cls, NativeDeviceClasses::RenderFlush); // R0d
-        const bool direct = m_vertexDirect && m_scopeDefer;
+        const bool direct = batchDirect();
         const size_t count = direct ? m_pendingVertices.size() - m_batchStart : m_vertices.size();
         if (count == 0)
             return;
@@ -4946,6 +5383,8 @@ namespace toa::render
                 m_pendingVertices.shrink(m_batchStart);
             else
                 m_vertices.clear();
+            m_uiTris.clear();
+            m_addTriangles.clear();
             m_perspective = false;
             m_box[0] = m_box[1] = INT32_MAX;
             m_box[2] = m_box[3] = INT32_MIN;
@@ -5039,6 +5478,8 @@ namespace toa::render
                         o.fog = v.fog;
                     }
                     d.vertices = m_ownRect.data();
+                    if (!m_uiCells.empty()) // drawn in one piece: its bounds, not those of the pieces
+                        m_uiTris.assign(1, {std::min(x[0], x[1]), std::min(y[0], y[1]), std::max(x[0], x[1]), std::max(y[0], y[1]), static_cast<float>(v.z), 1.0f});
                     d.vertexCount = 6u;
                 }
             }
@@ -5046,6 +5487,8 @@ namespace toa::render
         }
         issue(m_state, m_texture, m_textureKeptScale, m_textureKeptFromTarget, m_perspective, d, m_textureKeptUp, m_textureKeptUpWrap, m_textureKeptPlace);
         m_ownIssue = false;
+        m_uiTris.clear();
+        m_addTriangles.clear();
         m_perspective = false;
         if (direct)
         {
@@ -5057,7 +5500,11 @@ namespace toa::render
             m_batchStart = m_pendingVertices.size();
         }
         else
+        {
             m_vertices.clear();
+            if (m_vertexDirect && m_scopeDefer)
+                m_batchStart = m_pendingVertices.size();
+        }
         m_box[0] = m_box[1] = INT32_MAX;
         m_box[2] = m_box[3] = INT32_MIN;
     }
@@ -5071,6 +5518,8 @@ namespace toa::render
             return;
         if (place && st.prim.tme)
             noteMag(st, d, place); // esrgan R1
+        if (!m_uiCells.empty())
+            noteUi(st, d.vertices != nullptr, fromTarget, perspective); // edge smoothing: where text, HUD and menus are
         m_emitSource = nullptr; // m_vertices is filled again for each primitive
         // The targets' GPU copies of the pages it draws on are now the newer ones (Z only when written). The scissor in
         // target rows (m_yOffset: a view inside the target).
@@ -5133,11 +5582,12 @@ namespace toa::render
             // esrgan's lazy ask: would this draw take a copy (the checks below, the wrap left to the copy's padding)?
             const uint32_t wms = static_cast<uint32_t>(c.clamp & 3u), wmt = static_cast<uint32_t>((c.clamp >> 2) & 3u);
             const bool triangle = st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN;
-            if (wms < 2u && wmt < 2u && !hdTextDraw() && (m_afCopyOn || !afKeeps1x(triangle)))
-                if (const auto it = m_upMotion.find(place); it != m_upMotion.end() && !it->second.wanted)
+            if (wms < 2u && wmt < 2u && !(g_upNotes && upNote(place).wanted) && !hdTextDraw() && (m_afCopyOn || !afKeeps1x(triangle)))
+                if (const auto it = m_upMotion.find(place); it != m_upMotion.end())
                 {
+                    m_upLazyWanted += it->second.wanted ? 0u : 1u;
                     it->second.wanted = true;
-                    ++m_upLazyWanted;
+                    upNote(place).wanted = true;
                 }
         }
         if (st.prim.tme && up && (upWrap & kUpHdIcon) != 0u && texScale <= 1u)
@@ -5329,6 +5779,39 @@ namespace toa::render
             k.exactFlags = (own ? k.exactFlags & 0x300u : 0u) | (st.prim.abe ? ExactFlag::Abe : 0u) | (st.pabe ? ExactFlag::Pabe : 0u) |
                            ((st.colclamp & 1u) ? ExactFlag::ColClamp : 0u) | (c.zbuf.zmask ? ExactFlag::Zmsk : 0u) |
                            (c.frame.psm == GS_PSM_CT24 ? ExactFlag::Ct24 : 0u);
+            d.pipeline.add = !own && addsOnly(st);
+            if (d.pipeline.add && m_addEarly)
+            {
+                k.exactFlags |= ExactFlag::Early;
+                ++m_earlyDraws;
+                if (addsModulated(st))
+                {
+                    k.exactFlags |= ExactFlag::Weak;
+                    if (texture && texture->bounds)
+                    {
+                        k.exactFlags |= ExactFlag::Bounds | (boundsShift(st.textureWidth) << 10) | (boundsShift(st.textureHeight) << 14);
+                        ++m_earlyBounds[upDrawn ? 1 : 0];
+                        if (AddTable *table = texture->bounds->table.get(); table && !m_addTriangles.empty() && d.vertices)
+                        {
+                            const auto from = std::chrono::steady_clock::now();
+                            const uint64_t hulls = table->made;
+                            if (m_addRuns.make(*table, m_addTriangles, d.vertexCount, st.textureWidth, st.textureHeight, m_scale, d.scissor))
+                            {
+                                d.boxes = m_addRuns.runs.data();
+                                d.boxCount = static_cast<uint32_t>(m_addRuns.runs.size());
+                                ++m_boxDraws;
+                                m_boxRuns += d.boxCount;
+                                m_boxSaved += m_addRuns.saved;
+                            }
+                            m_boxLooked += m_addTriangles.size();
+                            m_boxHulls += table->made - hulls;
+                            const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - from).count());
+                            m_boxNs += ns;
+                            m_boxMaxNs = std::max(m_boxMaxNs, ns);
+                        }
+                    }
+                }
+            }
             emit(d);
             ++m_stats.draws;
             if (m_color)
@@ -5479,6 +5962,7 @@ namespace toa::render
         }
         Draw d;
         d.pipeline.vu1 = true;
+        d.pipeline.cull = toa_lbgpu::cullOf(kind, vuMemory);
         d.vu = vu.get();
         d.vertexCount = itop;
         d.constants.vuTop = top;
@@ -5515,6 +5999,64 @@ namespace toa::render
             uint32_t used = 0;
         };
         LbRing g_lbRing;
+        constexpr uint32_t kLbCutParts = toa_lbgpu::kCutVertices / 3u, kLbWords = 4096u; // of a window
+        std::vector<uint32_t> g_lbCutWords; // the draw's, GS thread
+    }
+
+    // The triangles vs_vu1_cut draws for a cut run, one word each (its comment): those surely inside the program's clip box whole, those surely
+    // past one of its planes not at all, the others in as many parts as the planes they may cross can leave (7 with the near plane, whose new corners may leave the box again).
+    void lbCutList(const uint8_t *mem, uint32_t kind, uint32_t top, uint32_t itop, uint32_t window, std::vector<uint32_t> &list)
+    {
+        const auto word = [&](uint32_t t, uint32_t part, bool whole) { list.push_back((top & 0x3FFu) | t << 10 | part << 18 | (whole ? 1u << 21 : 0u) | window << 24); };
+        itop = std::min(itop, 256u);
+        float rows[4][4], scale[4], clipX[4], clipY[4];
+        std::memcpy(rows, mem + 0x3F0u * 16u, sizeof rows);
+        std::memcpy(scale, mem + 0x3F7u * 16u, 16);
+        std::memcpy(clipX, mem + 0x3FDu * 16u, 16);
+        std::memcpy(clipY, mem + 0x3FEu * 16u, 16);
+        for (auto &row : rows)
+        {
+            row[0] = (row[0] - row[3] * 0.5f) * scale[0] * clipX[1];
+            row[1] = (row[1] - row[3] * 0.5f) * scale[1] * clipY[1];
+        }
+        uint8_t out[256], maybe[256]; // bits: +x, -x, +y, -y, far, near; surely outside, and not surely inside
+        for (uint32_t k = 0; k < itop; ++k)
+        {
+            out[k] = 0u, maybe[k] = 63u;
+            if (kind == 1u)
+                continue; // skinned: its bones are not looked at here
+            float p[4], v[4], size[4];
+            std::memcpy(p, mem + ((top + 4u * k) & 0x3FFu) * 16u, 16);
+            for (uint32_t c = 0; c < 4u; ++c)
+            {
+                v[c] = rows[3][c], size[c] = std::fabs(rows[3][c]);
+                for (uint32_t i = 0; i < 3u; ++i)
+                    v[c] += p[i] * rows[i][c], size[c] += std::fabs(p[i] * rows[i][c]);
+            }
+            const float w = std::fabs(v[3]), z = clipX[2] + clipY[2] * v[3];
+            const float sz = std::fabs(clipX[2]) + (std::fabs(clipY[2]) + 1.0f) * size[3];
+            const float over[6] = {v[0] - w, -v[0] - w, v[1] - w, -v[1] - w, z - w, -z - w};
+            const float margin[3] = {4e-6f * (size[0] + size[3]), 4e-6f * (size[1] + size[3]), 4e-6f * sz}; // far above the rounding of either side
+            maybe[k] = 0u;
+            for (uint32_t i = 0; i < 6u; ++i)
+            {
+                out[k] |= over[i] > margin[i / 2u] ? 1u << i : 0u;
+                maybe[k] |= over[i] < -margin[i / 2u] ? 0u : 1u << i;
+            }
+            if (!(v[3] > 0.0f))
+                maybe[k] = 63u;
+        }
+        for (uint32_t t = 0; t + 2u < itop; ++t)
+        {
+            if (out[t] & out[t + 1u] & out[t + 2u])
+                continue;
+            const uint32_t may = maybe[t] | maybe[t + 1u] | maybe[t + 2u];
+            if (!may)
+                word(t, 0u, true);
+            else
+                for (uint32_t part = 0, parts = (may & 32u) ? kLbCutParts : 1u + static_cast<uint32_t>(std::popcount(may)); part < parts; ++part)
+                    word(t, part, false);
+        }
     }
 
     uint32_t GSRenderer::lbgpuDraw(const uint32_t *seqs, uint32_t count, uint32_t kind, const GSPrimitiveBatch &batch, bool secondPass)
@@ -5543,7 +6085,11 @@ namespace toa::render
             return 0u;
         // The windows (after bind / texture, which may have closed the frame): the frame's chunk, or a new one.
         LbRing &ring = g_lbRing;
-        const uint32_t need = count + (count > 1u ? 1u : 0u);
+        uint32_t need = count + (count > 1u ? 1u : 0u), cutMost = 0u;
+        for (uint32_t i = 0; i < count; ++i)
+            if (const Run &r = g_runs[seqs[i] % kRuns]; r.cut)
+                cutMost += kLbCutParts * std::min<uint32_t>(r.itop, 256u);
+        need += (cutMost + kLbWords - 1u) / kLbWords; // a cut draw's list of triangles
         const bool valid = ring.owner == this && ring.index < m_vuBuffers.size() && m_vuBuffers[ring.index].get() == ring.chunk;
         if (!valid || ring.used + need > kLbWindows)
         {
@@ -5563,6 +6109,10 @@ namespace toa::render
         Buffer &buffer = *m_vuBuffers[ring.index];
         uint32_t table[kLbGroup][4];
         uint32_t drawn = 0u, maxItop = 0u;
+        std::vector<uint32_t> &words = g_lbCutWords;
+        words.clear();
+        uint8_t cull = 0u; // kind 4 is never merged: one run, one side
+        bool cut = false;  // a group is all cut or all not
         for (uint32_t i = 0; i < count; ++i)
         {
             const Run &r = g_runs[seqs[i] % kRuns];
@@ -5573,6 +6123,8 @@ namespace toa::render
             }
             const uint32_t window = ring.used + drawn;
             const uint32_t top = r.top, itop = r.itop, ranges = std::min<uint32_t>(r.ranges, kMaxRanges);
+            const uint8_t cullNow = cullOf(kind, r.mem);
+            const bool cutNow = r.cut;
             uint32_t lo = 0x400u, hi = 0u;
             for (uint32_t k = 0; k < ranges; ++k)
             {
@@ -5584,14 +6136,20 @@ namespace toa::render
                 hi = std::max(hi, b);
                 g_gs.uploadBytes += (b - a) * 16u;
             }
+            const size_t before = words.size();
+            if (cutNow)
+                lbCutList(r.mem, kind, top, itop, window, words);
             std::atomic_thread_fence(std::memory_order_acquire);
-            if (r.seq.load(std::memory_order_relaxed) != seqs[i] || itop == 0u)
+            if (r.seq.load(std::memory_order_relaxed) != seqs[i] || itop == 0u || words.size() > cutMost)
             {
+                words.resize(before);
                 ++g_gs.overrun; // written again while copied: left out (its window is used by the next run)
                 continue;
             }
             if (lo < hi)
                 lbgpuFlush(buffer, window * 0x4000u + lo * 16u, (hi - lo) * 16u);
+            cull = cullNow;
+            cut = cutNow;
             table[drawn][0] = (top & 0x3FFu) | (window << 10);
             table[drawn][1] = itop;
             table[drawn][2] = table[drawn][3] = 0u;
@@ -5602,9 +6160,23 @@ namespace toa::render
             return 0u;
         Draw d;
         d.pipeline.vu1 = true;
+        d.pipeline.cull = cull;
+        d.pipeline.cut = cut;
         d.vu = &buffer;
         d.constants.vuInfo = (kind & 15u) | ((kind == 1u ? 5u : 4u) << 4) | (secondPass ? 0x200u : 0u);
-        if (drawn == 1u)
+        if (cut)
+        {
+            const uint32_t bytes = static_cast<uint32_t>(words.size()) * 4u, listWindow = ring.used + drawn;
+            ring.used = listWindow + (bytes + 0x3FFFu) / 0x4000u;
+            if (!bytes)
+                return drawn; // nothing of them is left
+            lbgpuWrite(buffer, listWindow * 0x4000u, words.data(), bytes);
+            lbgpuFlush(buffer, listWindow * 0x4000u, bytes);
+            g_gs.uploadBytes += bytes;
+            d.vertexCount = static_cast<uint32_t>(words.size()) * 3u;
+            d.constants.vuTop = listWindow * 1024u;
+        }
+        else if (drawn == 1u)
         {
             d.vertexCount = table[0][1];
             d.constants.vuTop = table[0][0];

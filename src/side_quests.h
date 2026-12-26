@@ -70,6 +70,9 @@ namespace toa::side_quests
     [[nodiscard]] std::vector<Entry> list(View view);
     // The reader's state for the panel when there is nothing to list ("no game loaded" / "no open quests").
     [[nodiscard]] bool inGame();
+    // The player walks freely in a town, a dungeon or on the world map: no scene, talk, menu, fight or map load. In every
+    // mode; reads the game's memory live, main thread.
+    [[nodiscard]] bool walking();
 
     // The places of the open parts of the quests list() shows, for the marks on the world map: one entry per map id, last chance
     // first, then missable ones. Any thread. Fills `out` when it changed since `seen` (0: never asked); returns the

@@ -10,6 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <numbers>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define SND_FAST_SSE2 1
+#endif
 
 // The arithmetic follows IopSpu2 (devices/iop_spu2.cpp) step for step: the verify mode compares the two sample for
 // sample, so any change here must be made there too (or the verify mode will say where they part).
@@ -448,6 +452,7 @@ namespace ps2x::iop::detail
     void SndEngine::reset()
     {
         regs.fill(0u);
+        gainStale = true;
         std::fill(ram.begin(), ram.end(), uint16_t{0});
         for (auto &core : voices)
             core.fill(Voice{});
@@ -463,6 +468,7 @@ namespace ps2x::iop::detail
         for (auto &core : m_admaAhead)
             core.clear();
         m_admaAheadRead = 0u;
+        toldFrames = 0u;
     }
 
     void SndEngine::setAdmaAhead(bool on) noexcept
@@ -493,6 +499,16 @@ namespace ps2x::iop::detail
         }
     }
 
+    namespace
+    {
+        // A voice's address registers: start, loop start and next address, high and low half each.
+        uint16_t voiceAddress(const SndEngine::Voice &voice, uint32_t offset)
+        {
+            const uint32_t address = offset < 4u ? voice.startA : offset < 8u ? voice.loopStartA : voice.nextA;
+            return static_cast<uint16_t>((offset & 2u) != 0u ? address : address >> 16);
+        }
+    }
+
     uint16_t SndEngine::read(uint32_t offset) const
     {
         offset &= 0x7FEu;
@@ -509,22 +525,7 @@ namespace ps2x::iop::detail
         }
         if (local >= kVoiceAddressBase && local < kVoiceAddressEnd)
         {
-            const Voice &voice = voices[core][(local - kVoiceAddressBase) / kVoiceAddressStride];
-            switch (((local - kVoiceAddressBase) % kVoiceAddressStride) >> 1u)
-            {
-            case 0:
-                return static_cast<uint16_t>(voice.startA >> 16);
-            case 1:
-                return static_cast<uint16_t>(voice.startA);
-            case 2:
-                return static_cast<uint16_t>(voice.loopStartA >> 16);
-            case 3:
-                return static_cast<uint16_t>(voice.loopStartA);
-            case 4:
-                return static_cast<uint16_t>(voice.nextA >> 16);
-            default:
-                return static_cast<uint16_t>(voice.nextA);
-            }
+            return voiceAddress(voices[core][(local - kVoiceAddressBase) / kVoiceAddressStride], (local - kVoiceAddressBase) % kVoiceAddressStride);
         }
         switch (local)
         {
@@ -545,6 +546,7 @@ namespace ps2x::iop::detail
     {
         offset &= 0x7FEu;
         reg(offset) = value;
+        gainStale = true;
         if (offset >= kSharedBase)
         {
             for (uint32_t sharedCore = 0u; sharedCore < kCores; ++sharedCore)
@@ -1086,8 +1088,28 @@ namespace ps2x::iop::detail
         return false;
     }
 
+    void SndEngine::prepareLevels(std::array<CoreMix, kCores> &mix) const
+    {
+        for (uint32_t core = 0u; core < kCores; ++core)
+        {
+            CoreMix &m = mix[core];
+            const uint32_t base = core * kCoreStride;
+            m.mixer = reg(base + 0x198u);
+            const uint32_t shared = kSharedBase + core * 0x28u;
+            for (uint32_t ch = 0u; ch < 2u; ++ch)
+            {
+                m.admaVol[ch] = static_cast<int16_t>(reg(shared + 0x0Cu + ch * 2u));
+                m.extVol[ch] = static_cast<int16_t>(reg(shared + 8u + ch * 2u));
+                m.reverbVol[ch] = static_cast<int16_t>(reg(shared + 4u + ch * 2u));
+                m.master[ch] = volume(reg(shared + ch * 2u));
+            }
+            m.enabled = (reg(base + 0x19Au) & 0x4000u) != 0u;
+        }
+    }
+
     void SndEngine::prepareMix(std::array<CoreMix, kCores> &mix) const
     {
+        prepareLevels(mix);
         for (uint32_t core = 0u; core < kCores; ++core)
         {
             CoreMix &m = mix[core];
@@ -1102,16 +1124,6 @@ namespace ps2x::iop::detail
                 m.volLeft[voice] = volume(reg(params));
                 m.volRight[voice] = volume(reg(params + 2u));
             }
-            m.mixer = reg(base + 0x198u);
-            const uint32_t shared = kSharedBase + core * 0x28u;
-            for (uint32_t ch = 0u; ch < 2u; ++ch)
-            {
-                m.admaVol[ch] = static_cast<int16_t>(reg(shared + 0x0Cu + ch * 2u));
-                m.extVol[ch] = static_cast<int16_t>(reg(shared + 8u + ch * 2u));
-                m.reverbVol[ch] = static_cast<int16_t>(reg(shared + 4u + ch * 2u));
-                m.master[ch] = volume(reg(shared + ch * 2u));
-            }
-            m.enabled = (reg(base + 0x19Au) & 0x4000u) != 0u;
             // MMIX: voice dry (0x800/0x400) and wet (0x200/0x100) per side.
             const bool leftPath = (m.mixer & 0xA00u) != 0u;
             const bool rightPath = (m.mixer & 0x500u) != 0u;
@@ -1222,7 +1234,691 @@ namespace ps2x::iop::detail
         g_admaGainKnown.store(true, std::memory_order_release);
     }
 
-    void SndEngine::render(int16_t *output, size_t frames)
+    void SndEngine::publishGain()
+    {
+        if (!gainStale)
+            return;
+        std::array<CoreMix, kCores> mix{};
+        prepareLevels(mix);
+        publishAdmaGain(mix);
+        gainStale = false;
+    }
+
+    bool SndEngine::quietMix() noexcept { return g_quietMix.load(std::memory_order_relaxed); }
+
+    // ---- The block-wise mix (PS2X_SPU2_FASTMIX, spumix-1225) ----
+    // The same arithmetic as renderVoice / mixCore / reverbFrame / SpuLimiter::process, ordered so that what cannot change
+    // inside a block is worked out once: a voice that is off only follows its block headers, an envelope runs in segments of
+    // one rate, the interpolation reads its 16 samples from one plain array, the reverb's addresses are wrapped by a
+    // subtraction. render() falls back to the plain loops wherever that order could be seen (see renderFast).
+    namespace
+    {
+        // The sinc16 bank in 16 bits. Usable only if every weight, and every step between two rows times the blend, fits.
+        struct SincBank16
+        {
+            bool usable = false;
+            uint32_t shift = 15u;
+            std::vector<int16_t> weights;
+        };
+
+        const SincBank16 &sincBank16()
+        {
+            static const SincBank16 narrow = []
+            {
+                const SincBank &bank = sincBank(SndInterp::Sinc16);
+                SincBank16 out;
+                out.shift = bank.shift;
+                out.usable = bank.taps == 16u;
+                out.weights.resize(bank.weights.size());
+                for (size_t i = 0u; i < bank.weights.size(); ++i)
+                {
+                    const int32_t w = bank.weights[i];
+                    out.usable = out.usable && w > -32768 && w < 32768;
+                    if ((i / bank.taps) % kSincRows + 1u < kSincRows)
+                        out.usable = out.usable && std::abs(bank.weights[i + bank.taps] - w) * 15 < 32768;
+                    out.weights[i] = static_cast<int16_t>(w);
+                }
+                return out;
+            }();
+            return narrow;
+        }
+
+        // sincDot<16>: rows w and w + 16 blended by blend / 16, times x.
+        inline int32_t sincDot16(const int16_t *w, const int16_t *x, int32_t blend)
+        {
+#ifdef SND_FAST_SSE2
+            const __m128i b = _mm_set1_epi16(static_cast<int16_t>(blend));
+            const auto half = [&](size_t at)
+            {
+                const __m128i w0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + at));
+                const __m128i w1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(w + 16 + at));
+                const __m128i step = _mm_srai_epi16(_mm_mullo_epi16(_mm_sub_epi16(w1, w0), b), 4);
+                return _mm_madd_epi16(_mm_add_epi16(w0, step), _mm_loadu_si128(reinterpret_cast<const __m128i *>(x + at)));
+            };
+            __m128i sum = _mm_add_epi32(half(0u), half(8u));
+            sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x4E));
+            sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0xB1));
+            return _mm_cvtsi128_si32(sum);
+#else
+            int32_t acc = 0;
+            for (uint32_t k = 0u; k < 16u; ++k)
+                acc += (w[k] + (((w[k + 16u] - w[k]) * blend) >> 4)) * x[k];
+            return acc;
+#endif
+        }
+
+        // The even taps of the reverb's half-band filter over 20 samples two frames apart (it is symmetric).
+        inline int32_t halfBand(const int16_t *x)
+        {
+            alignas(16) static constexpr int16_t kTaps[20] = {-1, 2, -10, 35, -103, 266, -616, 1332, -2960, 10246,
+                                                              10246, -2960, 1332, -616, 266, -103, 35, -10, 2, -1};
+#ifdef SND_FAST_SSE2
+            const auto part = [&](size_t at)
+            { return _mm_madd_epi16(_mm_load_si128(reinterpret_cast<const __m128i *>(kTaps + at)), _mm_loadu_si128(reinterpret_cast<const __m128i *>(x + at))); };
+            __m128i sum = _mm_add_epi32(part(0u), part(8u));
+            sum = _mm_add_epi32(sum, _mm_madd_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(kTaps + 16)),
+                                                    _mm_loadl_epi64(reinterpret_cast<const __m128i *>(x + 16))));
+            sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x4E));
+            sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0xB1));
+            return _mm_cvtsi128_si32(sum);
+#else
+            int32_t acc = 0;
+            for (uint32_t k = 0u; k < 20u; ++k)
+                acc += kTaps[k] * x[k];
+            return acc;
+#endif
+        }
+
+        // scale() in 32-bit steps, for |sample| < 2^30 and a 16-bit gain: (h * 2^15 + l) * g >> 15 = h * g + (l * g >> 15).
+        inline int32_t scaleWide(int32_t sample, int32_t gain)
+        {
+            return (sample >> 15) * gain + (((sample & 0x7FFF) * gain) >> 15);
+        }
+
+        // stepEnvelope for `frames` frames: the envelope after each frame into `env`. Returns the frames before the one in
+        // which the voice went off (all of them if it did not). Only for a voice that is on, with an envelope >= 0.
+        size_t runEnvelope(SndEngine::Voice &voice, uint16_t adsr1, uint16_t adsr2, int32_t *env, size_t frames)
+        {
+            const bool attackExp = (adsr1 & 0x8000u) != 0u;
+            const int32_t attackRate = ((adsr1 >> 8) & 0x7F) ^ 0x7F;
+            const int32_t decayRate = (((adsr1 >> 4) & 0xF) ^ 0x1F) * 4;
+            const int32_t sustainLevel = adsr1 & 0xF;
+            const bool sustainExp = (adsr2 & 0x8000u) != 0u;
+            const bool sustainDown = (adsr2 & 0x4000u) != 0u;
+            const int32_t sustainRate = ((adsr2 >> 6) & 0x7F) ^ 0x7F;
+            const bool releaseExp = (adsr2 & 0x20u) != 0u;
+            const int32_t releaseRate = ((adsr2 & 0x1F) ^ 0x1F) * 4;
+            constexpr int64_t kKnee = 0x60000000;
+            size_t i = 0u;
+            int64_t value = voice.envelope;
+            // `rate` per frame until the value has reached `stop` (at least one frame); the frames done.
+            const auto up = [&](int64_t rate, int64_t stop)
+            {
+                const size_t rest = frames - i;
+                const size_t n = value >= stop ? 1u : rate == 0 ? rest : static_cast<size_t>(std::min<int64_t>((stop - value + rate - 1) / rate, static_cast<int64_t>(rest)));
+                const uint32_t v = static_cast<uint32_t>(value), r = static_cast<uint32_t>(rate);
+                for (size_t k = 0u; k < n; ++k)
+                    env[i + k] = static_cast<int32_t>(v + r * static_cast<uint32_t>(k + 1u));
+                value += rate * static_cast<int64_t>(n);
+                i += n;
+            };
+            const auto down = [&](int64_t rate, int64_t stop)
+            {
+                const size_t rest = frames - i;
+                const size_t n = value <= stop ? 1u : rate == 0 ? rest : static_cast<size_t>(std::min<int64_t>((value - stop + rate - 1) / rate, static_cast<int64_t>(rest)));
+                const uint32_t v = static_cast<uint32_t>(value), r = static_cast<uint32_t>(rate);
+                for (size_t k = 0u; k < n; ++k)
+                    env[i + k] = static_cast<int32_t>(v - r * static_cast<uint32_t>(k + 1u));
+                value -= rate * static_cast<int64_t>(n);
+                i += n;
+            };
+            while (i < frames)
+            {
+                const int32_t expOffset = kInverseExpOffsets[(value >> 28) & 7];
+                const int64_t segment = (value >> 28 << 28) - 1; // below it the exponential offset is another one
+                switch (voice.phase)
+                {
+                case kPhaseAttack:
+                    if (value >= kEnvelopeMax)
+                    {
+                        voice.phase = kPhaseDecay;
+                        env[i++] = static_cast<int32_t>(value);
+                        break;
+                    }
+                    up(envelopeRate(attackRate - ((attackExp && value >= kKnee) ? 0x18 : 0x10)), attackExp && value < kKnee ? kKnee : kEnvelopeMax);
+                    if (value >= kEnvelopeMax)
+                    {
+                        value = kEnvelopeMax;
+                        env[i - 1u] = static_cast<int32_t>(value);
+                        voice.phase = kPhaseDecay;
+                    }
+                    break;
+                case kPhaseDecay:
+                {
+                    const int64_t level = sustainLevel == 0xF ? kEnvelopeMax : (static_cast<int64_t>(sustainLevel) + 1) << 27;
+                    down(envelopeRate(decayRate - 0x18 + expOffset), std::max(level, segment));
+                    if (value <= level)
+                    {
+                        value = std::max<int64_t>(value, 0);
+                        env[i - 1u] = static_cast<int32_t>(value);
+                        voice.phase = kPhaseSustain;
+                    }
+                    break;
+                }
+                case kPhaseSustain:
+                    if (sustainDown)
+                    {
+                        down(sustainExp ? envelopeRate(sustainRate - 0x1B + expOffset) : envelopeRate(sustainRate - 0xF),
+                             sustainExp ? std::max<int64_t>(segment, 0) : 0);
+                        if (value <= 0)
+                        {
+                            value = 0;
+                            env[i - 1u] = 0;
+                            voice.phase = kPhaseSustainEnd;
+                        }
+                    }
+                    else
+                    {
+                        up(envelopeRate(sustainRate - ((sustainExp && value >= kKnee) ? 0x18 : 0x10)), sustainExp && value < kKnee ? kKnee : kEnvelopeMax);
+                        if (value >= kEnvelopeMax)
+                        {
+                            value = kEnvelopeMax;
+                            env[i - 1u] = static_cast<int32_t>(value);
+                            voice.phase = kPhaseSustainEnd;
+                        }
+                    }
+                    break;
+                case kPhaseSustainEnd:
+                    value = sustainDown ? 0 : kEnvelopeMax;
+                    std::fill(env + i, env + frames, static_cast<int32_t>(value));
+                    i = frames;
+                    break;
+                default: // release
+                    down(releaseExp ? envelopeRate(releaseRate - 0x18 + expOffset) : envelopeRate(releaseRate - 0xC),
+                         releaseExp ? std::max<int64_t>(segment, 0) : 0);
+                    if (value <= 0)
+                    {
+                        voice.envelope = 0;
+                        voice.phase = kPhaseOff;
+                        return i - 1u;
+                    }
+                    break;
+                }
+            }
+            voice.envelope = static_cast<int32_t>(value);
+            return frames;
+        }
+    }
+
+    namespace
+    {
+        constexpr uint32_t kSamplesPerBlock = SndEngine::kSamplesPerBlock;
+
+        // `steps` source samples of a voice (stepAddress as often), block by block, its end flag into `ended`. `enter`
+        // is called with every block the voice enters, `take` with every run of samples (their number, the first one's
+        // index in the block). With `on` it returns early if the voice ends there (the steps done).
+        template <typename Enter, typename Take>
+        uint32_t walkBlocks(const uint16_t *ram, SndEngine::Voice &voice, bool &ended, uint32_t steps, bool on, Enter enter, Take take)
+        {
+            uint32_t done = 0u;
+            while (done < steps)
+            {
+                if (voice.sampleIndex >= kSamplesPerBlock)
+                {
+                    const uint32_t block = voice.nextA & ~7u & kAddressMask;
+                    enter(block);
+                    voice.loopFlags = static_cast<uint8_t>(ram[block] >> 8);
+                    if ((voice.loopFlags & kLoopStart) && !voice.manualLoop)
+                        voice.loopStartA = block;
+                    voice.sampleIndex = 0u;
+                    voice.nextA = (block + 1u) & kAddressMask;
+                }
+                const uint32_t n = std::min(kSamplesPerBlock - voice.sampleIndex, steps - done);
+                take(done, voice.sampleIndex, n);
+                const uint32_t next = voice.sampleIndex + n;
+                voice.nextA = (voice.nextA + (next >> 2u) - (voice.sampleIndex >> 2u)) & kAddressMask;
+                voice.sampleIndex = next;
+                done += n;
+                if (next != kSamplesPerBlock || !(voice.loopFlags & kLoopEnd))
+                    continue;
+                ended = true;
+                voice.nextA = voice.loopStartA;
+                if (!(voice.loopFlags & kLoopRepeat))
+                {
+                    voice.envelope = 0;
+                    voice.phase = kPhaseOff;
+                    if (on)
+                        return done;
+                }
+            }
+            return done;
+        }
+
+        // What walkBlocks and runEnvelope take. Only a state from outside is anything else: the plain loop takes that.
+        bool regularVoice(const SndEngine::Voice &voice)
+        {
+            return voice.counter > -kPitchStep && voice.counter <= 0 && voice.envelope >= 0 && voice.phase <= kPhaseRelease &&
+                   (voice.sampleIndex == kSamplesPerBlock ||
+                    (voice.sampleIndex < kSamplesPerBlock && (voice.nextA & 7u) == 1u + (voice.sampleIndex >> 2u)));
+        }
+
+        // Source samples stepped after `frames` frames from `counter` on.
+        uint32_t stepsAfter(int32_t counter, int32_t pitch, size_t frames)
+        {
+            return static_cast<uint32_t>((counter + pitch * static_cast<int32_t>(frames) + kPitchStep - 1) >> 12);
+        }
+    }
+
+    // With `samples` the voice is on: its blocks are decoded, their samples stored there.
+    uint32_t SndEngine::stepBlocks(uint32_t core, uint32_t index, uint32_t steps, int16_t *samples)
+    {
+        Voice &voice = voices[core][index];
+        bool ended = false;
+        const uint32_t done = samples
+                                  ? walkBlocks(ram.data(), voice, ended, steps, true, [&](uint32_t block) { decodeBlock(core, index, block); },
+                                               [&](uint32_t at, uint32_t first, uint32_t n)
+                                               { std::memcpy(samples + at, decoders[core][index].pcm.data() + first, n * sizeof(int16_t)); })
+                                  : walkBlocks(ram.data(), voice, ended, steps, false, [](uint32_t) {}, [](uint32_t, uint32_t, uint32_t) {});
+        if (ended)
+            endx[core] |= 1u << index;
+        return done;
+    }
+
+    // The voice as it will be after `frames` more frames, on a copy. False: only rendering can tell (a block the voice
+    // enters lies where a reverb writes, or the state is not a regular one).
+    bool SndEngine::runAhead(uint32_t core, uint32_t index, size_t frames, Voice &voice, bool &ended) const
+    {
+        voice = voices[core][index];
+        const uint32_t params = core * kCoreStride + index * 0x10u;
+        const int32_t pitch = std::min<int32_t>(reg(params + 4u), kMaxPitch);
+        if (voice.phase == kPhaseOff && pitch == 0)
+            return true;
+        if (!regularVoice(voice))
+            return false;
+        if (voice.phase != kPhaseOff)
+        {
+            std::array<int32_t, kMaxFrames> envelope;
+            (void)runEnvelope(voice, reg(params + 6u), reg(params + 8u), envelope.data(), frames);
+        }
+        bool written = false;
+        walkBlocks(ram.data(), voice, ended, stepsAfter(voice.counter, pitch, frames), false, [&](uint32_t block) { written = written || reverbWrites(block); },
+                   [](uint32_t, uint32_t, uint32_t) {});
+        return !written;
+    }
+
+    // Whether a core's reverb may write the flags of the block at `block` (its first word, all that runAhead reads of it).
+    bool SndEngine::reverbWrites(uint32_t block) const
+    {
+        for (uint32_t core = 0u; core < kCores; ++core)
+        {
+            const uint32_t base = core * kCoreStride;
+            const uint32_t esa = ((static_cast<uint32_t>(reg(base + 0x2E0u)) & 0xFu) << 16u) | reg(base + 0x2E2u);
+            const uint32_t end = ((static_cast<uint32_t>(reg(base + 0x33Cu)) & 0xFu) << 16u) | 0xFFFFu;
+            if ((reg(base + 0x19Au) & 0x80u) != 0u && block >= esa && block <= end)
+                return true;
+        }
+        return false;
+    }
+
+    // Rendering changes four kinds of registers: a voice's envelope, its loop start and next address, a core's end flags.
+    bool SndEngine::readAhead(uint32_t offset, size_t frames, uint16_t &value) const
+    {
+        offset &= 0x7FEu;
+        const uint32_t core = offset / kCoreStride;
+        const uint32_t local = offset % kCoreStride;
+        const bool ofCore = offset < kSharedBase;
+        const bool envelope = ofCore && local < kVoiceParamsEnd && ((local & 0xFu) >> 1u) == kParamEnvelope && (local >> 4u) < kVoices;
+        const bool address = ofCore && local >= kVoiceAddressBase && local < kVoiceAddressEnd;
+        const bool ends = ofCore && (local == kEndFlags0 || local == kEndFlags1);
+        if (!envelope && !address && !ends)
+        {
+            value = read(offset);
+            return true;
+        }
+        if (frames > kMaxFrames)
+            return false;
+        Voice voice;
+        if (ends)
+        {
+            uint32_t flags = endx[core];
+            for (uint32_t index = 0u; index < kVoices; ++index)
+            {
+                bool ended = false;
+                if (!runAhead(core, index, frames, voice, ended))
+                    return false;
+                flags |= (ended ? 1u : 0u) << index;
+            }
+            value = static_cast<uint16_t>(local == kEndFlags0 ? flags : flags >> 16);
+            return true;
+        }
+        bool ended = false;
+        if (!runAhead(core, envelope ? local >> 4u : (local - kVoiceAddressBase) / kVoiceAddressStride, frames, voice, ended))
+            return false;
+        value = envelope ? static_cast<uint16_t>(std::max(voice.envelope, 0) >> 16) : voiceAddress(voice, (local - kVoiceAddressBase) % kVoiceAddressStride);
+        return true;
+    }
+
+    // renderVoice and the voice's part of mixCore: its samples into the core's dry and wet sums.
+    void SndEngine::mixVoiceFast(uint32_t core, uint32_t index, const CoreMix &m, size_t frames)
+    {
+        Voice &voice = voices[core][index];
+        const uint32_t params = core * kCoreStride + index * 0x10u;
+        const int32_t pitch = std::min<int32_t>(reg(params + 4u), kMaxPitch);
+        if (voice.phase == kPhaseOff && pitch == 0)
+            return;
+        const bool audible = m.audible[index];
+        FastBuffers &f = m_fast;
+        int32_t *const out = f.sample.data();
+        size_t sounding = 0u; // the frames before the voice went off
+        if (!regularVoice(voice))
+        {
+            renderVoice(core, index, out, frames, audible);
+            sounding = frames;
+        }
+        else
+        {
+            const int32_t start = voice.counter;
+            const uint32_t steps = stepsAfter(start, pitch, frames);
+            voice.counter = start + pitch * static_cast<int32_t>(frames) - static_cast<int32_t>(steps) * kPitchStep;
+            uint32_t done = 0u;
+            if (voice.phase != kPhaseOff)
+            {
+                sounding = runEnvelope(voice, reg(params + 6u), reg(params + 8u), f.envelope.data(), frames);
+                SndWideHistory &window = wide[core][index];
+                int16_t *const source = f.source.data();
+                std::memcpy(source, window.window(), 16u * sizeof(int16_t));
+                const uint32_t wanted = stepsAfter(start, pitch, sounding);
+                const uint8_t phase = voice.phase; // stepBlocks turns the voice off where its sample ends
+                voice.phase = kPhaseAttack;
+                done = stepBlocks(core, index, wanted, source + 16u);
+                if (voice.phase == kPhaseOff) // in the frame of the last step
+                    while (sounding != 0u && stepsAfter(start, pitch, sounding) >= done)
+                        --sounding;
+                else
+                    voice.phase = phase;
+                if (done != 0u)
+                {
+                    Decoder &decoder = decoders[core][index];
+                    auto &history = interpolation[core][index];
+                    const int16_t *const last = source + 16u + done - 1u;
+                    decoder.previous = done > 1u ? last[-1] : decoder.current;
+                    decoder.current = last[0];
+                    const uint32_t kept = done < 4u ? 4u - done : 0u;
+                    for (uint32_t k = 0u; k < kept; ++k)
+                        history[k] = history[k + done];
+                    for (uint32_t k = kept; k < 4u; ++k)
+                        history[k] = last[static_cast<ptrdiff_t>(k) - 3];
+                    window.pos = (window.pos + done) % SndWideHistory::kTaps;
+                    for (uint32_t k = 0u; k < SndWideHistory::kTaps; ++k)
+                    {
+                        const uint32_t at = (window.pos + k) % SndWideHistory::kTaps;
+                        window.ring[at] = window.ring[at + SndWideHistory::kTaps] = source[done + k];
+                    }
+                }
+                if (audible)
+                {
+                    const SincBank16 &bank = sincBank16();
+                    const uint32_t bucket = pitch <= 0x1000 ? 0u : std::min<uint32_t>((static_cast<uint32_t>(pitch) - 0x1000u + 0x3FFu) >> 10u, kSincBuckets - 1u);
+                    const int16_t *const rows = bank.weights.data() + size_t{bucket} * kSincRows * 16u;
+                    const uint32_t shift = bank.shift;
+                    const int32_t half = 1 << (shift - 1u);
+                    int32_t at = start + kPitchStep - 1;
+                    for (size_t i = 0u; i < sounding; ++i)
+                    {
+                        at += pitch;
+                        const int32_t position = (at & (kPitchStep - 1)) + 1; // counter + one step, 1..4096
+                        const int32_t pcm = (sincDot16(rows + static_cast<size_t>(position >> 4) * 16u, source + (at >> 12), position & 15) + half) >> shift;
+                        out[i] = scale16(std::clamp(pcm, -kSndHdVoiceBound, kSndHdVoiceBound), f.envelope[i] >> 16);
+                    }
+                }
+            }
+            if (done < steps)
+                stepBlocks(core, index, steps - done, nullptr);
+        }
+        if (!audible || sounding == 0u)
+            return;
+        // audio-vol-1214, as in mixCore.
+        namespace vol = ps2x::audio_volume;
+        const int32_t g = voice.startA >= vol::kMusicBankStart && voice.startA < vol::kMusicBankEnd ? vol::gain(vol::Music) : vol::gain(vol::Effects);
+        if (g != vol::kUnity)
+            for (size_t i = 0u; i < sounding; ++i)
+                out[i] = vol::scale(out[i], g);
+        const uint32_t bit = 1u << index;
+        const auto add = [&](std::array<int32_t, kMaxFrames> &sum, int32_t gain)
+        {
+            for (size_t i = 0u; i < sounding; ++i)
+                sum[i] += scale16(out[i], gain);
+        };
+        if ((m.leftMask & bit) && m.volLeft[index] != 0)
+            add(f.dry[0], m.volLeft[index]);
+        if ((m.rightMask & bit) && m.volRight[index] != 0)
+            add(f.dry[1], m.volRight[index]);
+        if ((m.leftWetMask & bit) && m.volLeft[index] != 0)
+            add(f.wet[0], m.volLeft[index]);
+        if ((m.rightWetMask & bit) && m.volRight[index] != 0)
+            add(f.wet[1], m.volRight[index]);
+    }
+
+    // reverbFrame for a block: m_fast.wet (saturated) in, m_fast.echo out.
+    void SndEngine::reverbBlock(uint32_t core, size_t frames)
+    {
+        constexpr uint32_t kHistMask = 63u;
+        constexpr uint32_t kBefore = 32u; // samples kept of either parity
+        Reverb &rv = reverb[core];
+        FastBuffers &f = m_fast;
+        const uint64_t first = rv.frame;
+        const uint32_t parity = static_cast<uint32_t>(first & 1u);
+        // Frame first - 64 + 2k (+ 1 for the other parity) of the histories, oldest first.
+        for (uint32_t ch = 0u; ch < 2u; ++ch)
+            for (uint32_t k = 0u; k < kBefore; ++k)
+            {
+                const uint32_t at = static_cast<uint32_t>(first) - 64u + 2u * k;
+                f.odd[ch][k] = rv.in[ch][(at + (parity ^ 1u)) & kHistMask];
+                f.even[ch][k] = rv.in[ch][(at + parity) & kHistMask];
+                f.step[ch][k] = rv.out[ch][(at + (parity ^ 1u)) & kHistMask];
+            }
+        const uint32_t base = core * kCoreStride;
+        auto pair = [&](uint32_t offset) -> uint32_t
+        { return ((static_cast<uint32_t>(reg(base + offset)) & 0xFu) << 16u) | reg(base + offset + 2u); };
+        const uint32_t esa = pair(0x2E0u);
+        const uint32_t end = ((static_cast<uint32_t>(reg(base + 0x33Cu)) & 0xFu) << 16u) | 0xFFFFu;
+        const bool area = esa <= end;
+        const uint32_t size = area ? end - esa + 1u : 1u;
+        const bool write = (reg(base + 0x19Au) & 0x80u) != 0u;
+        const uint32_t shared = kSharedBase + core * 0x28u;
+        auto vol = [&](uint32_t offset) -> int32_t { return static_cast<int16_t>(reg(shared + offset)); };
+        const int32_t vIIR = vol(0x14u), vC1 = vol(0x16u), vC2 = vol(0x18u), vC3 = vol(0x1Au), vC4 = vol(0x1Cu);
+        const int32_t vWALL = vol(0x1Eu), vAPF1 = vol(0x20u), vAPF2 = vol(0x22u);
+        const std::array<int32_t, 2> vIN = {vol(0x24u), vol(0x26u)};
+        // Each address as its distance from the work position, 0..size - 1.
+        auto wrap = [&](int64_t offset) -> uint32_t
+        {
+            const int64_t a = offset % static_cast<int64_t>(size);
+            return static_cast<uint32_t>(a < 0 ? a + size : a);
+        };
+        auto areg = [&](uint32_t index) -> int64_t { return static_cast<int64_t>(pair(0x2E4u + 4u * index)); };
+        struct Taps
+        {
+            uint32_t same, sameBefore, sameSource, diff, diffBefore, diffSource, comb1, comb2, comb3, comb4, apf1, apf1Back, apf2, apf2Back;
+        };
+        std::array<Taps, 2> taps{};
+        for (uint32_t ch = 0u; ch < 2u; ++ch)
+            taps[ch] = {wrap(areg(2u + ch)), wrap(areg(2u + ch) - 1), wrap(areg(8u + ch)), wrap(areg(10u + ch)), wrap(areg(10u + ch) - 1),
+                        wrap(areg(ch ? 16u : 17u)), wrap(areg(4u + ch)), wrap(areg(6u + ch)), wrap(areg(12u + ch)), wrap(areg(14u + ch)),
+                        wrap(areg(18u + ch)), wrap(areg(18u + ch) - areg(0u)), wrap(areg(20u + ch)), wrap(areg(20u + ch) - areg(1u))};
+        uint16_t *const memory = ram.data();
+        uint32_t rel = 0u;
+        auto cell = [&](uint32_t offset) -> uint16_t &
+        {
+            const uint32_t a = rel + offset;
+            return memory[esa + (a >= size ? a - size : a)];
+        };
+        auto rd = [&](uint32_t offset) -> int32_t { return static_cast<int16_t>(cell(offset)); };
+        auto wr = [&](uint32_t offset, int32_t value) { cell(offset) = static_cast<uint16_t>(saturate(value)); };
+        // A step is an odd frame. One pass each for the way in, the steps and the way out: a filter that read its 20
+        // samples right behind the write of the last one would wait for that write every time.
+        const size_t oddAt = parity != 0u ? 0u : 1u, evenAt = 1u - oddAt;
+        const size_t steps = (frames + 1u - oddAt) / 2u;
+        std::array<std::array<int32_t, kMaxFrames / 2u + 1u>, 2> &in = f.reverbIn;
+        for (uint32_t ch = 0u; ch < 2u; ++ch)
+        {
+            const int32_t *const wet = f.wet[ch].data();
+            int16_t *const odd = f.odd[ch].data() + kBefore;
+            int16_t *const even = f.even[ch].data() + kBefore;
+            for (size_t i = 0u; i < frames; ++i)
+                rv.in[ch][(first + i) & kHistMask] = static_cast<int16_t>(wet[i]);
+            for (size_t k = 0u; oddAt + 2u * k < frames; ++k)
+                odd[k] = static_cast<int16_t>(wet[oddAt + 2u * k]);
+            for (size_t k = 0u; evenAt + 2u * k < frames; ++k)
+                even[k] = static_cast<int16_t>(wet[evenAt + 2u * k]);
+            const int16_t *const centre = even + oddAt - 10; // 19 frames before the step
+            for (size_t k = 0u; k < steps; ++k)
+                in[ch][k] = saturate((halfBand(odd + k - 19) + 0x4000 * centre[k]) >> 15);
+        }
+        for (size_t k = 0u; k < steps; ++k)
+        {
+            std::array<int32_t, 2> step{};
+            if (area)
+            {
+                if (rv.current < esa || rv.current > end)
+                    rv.current = esa;
+                rel = rv.current - esa;
+                if (write)
+                    for (uint32_t ch = 0u; ch < 2u; ++ch)
+                    {
+                        const Taps &t = taps[ch];
+                        const int32_t input = scale16(vIN[ch], in[ch][k]);
+                        int32_t before = rd(t.sameBefore);
+                        int32_t v = saturate(input + scale16(rd(t.sameSource), vWALL) - before);
+                        wr(t.same, scale16(v, vIIR) + before);
+                        before = rd(t.diffBefore);
+                        v = saturate(input + scale16(rd(t.diffSource), vWALL) - before);
+                        wr(t.diff, scale16(v, vIIR) + before);
+                    }
+                for (uint32_t ch = 0u; ch < 2u; ++ch)
+                {
+                    const Taps &t = taps[ch];
+                    int32_t o = saturate(scale16(vC1, rd(t.comb1)) + scale16(vC2, rd(t.comb2)) + scale16(vC3, rd(t.comb3)) + scale16(vC4, rd(t.comb4)));
+                    int32_t a = rd(t.apf1Back);
+                    o = saturate(o - scale16(vAPF1, a));
+                    if (write)
+                        wr(t.apf1, o);
+                    o = saturate(scale16(o, vAPF1) + a);
+                    a = rd(t.apf2Back);
+                    o = saturate(o - scale16(vAPF2, a));
+                    if (write)
+                        wr(t.apf2, o);
+                    step[ch] = saturate(scale16(o, vAPF2) + a);
+                }
+                rv.current = rv.current + 1u > end ? esa : rv.current + 1u;
+            }
+            f.step[0][kBefore + k] = static_cast<int16_t>(step[0]);
+            f.step[1][kBefore + k] = static_cast<int16_t>(step[1]);
+        }
+        for (uint32_t ch = 0u; ch < 2u; ++ch)
+        {
+            const int16_t *const step = f.step[ch].data() + kBefore;
+            int32_t *const echo = f.echo[ch].data();
+            for (size_t k = 0u; k < steps; ++k)
+            {
+                rv.out[ch][(first + oddAt + 2u * k) & kHistMask] = step[k];
+                echo[oddAt + 2u * k] = saturate(halfBand(step + k - 19) >> 14);
+            }
+            for (size_t k = 0u; evenAt + 2u * k < frames; ++k)
+            {
+                rv.out[ch][(first + evenAt + 2u * k) & kHistMask] = 0;
+                echo[evenAt + 2u * k] = step[static_cast<ptrdiff_t>(k + evenAt) - 10]; // 19 frames ago
+            }
+        }
+        rv.frame = first + frames;
+    }
+
+    // Whether a core's reverb writes where the other core's reverb works: then the two must take turns frame by frame.
+    bool SndEngine::reverbAreasMeet() const
+    {
+        std::array<uint32_t, kCores> esa{}, end{};
+        bool writes = false;
+        for (uint32_t core = 0u; core < kCores; ++core)
+        {
+            const uint32_t base = core * kCoreStride;
+            esa[core] = ((static_cast<uint32_t>(reg(base + 0x2E0u)) & 0xFu) << 16u) | reg(base + 0x2E2u);
+            end[core] = ((static_cast<uint32_t>(reg(base + 0x33Cu)) & 0xFu) << 16u) | 0xFFFFu;
+            if (esa[core] > end[core])
+                return false; // no work area
+            writes = writes || (reg(base + 0x19Au) & 0x80u) != 0u;
+        }
+        return writes && esa[0] <= end[1] && esa[1] <= end[0];
+    }
+
+    // One block. False (nothing done) where the plain loops are needed: another interpolation, no headroom, or reverb work
+    // areas that meet (a voice reading one is ruled out by the caller).
+    bool SndEngine::renderFast(int16_t *output, size_t frames, const std::array<CoreMix, kCores> &mix, bool quiet)
+    {
+        if (interp != SndInterp::Sinc16 || !m_headroom || !reverbEnabled() || !sincBank16().usable || reverbAreasMeet())
+            return false;
+        FastBuffers &f = m_fast;
+        namespace vol = ps2x::audio_volume;
+        // The sound data input of both cores first: nothing in the mix can change it.
+        std::array<std::array<std::array<int32_t, kMaxFrames>, 2>, kCores> &input = m_fastInput;
+        for (size_t i = 0u; i < frames; ++i)
+            for (uint32_t core = 0u; core < kCores; ++core)
+            {
+                const std::array<int32_t, 2> v = admaSample(core);
+                input[core][0][i] = v[0];
+                input[core][1][i] = v[1];
+            }
+        const int32_t musicGain = vol::gain(vol::Music);
+        if (vol::g_criDriver.load(std::memory_order_relaxed) && musicGain != vol::kUnity)
+            for (auto &side : input[0])
+                for (size_t i = 0u; i < frames; ++i)
+                    side[i] = vol::scale(side[i], musicGain);
+        for (uint32_t core = 0u; core < kCores; ++core)
+        {
+            const CoreMix &m = mix[core];
+            for (uint32_t ch = 0u; ch < 2u; ++ch)
+            {
+                std::fill_n(f.dry[ch].data(), frames, 0);
+                std::fill_n(f.wet[ch].data(), frames, 0);
+            }
+            for (uint32_t voice = 0u; voice < kVoices; ++voice)
+                mixVoiceFast(core, voice, m, frames);
+            for (uint32_t ch = 0u; ch < 2u; ++ch)
+            {
+                int32_t *const dry = f.dry[ch].data();
+                int32_t *const wet = f.wet[ch].data();
+                const int32_t *const data = input[core][ch].data();
+                const int32_t *const other = f.out[ch].data(); // core 0's output
+                const int32_t voiceDry = (m.mixer & (0x800u >> ch)) ? -1 : 0, voiceWet = (m.mixer & (0x200u >> ch)) ? -1 : 0;
+                const int32_t dataDry = (m.mixer & (0x80u >> ch)) ? -1 : 0, dataWet = (m.mixer & (0x20u >> ch)) ? -1 : 0;
+                const int32_t otherDry = core != 0u && (m.mixer & (0x08u >> ch)) ? -1 : 0, otherWet = core != 0u && (m.mixer & (0x02u >> ch)) ? -1 : 0;
+                const int32_t dataVol = m.admaVol[ch], otherVol = m.extVol[ch];
+                for (size_t i = 0u; i < frames; ++i)
+                {
+                    const int32_t d = scale16(data[i], dataVol);
+                    const int32_t o = scaleWide(other[i], otherVol);
+                    dry[i] = (dry[i] & voiceDry) + (d & dataDry) + (o & otherDry);
+                    wet[i] = saturate((saturate(wet[i]) & voiceWet) + (d & dataWet) + (o & otherWet));
+                }
+            }
+            reverbBlock(core, frames);
+            for (uint32_t ch = 0u; ch < 2u; ++ch)
+            {
+                const int32_t *const dry = f.dry[ch].data();
+                const int32_t *const echo = f.echo[ch].data();
+                int32_t *const out = f.out[ch].data();
+                const int32_t echoVol = m.reverbVol[ch], master = m.enabled ? m.master[ch] : 0;
+                for (size_t i = 0u; i < frames; ++i)
+                    out[i] = scaleWide(dry[i] + scale16(echo[i], echoVol), master);
+            }
+        }
+        if (quiet)
+            std::fill_n(output, frames * 2u, int16_t{0});
+        else
+            m_limiter.processBlock(f.out[0].data(), f.out[1].data(), output, frames);
+        return true;
+    }
+
+    void SndEngine::render(int16_t *output, size_t frames, bool quiet)
     {
         frames = std::min(frames, kMaxFrames);
         if (frames == 0u)
@@ -1230,10 +1926,13 @@ namespace ps2x::iop::detail
         std::array<CoreMix, kCores> mix{};
         prepareMix(mix);
         publishAdmaGain(mix);
-        const bool quiet = g_quietMix.load(std::memory_order_relaxed);
+        gainStale = false;
         if (quiet) // the voices still step (what the sound driver reads), without their samples
             for (auto &m : mix)
                 m.audible.fill(false);
+        const bool readsReverb = voicesReadReverbArea(frames);
+        if (fastMix && !readsReverb && renderFast(output, frames, mix, quiet))
+            return;
         auto put = [this, quiet](int16_t *dst, const std::array<int32_t, 2> &v)
         {
             if (quiet)
@@ -1251,7 +1950,7 @@ namespace ps2x::iop::detail
             dst[0] = static_cast<int16_t>(v[0]);
             dst[1] = static_cast<int16_t>(v[1]);
         };
-        if (voicesReadReverbArea(frames))
+        if (readsReverb)
         {
             for (size_t frame = 0u; frame < frames; ++frame)
             {

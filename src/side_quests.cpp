@@ -896,6 +896,12 @@ std::vector<Entry> list(View view)
     return out;
 }
 
+bool walking()
+{
+    Sample a, b;
+    return g.installed && take(g.ram, a) && take(g.ram, b) && a == b && a.control;
+}
+
 bool inGame() { return g.installed && g.haveCommitted && g.committed.facts.p != 0u; }
 
 Cost cost() { return g.cost; }

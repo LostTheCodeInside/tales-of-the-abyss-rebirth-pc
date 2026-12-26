@@ -17,4 +17,6 @@ namespace toa::cheats
 // No key and no variable: nothing is loaded and the game runs unchanged. Limits and the file guard: cheats_list.h.
 using Section = std::map<std::string, std::string>;
 void install(PS2Runtime &runtime, const Section *section, const std::filesystem::path &dataDir);
+// After install: one of them is on in this run (the achievements count nothing then).
+[[nodiscard]] bool anyOn();
 }

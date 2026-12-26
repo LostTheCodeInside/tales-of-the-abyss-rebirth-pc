@@ -1,4 +1,5 @@
 #include "npc_unstick.h"
+#include "whole_call.h"
 
 #include "field60.h"
 #include "field60_rules.h"
@@ -24,7 +25,7 @@ namespace
     // oCNpc fields (the mover's reads): position, walk target, move mode (1 = walk to the target), busy (the script
     // waits on it), distance kind (bit 6: 3D, else x/z)
     constexpr uint32_t kPos = 0x18u, kTarget = 0x6D4u, kMode = 0x6CEu, kBusy = 0x6CDu, kKind = 0x780u;
-    constexpr uint32_t kSpeed = 0x6C0u; // the walk's step per tick (half at 60 ticks)
+    constexpr uint32_t kSpeed = 0x6C0u; // the walk's step per tick (field60.h walkSpeeds30: of a 30-rate tick, else half at 60 ticks)
     constexpr float kNear = 6.0f, kFar = 32.0f, kStep = 0.05f;
     constexpr int kStillCalls = 30; // ~1 s at 30 ticks
     constexpr int kSlots = 16;
@@ -100,7 +101,7 @@ namespace
                 free = &s;
         }
         // near = one 30-tick step (the game's own last step puts the NPC on the target from there)
-        const float full = loadf(rdram, obj + kSpeed) * (field60::at60() ? 2.0f : 1.0f);
+        const float full = loadf(rdram, obj + kSpeed) * (field60::at60() && !field60::walkSpeeds30() ? 2.0f : 1.0f);
         const float near = std::max(kNear, full < kFar ? full : kFar);
         if (!(d >= 1.0f) || !std::isfinite(d))
         {
@@ -159,6 +160,12 @@ namespace
         return blocked;
     }
 
+    struct SpeedKeep
+    {
+        uint32_t obj;
+        float speed, whole;
+    };
+    Whole<SpeedKeep> g_call;
     void mover(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == kMover)
@@ -177,9 +184,25 @@ namespace
         // never does) it runs on the spot, at the end (Sheridan, map 395) it stops short of the target and is pushed back.
         // The scene then waits for ever. So a blocked half step is added to the next one (= one 30-tick step), and from one
         // full step away the rest is walked in one tick, as at 30.
-        const uint32_t obj = ctx->pc == kMover ? GPR_U32(ctx, 4) : 0u;
+        const auto part = [&]
+        {
+            g_call.run(
+                g_orig, rdram, ctx, runtime, [&](const SpeedKeep &k) { storef(rdram, k.obj + kSpeed, k.whole); },
+                [&](const SpeedKeep &k)
+                {
+                    if (loadf(rdram, k.obj + kSpeed) == k.whole) // a value the arrival code wrote stays
+                        storef(rdram, k.obj + kSpeed, k.speed);
+                    else
+                        g_call.open = false;
+                });
+        };
+        if (ctx->pc != kMover) // the rest of a call that stopped
+            return part();
+        g_call.open = false;
+        const uint32_t obj = GPR_U32(ctx, 4);
         const bool walks = obj != 0u && inRam(obj, kKind + 1u) && rdram[obj + kMode] != 0u && field60::at60() && field60::sceneOn();
-        const float speed = walks ? loadf(rdram, obj + kSpeed) : 0.0f;
+        const bool stored30 = field60::walkSpeeds30();
+        const float speed = walks ? loadf(rdram, obj + kSpeed) * (stored30 ? 0.5f : 1.0f) : 0.0f; // of this tick
         if (!(speed > 0.0f && speed <= kFar))
         {
             g_orig(rdram, ctx, runtime);
@@ -194,17 +217,23 @@ namespace
             return;
         }
         const float whole = lands ? d : 2.0f * speed;
-        storef(rdram, obj + kSpeed, whole);
-        g_orig(rdram, ctx, runtime);
-        if (loadf(rdram, obj + kSpeed) == whole) // a value the arrival code wrote stays
-            storef(rdram, obj + kSpeed, speed);
+        if (stored30)
+        {
+            field60::wholeStep(obj); // the game's own step is min(stored speed, distance left): both cases
+            g_orig(rdram, ctx, runtime);
+        }
+        else
+        {
+            g_call.begin(ctx, {obj, speed, whole});
+            part();
+        }
         if (g_wholes++ < 8u)
             std::fprintf(stderr, "[npc-unstick] obj %08x map %u story %u: whole step %.1f at 60 (%s, half step %.1f, %.1f to go)\n", obj,
                          load32(rdram, kCurrentMap), story(rdram), whole, blocked ? "the last one was blocked" : "arrives", speed, d);
     }
 }
 
-void install(PS2Runtime &)
+void install(PS2Runtime &runtime)
 {
     const char *value = std::getenv("TOA_NPC_UNSTICK");
     if (value && std::strcmp(value, "0") == 0)
@@ -218,6 +247,6 @@ void install(PS2Runtime &)
         return;
     }
     g_orig = *slot;
-    *slot = &mover;
+    bindEntries(runtime, kMover, &mover);
 }
 }
