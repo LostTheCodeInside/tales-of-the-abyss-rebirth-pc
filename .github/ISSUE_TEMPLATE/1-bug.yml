@@ -1,0 +1,50 @@
+name: Something is broken
+description: A crash, a wrong picture or sound, a freeze, a slow place.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens?
+      description: Where in the game, and what you did right before.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: At the top of the Tools page in the launcher.
+      placeholder: "0.8.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: System
+      options:
+        - Windows
+        - Linux
+        - Steam Deck
+        - macOS
+    validations:
+      required: true
+  - type: dropdown
+    id: disc
+    attributes:
+      label: Disc
+      options:
+        - USA
+        - Japan
+        - Undubbed, translated or modded
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card and processor
+      placeholder: "GTX 1650, Ryzen 5 3600"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log and screenshots
+      description: Drag `logs/last_run.log` from the game's folder in here, plus a screenshot or a short clip.

@@ -1,0 +1,11 @@
+name: I have an idea
+description: Something you miss in the game or in the launcher.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: One idea per issue, please. If another game or port does it well, name it.
+    validations:
+      required: true
