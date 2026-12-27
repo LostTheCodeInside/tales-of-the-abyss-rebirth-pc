@@ -100,15 +100,11 @@ it has two themes of its own, The Abyss and Yulia's Score.
 2. Run the launcher and choose your disc image.
 3. Press **Play**.
 
-**Windows 10 or 11:** `...-win.zip`, launcher `toa_launcher.exe`. Needs a Vulkan graphics card and the WebView2 Runtime
-(part of Windows 11). If it says "Windows protected your PC", choose **More info → Run anyway**: the programs are not
-code-signed.
-
-**Linux, x86-64 (experimental):** `...-linux-x86_64.tar.gz`, launcher `toa_launcher`. Needs glibc 2.35 or newer (Ubuntu
-22.04, Debian 12, Fedora 36 or later), Vulkan drivers and WebKitGTK ([packages](docs/PLAYING.md#linux-experimental)).
-
-**macOS 14.4 or later:** `...-mac-arm64.zip`, launcher `Tales of the Abyss.app`. Needs Apple Silicon (M1 or later). It is
-not notarized: run `xattr -dr com.apple.quarantine <folder>` once in Terminal before the first start.
+| System | Download | Launcher | Needs | First start |
+|:---:|---|---|---|---|
+| <img src="docs/images/tile-windows.svg" width="36" alt=""><br>**Windows**<br>10 or 11 | `...-win.zip` | `toa_launcher.exe` | A Vulkan graphics card and the WebView2 Runtime (part of Windows 11) | If it says "Windows protected your PC", choose **More info → Run anyway**: the programs are not code-signed |
+| <img src="docs/images/tile-linux.svg" width="36" alt=""><br>**Linux**<br>x86-64, experimental | `...-linux-x86_64.tar.gz` | `toa_launcher` | glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 or later), Vulkan drivers and WebKitGTK | Install the [packages](docs/PLAYING.md#linux-experimental) it needs |
+| <img src="docs/images/tile-macos.svg" width="36" alt=""><br>**macOS**<br>14.4 or later | `...-mac-arm64.zip` | `Tales of the Abyss.app` | Apple Silicon (M1 or later) | It is not notarized: run `xattr -dr com.apple.quarantine <folder>` once in Terminal |
 
 AI textures, PCSX2's GS renderer and updates from the launcher are only on Windows.
 
@@ -117,24 +113,44 @@ AI textures, PCSX2's GS renderer and updates from the launcher are only on Windo
 
 ## Questions
 
-**Is this an emulator?**  
+<details>
+<summary><b>Is this an emulator?</b></summary>
+
 No. The game's program was translated to native code ahead of time and runs directly on your PC. For the picture you
 can pick the port's own Vulkan renderer or, on Windows, PCSX2's GS renderer.
 
-**Which disc do I need?**  
+</details>
+
+<details>
+<summary><b>Which disc do I need?</b></summary>
+
 The USA release, SLUS-21386. An undubbed image made from the USA disc works too. You can also use
 the Japanese release, SLPS-25586 (experimental). Other releases are not supported.
 
-**Is my PC fast enough?**  
+</details>
+
+<details>
+<summary><b>Is my PC fast enough?</b></summary>
+
 As a guide, a GTX 1650 at 3x resolution holds 60 FPS most of the time, even in heavy towns such as Engeve. A place that
 is too heavy for your PC goes back to 30 FPS instead of running in slow motion.
 
-**Does it run on Steam Deck?**  
+</details>
+
+<details>
+<summary><b>Does it run on Steam Deck?</b></summary>
+
 Add `toa.exe` to your Steam library and start it under Proton. On its first start it sets itself up from your disc
 image without the launcher ([details](docs/PLAYING.md#launcher)).
 
-**Where are my saves, and can I bring some from PCSX2?**  
+</details>
+
+<details>
+<summary><b>Where are my saves, and can I bring some from PCSX2?</b></summary>
+
 They are next to the game, in `savedata`. Saves > Import PCSX2 saves in the launcher brings yours in and replaces nothing.
+
+</details>
 
 ## Building
 
