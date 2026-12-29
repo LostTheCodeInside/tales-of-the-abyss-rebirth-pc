@@ -129,6 +129,8 @@ namespace toa_region_jp
         {0x0018A918u, 0x00198C38u}, // same tools/gen_local.py
         {0x0018B440u, 0x00199760u}, // reloc tools/gen_local.py
         {0x0018BAF0u, 0x00199E10u}, // same tools/gen_local.py
+        {0x00167428u, 0x00175748u}, // window sky: atomic render callback
+        {0x00209F70u, 0x00218290u}, // return from the field's sorted draw
         {0x0018F768u, 0x0019DA88u}, // reloc tools/gen_local.py
         {0x0018F830u, 0x0019DB50u}, // same tools/gen_local.py
         {0x0018F930u, 0x0019DC50u}, // order src/widescreen.h
@@ -158,6 +160,8 @@ namespace toa_region_jp
         {0x001BC650u, 0x001CA970u}, // reloc src/widescreen.h
         {0x001BC910u, 0x001CAC30u}, // reloc src/widescreen.h
         {0x001BCBE0u, 0x001CAF00u}, // reloc src/widescreen.h
+        {0x001A78FCu, 0x001B5C1Cu}, // map src/wide_rooms.h (return address in sub_001A75B8, same code)
+        {0x001BCE98u, 0x001CB1B8u}, // map src/wide_rooms.h (camera constants, same code)
         {0x001DACD0u, 0x001E8FF0u}, // reloc tools/gen_local.py
         {0x001E0668u, 0x001EE988u}, // reloc src/fast_load.cpp
         {0x001E0958u, 0x001EEC78u}, // order src/fast_load.cpp
@@ -439,6 +443,7 @@ namespace toa_region_jp
         {0x005D0BD0u, 0x005D2B50u}, // pair2 src/field60.cpp
         {0x005D54B4u, 0x005D7594u}, // pair1 src/overlays.cpp
         {0x005D65BCu, 0x005D86FCu}, // pair15 src/fast_load.cpp
+        {0x005D6570u, 0x005D86B0u}, // gp src/wide_rooms.h (TEST_1 value, in sub_001A75B8)
         {0x005D66ECu, 0x005D8A20u}, // pair src/cutscene_skip.cpp (movie skip byte, addr_pairs gp)
         {0x005D68CCu, 0x005D77A4u}, // pair4 wm_music.cpp main BGM ADX id
         {0x005D7B70u, 0x005D9D38u}, // achievements.cpp, item table object (its word is read by the same functions)
@@ -449,6 +454,9 @@ namespace toa_region_jp
         {0x005D7990u, 0x005D9B58u}, // pair1325 src/widescreen.h
         {0x005D79ACu, 0x005D9B74u}, // pair36 src/widescreen.h
         {0x005D79B0u, 0x005D9B78u}, // pair49 src/widescreen.h
+        {0x005D79E0u, 0x005D9BA8u}, // pair16 src/wide_rooms.h
+        {0x005D79E4u, 0x005D9BACu}, // pair20 src/wide_rooms.h
+        {0x005D79FCu, 0x005D9BC4u}, // pair22 src/wide_rooms.h
         {0x005D7AE0u, 0x005D9CA8u}, // pair17 src/fast_load.cpp
         {0x005D7B00u, 0x005D9CC8u}, // pair src/field60.cpp (camera follow: got there, eye)
         {0x005D7B04u, 0x005D9CCCu}, // pair src/field60.cpp (camera follow: got there, aim)
@@ -467,6 +475,7 @@ namespace toa_region_jp
         {0x005D8078u, 0x005D9980u}, // pair src/cutscene_skip.cpp (pad table pointer, addr_pairs gp)
         {0x005D9008u, 0x005DB140u}, // pair4927 src/field60.cpp
         {0x005E5400u, 0x005E7D10u}, // title menu and Grade Shop
+        {0x005E5880u, 0x005E8190u}, // heat haze, src/widescreen.h
         {0x005E8C28u, 0x005EB538u}, // pair682 src/widescreen.h
         {0x005F4FC0u, 0x005F78C0u}, // pair38 wm_music.cpp script variable table pointer
         {0x005FDFC8u, 0x00634E88u}, // pair1 runtime/ps2xRuntime/src/lib/ps2_save_state.cpp
@@ -530,6 +539,8 @@ namespace toa_region_jp
         {0x0033D550u, 0x002BF5A0u}, // dialogue log
         {0x002D87E0u, 0x00373590u}, // dialogue log
         {0x005D5020u, 0x005D6A50u}, // dialogue log
+        {0x005D5080u, 0x005D6AB0u}, // achievements page
+        {0x005D50E0u, 0x005D6B10u}, // achievements page
         {0x002CDF00u, 0x00368CC0u}, // dialogue log
         {0x002CE020u, 0x00368DE0u}, // dialogue log
         {0x002CE0A0u, 0x00368E60u}, // dialogue log
@@ -563,6 +574,7 @@ namespace toa_region_jp
         {0x0031BAE0u, 0x003B87F0u}, // dialogue log, windows of the map
         {0x0031B0C0u, 0x003B7DD0u}, // skit replay and Extras page
         {0x00317A10u, 0x003B4A70u}, // idle skits (skit_fix)
+        {0x002B0600u, 0x0034B230u}, // the staff roll's step (endroll_text)
         {0x0037FDE0u, 0x003021D0u}, // Config > Sound (sound_menu)
         {0x003801B0u, 0x003025A0u}, // Config > Sound (sound_menu)
         {0x0037F9A0u, 0x00301D90u}, // Config > Sound (sound_menu)
@@ -668,6 +680,13 @@ namespace toa_region_jp
         {0x0067E650u, 0x00680ED0u}, // Chaos in a fight (battle_difficulty)
         {0x0065DCD4u, 0x00660564u}, // Chaos in a fight (battle_difficulty)
         {0x00690530u, 0x00692DE0u}, // Chaos in a fight (battle_difficulty)
+        {0x00663030u, 0x00665920u}, // the allies' decisions (party_ai)
+        {0x00661760u, 0x00664000u}, // the allies' decisions (party_ai)
+        {0x00662B30u, 0x00665420u}, // the allies' decisions (party_ai)
+        {0x0065A960u, 0x0065D1C0u}, // the allies' decisions (party_ai)
+        {0x00662EA8u, 0x00665798u}, // the allies' decisions (party_ai)
+        {0x005D7BA4u, 0x005D9D6Cu}, // the allies' decisions (party_ai)
+        {0x005D7B70u, 0x005D9D38u}, // the allies' decisions (party_ai)
         {0x003A75E0u, 0x003290B0u}, // Chaos in a fight (battle_difficulty)
         {0x00694F58u, 0x00697878u}, // Chaos in a fight (battle_difficulty)
         {0x00100270u, 0x00100270u}, // src/ee_native.cpp
@@ -819,6 +838,7 @@ namespace toa_region_jp
 #define sub_001BC650_0x1bc650 sub_001CA970_0x1ca970
 #define sub_001BC910_0x1bc910 sub_001CAC30_0x1cac30
 #define sub_001BCBE0_0x1bcbe0 sub_001CAF00_0x1caf00
+#define sub_001BCE98_0x1bce98 sub_001CB1B8_0x1cb1b8
 #define sub_001E0958_0x1e0958 sub_001EEC78_0x1eec78
 #define sub_00215910_0x215910 sub_00223C60_0x223c60
 #define sub_00217380_0x217380 sub_002256D0_0x2256d0
@@ -872,6 +892,7 @@ namespace toa_region_jp
 #define sub_00340E90_0x340e90 sub_002C3290_0x2c3290
 #define sub_0031B0C0_0x31b0c0 sub_003B7DD0_0x3b7dd0
 #define sub_00317A10_0x317a10 sub_003B4A70_0x3b4a70
+#define sub_002B0600_0x2b0600 sub_0034B230_0x34b230
 #define sub_0037FDE0_0x37fde0 sub_003021D0_0x3021d0
 #define sub_003801B0_0x3801b0 sub_003025A0_0x3025a0
 #define sub_0037F9A0_0x37f9a0 sub_00301D90_0x301d90

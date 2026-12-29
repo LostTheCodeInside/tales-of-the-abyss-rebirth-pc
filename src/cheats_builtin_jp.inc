@@ -37,6 +37,11 @@ patch=1,EE,206D3014,extended,00007FFE
 patch=1,EE,406D2000,extended,000700D4
 patch=1,EE,00000079,extended,00000000
 
+[Items/Item limit 99]
+// id: item-limit-99
+// note: Carry up to 99 of each item. A save made with it keeps the limit.
+patch=1,EE,006D1CBE,extended,00000063
+
 [Items/All FS Chambers]
 // id: items-fs-chambers
 // note: 98 of each.

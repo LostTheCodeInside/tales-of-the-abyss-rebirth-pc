@@ -15,6 +15,7 @@
 
 #include "ps2_host_gamepads.h"
 #include "ps2_host_ui.h"
+#include "runtime/ps2_fast_forward.h"
 
 #include <SDL3/SDL.h>
 
@@ -334,7 +335,8 @@ namespace
             }
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 // As GLFW: every held key and button is released once (no stuck key after Alt+Tab). Keys posted to
-                // the unfocused window later (the test tools' F-keys) still arrive; only hold-FF checks the focus.
+                // the unfocused window later (the test tools' F-keys) still arrive; fast-forward checks the focus.
+                ps2x::ff::cancelToggle();
                 for (auto &key : g_keyDown)
                     key.store(0u, std::memory_order_relaxed);
                 for (auto &button : g_mouseDown)

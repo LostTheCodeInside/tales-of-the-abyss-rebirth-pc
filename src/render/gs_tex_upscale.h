@@ -162,6 +162,8 @@ namespace toa::render
         void take(std::vector<TexUpscaleResult> &out);
         // PS2X_NATIVE_AF_COPY with anisotropic filtering: results carry their mip levels (made on the worker).
         void setLevels(bool on) { m_levels.store(on, std::memory_order_relaxed); }
+        // sharpentry-1226 (kTexEntryWorkers): two more threads take jobs while this is on (made when it first is).
+        void setBurst(bool on);
         // Until the queue is empty and the worker idle (PS2X_NATIVE_TEX_UPSCALE_SYNC).
         void waitIdle();
         TexUpscaleStats stats();
@@ -214,7 +216,7 @@ namespace toa::render
             bool done = false, ok = false;
         };
 
-        void run();
+        void run(bool helper = false);
         void runAi();
         void serveUrgent(std::unique_lock<std::mutex> &lock);
         bool netScale(const uint32_t *texels, uint32_t width, uint32_t height, std::vector<uint32_t> &x4, bool urgent);
@@ -256,7 +258,10 @@ namespace toa::render
         std::condition_variable m_wake, m_idle;
         std::deque<TexUpscaleJob> m_jobs;
         size_t m_jobBytes = 0;
-        bool m_busy = false, m_stop = false;
+        uint32_t m_busy = 0; // workers with a job
+        bool m_stop = false, m_burst = false;
+        std::condition_variable m_helpWake; // the helpers' own: a notify of m_wake always reaches the worker
+        uint64_t m_helped = 0;
         std::atomic<bool> m_levels{false};
         void addLevels(TexUpscaleResult &r) const;
 
@@ -313,6 +318,7 @@ namespace toa::render
         size_t m_msNext = 0;
         float m_msMax = 0;
         static constexpr size_t kMsKept = 4096u;
+        std::vector<std::thread> m_helpers;
         std::thread m_thread; // last: started when the rest is set up
     };
 }

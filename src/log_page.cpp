@@ -240,8 +240,6 @@ namespace
     constexpr uint32_t kLines = 4u, kLights = kLines + kMostRows, kNames = 1u, kTexts0 = kNames + kMostRows;
     // Our strings on the game's heap.
     constexpr uint32_t kNameBytes = 0x20u, kTextBytes = 0x70u, kRowBytes = kNameBytes + kTextBytes;
-    constexpr uint32_t kSpriteTo = TOA_A(0x349840u), kSpriteBig = TOA_A(0x368580u), kSpriteAt = TOA_A(0x33F300u), kSpriteTurn = TOA_A(0x33F170u);
-    constexpr uint32_t kPlainReset = TOA_A(0x349260u);
 #ifdef TOA_REGION_JP
     constexpr bool kSjis = true;
 #else
@@ -279,19 +277,23 @@ namespace
         return kFull;
 #endif
     }
-    float width(const std::string &s, uint32_t fontWidth)
-    {
-        float w = 0.0f;
-        for (size_t i = 0u; i < s.size(); i += letterSize(s, i, kSjis))
-            w += letterWidth(static_cast<uint8_t>(s[i]), i + 1u < s.size() ? static_cast<uint8_t>(s[i + 1u]) : uint8_t{0u}) *
-                 static_cast<float>(fontWidth) / 23.0f + (kSjis ? 1.0f : 0.0f);
-        return w;
-    }
+}
+size_t letterBytes(const std::string &s, size_t i) { return letterSize(s, i, kSjis); }
+float width(const std::string &s, uint32_t fontWidth)
+{
+    float w = 0.0f;
+    for (size_t i = 0u; i < s.size(); i += letterSize(s, i, kSjis))
+        w += letterWidth(static_cast<uint8_t>(s[i]), i + 1u < s.size() ? static_cast<uint8_t>(s[i + 1u]) : uint8_t{0u}) *
+             static_cast<float>(fontWidth) / 23.0f + (kSjis ? 1.0f : 0.0f);
+    return w;
+}
 
+namespace
+{
     uint32_t stringAt(uint32_t row, bool name) // an empty string when the game's heap had no room
     {
         const uint32_t base = get(kBLogText);
-        return base == 0u ? kBlock + kBLogText + 4u : base + row * kRowBytes + (name ? 0u : kNameBytes);
+        return base == 0u ? kBlock + kBEmpty : base + row * kRowBytes + (name ? 0u : kNameBytes);
     }
     void writeString(uint32_t to, const std::string &s, uint32_t bytes)
     {
@@ -363,22 +365,6 @@ namespace
             break;
         }
         return s;
-    }
-    // Always the same number of steps: a run may be made again after a loaded save state, and the log is empty then.
-    void addSprite(Run &run, uint32_t i, float x, float y, float w, float h)
-    {
-        const bool on = w > 0.0f;
-        run.steps.push_back([=] { return on ? call(kSpriteBig, {sprite(kLogWindow, i)}, {w, h}) : Call{}; });
-        run.steps.push_back([=] {
-            const float left = rdF(kLogWindow + 0x48u) - rdF(kLogWindow + 0x40u) / 2.0f, top = rdF(kLogWindow + 0x4Cu) - rdF(kLogWindow + 0x44u) / 2.0f;
-            return on ? call(kSpriteTo, {sprite(kLogWindow, i)}, {left + x, top + y}) : Call{};
-        });
-        run.steps.push_back([=] {
-            const uint32_t s = sprite(kLogWindow, i);
-            return on ? call(kSpriteAt, {s}, {rdF(s + 0x0Cu) - rdF(kLogWindow + 0x48u), rdF(s + 0x10u) - rdF(kLogWindow + 0x4Cu)}) : Call{};
-        });
-        run.steps.push_back([=] { return on ? call(kSpriteTurn, {sprite(kLogWindow, i)}, {0.0f}) : Call{}; });
-        run.steps.push_back([=] { return virtualCall(sprite(kLogWindow, i), on ? 0x18u : 0x1Cu); });
     }
 }
 
@@ -586,16 +572,9 @@ void tables(Table &t, uint32_t &texts)
     t.endTexts();
 }
 void addTitle(Run &run) { addText(run, kLogWindow, 0u, word(kWLog), 14.0f, 3.0f, {0x12u, 0x14u}, kCream, false, 200.0f); }
-// addText for a string of ours: its place is known only once the steps run (the heap gives it in the same run).
 static void addRowText(Run &run, uint32_t i, uint32_t row, bool name, float x, float y, Font font, Colour ink, float most)
 {
-    constexpr size_t kSteps = 4u; // of one addText
-    for (size_t k = 0u; k < kSteps; ++k)
-        run.steps.push_back([=] {
-            Run one;
-            addText(one, kLogWindow, i, stringAt(row, name), x, y, font, ink, false, most);
-            return one.steps.at(k)();
-        });
+    addTextAt(run, kLogWindow, i, [=] { return stringAt(row, name); }, x, y, font, ink, most);
 }
 void addRows(Run &run)
 {
@@ -611,8 +590,8 @@ void addRows(Run &run)
         });
         addRowText(run, kNames + r, r, true, s.nameX, y, l.font, s.nameInk, s.nameMost);
         addRowText(run, kTexts0 + r, r, false, s.textX, y, l.font, s.textInk, s.textMost);
-        addSprite(run, kLines + r, s.lineX, row + static_cast<float>(l.pitch) / 2.0f - 3.0f, s.lineW, 8.0f);
-        addSprite(run, kLights + r, s.lightX, row + 1.0f, s.lightW, static_cast<float>(l.pitch) - 2.0f);
+        addSprite(run, kLogWindow, kLines + r, s.lineX, row + static_cast<float>(l.pitch) / 2.0f - 3.0f, s.lineW, 8.0f);
+        addSprite(run, kLogWindow, kLights + r, s.lightX, row + 1.0f, s.lightW, static_cast<float>(l.pitch) - 2.0f);
     }
     run.steps.push_back([] {
         const Look &now = look();

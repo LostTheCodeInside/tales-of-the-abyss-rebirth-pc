@@ -25,6 +25,7 @@
 #include "native_frame_timing.h"
 #include "thread_cpu.h"
 #include "warp_show_link.h"
+#include "gs_tex_share.h" // sharpentry-1226: paceFrameCost
 #include "ps2_host_backend.h"
 #include "runtime/gs/gs_backend_state.h"
 #include "runtime/gs/gs_frontend.h"
@@ -1350,7 +1351,7 @@ namespace toa::render
             {
                 const double ms = threadCpuMs(m_paceCpuMark, now) - m_paceHoldCpu;
                 if (ms >= 0.0)
-                    m_paceCpuEma = m_paceCpuEma < 0.0 || ms > m_paceCpuEma ? ms : m_paceCpuEma + (ms - m_paceCpuEma) / 16.0;
+                    m_paceCpuEma = toa::render::paceFrameCost(m_paceCpuEma, ms, toa::render::entryBlackNow().load(std::memory_order_relaxed));
                 else
                     m_paceCpuEma = -1.0;
             }

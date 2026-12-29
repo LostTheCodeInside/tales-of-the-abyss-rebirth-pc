@@ -139,6 +139,7 @@ namespace toa::render
         bool exact = false; // ps_exact on R32U targets: the other fields are unused
         bool vu1 = false;   // level B: vs_vu1 pulls a triangle strip's vertices from VU memory (Draw::vu)
         bool own = false;   // exact: the texel is the frame buffer's own pixel (ownPixelSupported), no texture
+        uint8_t shadow = 0; // exact, light-hd-1224 (shadowSupported, gs_shadow.hlsl): 1 a character into the shadow mask, 2 its shadow on the ground
         bool add = false;   // exact: only adds to the colour, no alpha or Z write (GSRenderer::addsOnly); the device may blend it itself (addBlendSupported)
         bool lean = false;  // add: the shader made for most of these draws (Vulkan, PS2X_NATIVE_ADD_LEAN; the device sets it)
         uint8_t cull = 0;   // level B (Vulkan): 0 both sides drawn, 1 only triangles that turn clockwise on the screen, 2 only the others
@@ -148,7 +149,7 @@ namespace toa::render
         {
             const uint32_t vertex = (vu1 ? 1u << 17 : 0u) | static_cast<uint32_t>(cull & 3u) << 19 | (cut ? 1u << 21 : 0u);
             if (exact)
-                return 1u << 16 | vertex | (own ? 1u << 18 : 0u) | (add ? 1u << 22 : 0u) | (lean ? 1u << 23 : 0u);
+                return 1u << 16 | vertex | (own ? 1u << 18 : 0u) | (add ? 1u << 22 : 0u) | (lean ? 1u << 23 : 0u) | static_cast<uint32_t>(shadow) << 24;
             return (blend ? 1u : 0u) | (static_cast<uint32_t>(src) << 1) | (static_cast<uint32_t>(dst) << 4) |
                    (static_cast<uint32_t>(op) << 7) | (static_cast<uint32_t>(colorMask) << 9) |
                    (static_cast<uint32_t>(depthTest) << 13) | (depthWrite ? 1u << 15 : 0u) | vertex;
@@ -387,6 +388,8 @@ namespace toa::render
         // The cells of the picture (32 x 28) the smoothing leaves as they are: text, HUD and menus are there.
         bool fxaaKeepUi = false;
         uint32_t uiCells[28] = {};
+        // PS2X_NATIVE_TITLE_SMOOTH (Vulkan only, gs_smooth.hlsl): the colour steps of the dark title screen smoothed, before the edges.
+        bool smooth = false;
         // PS2X_MOVIE_UPSCALE (anime4k-build-1219, Vulkan only, movie_upscale.h): a movie picture of width/2 x height/2 (its own
         // 1x size) upscaled by Anime4K mode A into the width x height picture; set only after Device::movieUpscaleReady said
         // yes for that size. FXAA is not applied to it.
@@ -676,6 +679,14 @@ namespace toa::render
         virtual bool clearTargetSupported() const { return false; }
         // PipelineKey::own can be drawn (Vulkan, gs_draw.hlsl -D OWN_PIXEL).
         virtual bool ownPixelSupported() const { return false; }
+        // PipelineKey::shadow (gs_shadow.hlsl; Vulkan only). warmShadow: the mask (width x height, R32U), a depth
+        // beside it, the texture it is read as (half the size) and the pipelines, all made now; false: nothing is kept and the device goes on without them.
+        virtual bool shadowSupported() const { return false; }
+        virtual bool warmShadow(uint32_t, uint32_t, std::unique_ptr<Texture> &, std::unique_ptr<Texture> &, std::unique_ptr<Texture> &) { return false; }
+        // Submit chunks, when draws are held back for a moment (the shadows). chunkPoint: what is recorded goes to the GPU now if it has nothing else to do and there is
+        // a little of it (a quarter of a chunk); it asks the GPU every 50 us at most. chunkIdle: the GPU has nothing to do (true too where chunks are off).
+        virtual void chunkPoint() {}
+        virtual bool chunkIdle() { return true; }
         virtual bool addBlendSupported() const { return false; } // PipelineKey::add
         // grow-keep (PS2X_NATIVE_GROW_KEEP, seam-1126): `count` rectangles `areas` (each inside both targets, in their own
         // pixels) of target `from` into the same place of target `to`, pixel for pixel; both exact-mode targets (Format::R32U).

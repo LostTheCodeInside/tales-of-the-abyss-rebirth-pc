@@ -23,8 +23,14 @@ namespace toa::achievements
             uint32_t serial = 0u; // 0: nothing to show; changes with every new card
         };
 
-        void add(std::vector<News> &&news)
+        void add(std::vector<News> &&news, bool quiet = false)
         {
+            if (quiet)
+            {
+                if (waiting())
+                    *this = Cards{}; // discard even a card already on screen
+                return;
+            }
             for (News &n : news)
                 if (!n.rows.empty() && n.earlier)
                     m_earlier += n.rows.size();

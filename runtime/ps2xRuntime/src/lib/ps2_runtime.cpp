@@ -1,4 +1,5 @@
 #include "runtime/ps2_async_vif.h"
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_audio_sink.h"
 #include "runtime/ps2_save_state.h"
@@ -2365,7 +2366,7 @@ void PS2Runtime::reportMissingFunction(uint8_t *rdram,
 
     if (policy == MissingFunctionPolicy::Stop)
     {
-        requestStop();
+        ps2x::stopOnError(*this);
     }
 }
 
@@ -3565,6 +3566,23 @@ void PS2Runtime::requestStop()
     }
 }
 
+namespace
+{
+    std::atomic<bool> g_stoppedOnError{false};
+}
+
+void ps2x::stopOnError(PS2Runtime &runtime)
+{
+    if (!runtime.isStopRequested())
+        g_stoppedOnError.store(true, std::memory_order_relaxed);
+    runtime.requestStop();
+}
+
+bool ps2x::stoppedOnError()
+{
+    return g_stoppedOnError.load(std::memory_order_relaxed);
+}
+
 bool PS2Runtime::isStopRequested() const
 {
     return m_stopRequested.load(std::memory_order_relaxed);
@@ -3853,10 +3871,12 @@ void PS2Runtime::run()
         catch (const std::exception &e)
         {
             std::cerr << "Error during program execution: " << e.what() << std::endl;
+            ps2x::stopOnError(*this);
         }
         catch (...)
         {
             std::cerr << "Error during program execution: unknown exception" << std::endl;
+            ps2x::stopOnError(*this);
         }
         gameThreadFinished.store(true, std::memory_order_release); });
 

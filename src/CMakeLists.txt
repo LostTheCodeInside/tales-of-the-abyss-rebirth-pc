@@ -108,15 +108,18 @@ target_sources(toa PRIVATE battle_end.cpp) # a battle that ends while an enemy l
 target_sources(toa PRIVATE battle_shake.cpp) # the camera shake in battle at half height, on by default
 target_sources(toa PRIVATE battle_subs.cpp) # subtitles for battle voices, on by default; without generated/battle_subs_text.inc nothing is bound
 target_sources(toa PRIVATE npc_unstick.cpp) # GitHub #23: a held scene's NPC stuck short of its walk target
-target_sources(toa PRIVATE achievements.cpp) # achievements, read from the game's own records (achievements.json)
+set_source_files_properties(recomp_launcher.cpp TARGET_DIRECTORY toa PROPERTIES COMPILE_DEFINITIONS "TOA_VERSION=\"${CMAKE_PROJECT_VERSION}\"")
+target_sources(toa PRIVATE achievements.cpp recomp_launcher.cpp) # achievements, read from the game's own records (achievements.json)
 target_sources(toa PRIVATE side_quests.cpp) # side-quest markers (toasts, area notes, the panel's Side quests tab)
 target_sources(toa PRIVATE sq_map_marks.cpp) # their marks on the 2D world map
 target_sources(toa PRIVATE wm_tiles.cpp) # the world map drops ground tiles without waiting
 target_sources(toa PRIVATE skit_player.cpp extras_label.cpp extras_menu.cpp heard_tracks.cpp bgm_player.cpp) # camp menu: Library > Extras (skits to replay, music)
-target_sources(toa PRIVATE text_log.cpp log_page.cpp) # the message windows' last lines (backlog)
+target_sources(toa PRIVATE text_log.cpp log_page.cpp ach_page.cpp) # the message windows' last lines (backlog)
 target_sources(toa PRIVATE skit_fix.cpp) # the skit "Poor Thing" (issue 34)
+target_sources(toa PRIVATE endroll_text.cpp) # a staff roll text without a last line end (issue 49)
 target_sources(toa PRIVATE sound_menu.cpp) # Config > Sound: the Movies row (issue 11)
 target_sources(toa PRIVATE battle_difficulty.cpp) # Config > Battle Difficulty: Chaos
+target_sources(toa PRIVATE party_ai.cpp) # the allies the computer plays, on Unknown and Chaos
 # imstb_truetype.h for the panel raster only: the rest of toa (host_ui.cpp, the debug panel) uses the runtime's imgui.h.
 set_source_files_properties(overlay/panel_raster.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/thirdparty/pcsx2/3rdparty/imgui/include")
 if(APPLE)

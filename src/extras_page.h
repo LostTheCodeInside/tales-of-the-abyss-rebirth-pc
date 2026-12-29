@@ -1,5 +1,5 @@
 #pragma once
-// Internal, for the pages of the camp menu's "Extras" (extras_menu.cpp, log_page.cpp): the game's menu windows, our state in
+// Internal, for the pages of the camp menu's "Extras" (extras_menu.cpp, log_page.cpp, ach_page.cpp): the game's menu windows, our state in
 // guest memory, and the steps a page is drawn with. How it hangs together: see extras_menu.cpp.
 //
 // A Run is made again from guest memory when a call gives way to the scheduler or a save state is loaded: decide what to
@@ -38,6 +38,8 @@ namespace toa::extras_menu::page
     constexpr uint32_t kManager = TOA_A(0x638A00u), kMain = kManager + 0x10u, kPage = kManager + 0x109B0u;
     constexpr uint32_t kPadPtr = TOA_A(0x5D8078u);
     constexpr uint32_t kPlainClass = TOA_A(0x5D4F60u), kPanelClass = TOA_A(0x5D4FC0u), kListClass = TOA_A(0x5D51A0u), kLogClass = TOA_A(0x5D5020u);
+    constexpr uint32_t kAchListClass = TOA_A(0x5D5080u), kAchStampsClass = TOA_A(0x5D50E0u), kPlainReset = TOA_A(0x349260u);
+    constexpr uint32_t kSpriteTo = TOA_A(0x349840u), kSpriteBig = TOA_A(0x368580u), kSpriteAt = TOA_A(0x33F300u), kSpriteTurn = TOA_A(0x33F170u);
 
     // Fields of a window. Virtual functions: +8 reset, +0xC close, +0x18 / +0x1C show / hide (a sprite), +0x24 show.
     constexpr uint32_t kWSprites = 8u, kWTexts = 0x10u, kWHasParent = 0x1Cu, kWParent = 0x20u, kWFlags = 0x38u;
@@ -52,6 +54,7 @@ namespace toa::extras_menu::page
     constexpr uint32_t kSheet = kPage + 0xD0u, kPanel = kPage + 0x170u, kUnused = kPage + 0x4E0u - kShift;
     constexpr uint32_t kList = kPage + 0x8B0u - kShift, kCursor = kPage + 0xA50u - kShift;
     constexpr uint32_t kLogWindow = kPage + 0x230u; // the log's (log_page.cpp): one of the Sound Test's windows the page leaves closed
+    constexpr uint32_t kAchList = kPage + 0x2F0u, kAchStamps = kPage + 0x3B0u; // the achievements' (ach_page.cpp): two more of them
     constexpr uint32_t kSheetFlagLeave = 8u;
 
     // The camp menu's own fields.
@@ -80,16 +83,18 @@ namespace toa::extras_menu::page
         kBParams = 0x50u, kBColours = 0x80u, kBHelp = 0xA0u, kBLine = 0xD0u, kBWords = 0x110u,
         kBTalk = 0x310u /* the log alone, opened over a talk */, kBLogText = 0x314u /* its strings, on the game's heap */,
         kBPlaces = 0x31Cu /* bits: the world map's place windows it took off the screen; the word before stays 0, an empty string */,
+        kBEmpty = 0x318u, kBAch = 0x320u /* 1: the achievements' windows are open too */, kBAchText = 0x324u /* their strings, on the game's heap */,
+        kBAchGroup = 0x328u,
     };
     constexpr uint32_t kLineBytes = 0x40u, kWordBytes = 0x18u;
     // The label (+0x40, +0x44) lives from the first open Library to the camp menu's close, the rest while the page is open.
 
     enum Focus : uint32_t { kTabs = 0u, kEntries = 1u };
-    enum Tab : uint32_t { kSkits = 0u, kMusic = 1u, kLog = 2u, kTabCount = 3u };
+    enum Tab : uint32_t { kSkits = 0u, kMusic = 1u, kLog = 2u, kAch = 3u, kTabCount = 4u }; // the last one only with kBAch
     enum Colour : uint32_t { kCream = 0u, kRed = 1u, kInk = 2u, kSoft = 3u, kDeep = 4u, kColourCount = 5u };
     constexpr uint8_t kColours[kColourCount][4] = {{0x74, 0x6E, 0x5A, 0xFF}, {0x47, 0x15, 0x0E, 0xFF}, {0x2A, 0x1E, 0x14, 0xFF}, {0x40, 0x32, 0x24, 0xFF}, {0x4E, 0x28, 0x09, 0xFF}};
 
-    enum Word : uint32_t { kWExtras, kWSkits, kWMusic, kWWatch, kWPlay, kWStop, kWReturn, kWPage, kIAccept, kICancel, kIPage, kWBlank, kWHidden, kWLog, kWScroll, kIScroll, kWordCount };
+    enum Word : uint32_t { kWExtras, kWSkits, kWMusic, kWWatch, kWPlay, kWStop, kWReturn, kWPage, kIAccept, kICancel, kIPage, kWBlank, kWHidden, kWLog, kWScroll, kIScroll, kWAch, kWCategory, kWCheats1, kWCheats2, kWCheats3, kWordCount };
     constexpr const char *kWords[kWordCount] = {
 #ifdef TOA_REGION_JP
         "\x83\x41\x83\x93\x83\x52\x81\x5B\x83\x8B", "\x83\x58\x83\x4C\x83\x62\x83\x67", "\x89\xB9\x8A\x79", "\x8C\xA9\x82\xE9", "\x8D\xC4\x90\xB6", "\x92\xE2\x8E\x7E",
@@ -103,8 +108,14 @@ namespace toa::extras_menu::page
 #else
         "???", "Log", "Scroll",
 #endif
-        "\x0B\x01"};
-    static_assert(kBWords + kWordCount * kWordBytes <= kBTalk && kBLogText + 8u <= kBPlaces && kBPlaces + 4u <= kBlockSize && kBColours + sizeof kColours <= kBHelp);
+        "\x0B\x01", "Achievements", "Category", "Nothing is earned", "while a cheat or a",
+#ifdef TOA_REGION_JP
+        "multiplier is on\x81\x44"
+#else
+        "multiplier is on."
+#endif
+    };
+    static_assert(kBWords + kWordCount * kWordBytes <= kBTalk && kBLogText + 8u <= kBPlaces && kBPlaces + 4u <= kBAch && kBAchGroup + 4u <= kBlockSize && kBColours + sizeof kColours <= kBHelp);
 
     // The page in the menu's 640 x 480 units (the approved drawing).
     constexpr float kPanelX = 24.0f, kPanelY = 40.0f, kListX = 258.0f, kListY = 40.0f;
@@ -113,7 +124,12 @@ namespace toa::extras_menu::page
     constexpr uint32_t kVisible = 12u;
     constexpr int16_t kRow0 = 27, kRowH = 29;
     constexpr float kRowTextX = 20.0f, kRowTextMax = 314.0f;
-    constexpr uint32_t kTabText = 1u, kLineText = kTabText + kTabCount, kPanelTexts = kLineText + 1u; // 0: the title
+    // The panel's texts: the title, the first three tabs, the line, and with the achievements their tab and the notice. Their parts come
+    // last, so that a page in an older save state still fits.
+    constexpr uint32_t kTabText = 1u, kLineText = 4u, kPanelTexts = 5u, kAchTabText = kPanelTexts, kNoticeText = kAchTabText + 1u, kNoticeTexts = 3u;
+    constexpr uint32_t kTabLights = 0u, kAchTabLight = 15u; // its sprites: lights, tabs, the box; then the fourth tab's
+    constexpr uint32_t tabText(uint32_t t) { return t == kAch ? kAchTabText : kTabText + t; }
+    constexpr uint32_t tabLight(uint32_t t) { return t == kAch ? kAchTabLight : kTabLights + t; }
     constexpr uint32_t kBandText = kVisible, kListTexts = kVisible + 1u, kHelpTexts = 8u;
     constexpr uint32_t kMessageFrames = 150u;
 
@@ -197,15 +213,44 @@ namespace toa::extras_menu::page
         run.steps.push_back([=] { return rd8(string) == 0u ? Call{} : call(kTextColour, {text(window, i), colour(ink)}); });
     }
 
+    // addText for a string whose place is known only once the steps run (the heap gives it in the same run).
+    inline void addTextAt(Run &run, uint32_t window, uint32_t i, std::function<uint32_t()> string, float x, float y, Font font, Colour ink, float most)
+    {
+        constexpr size_t kSteps = 4u; // of one addText
+        for (size_t k = 0u; k < kSteps; ++k)
+            run.steps.push_back([=] {
+                Run one;
+                addText(one, window, i, string(), x, y, font, ink, false, most);
+                return one.steps.at(k)();
+            });
+    }
+    // Sprite i of a window at x, y in this size; width 0: not shown. Always the same number of steps: a run may be made again after a
+    // loaded save state, and what is shown may be gone then.
+    inline void addSprite(Run &run, uint32_t window, uint32_t i, float x, float y, float w, float h)
+    {
+        const bool on = w > 0.0f;
+        run.steps.push_back([=] { return on ? call(kSpriteBig, {sprite(window, i)}, {w, h}) : Call{}; });
+        run.steps.push_back([=] {
+            const float left = rdF(window + 0x48u) - rdF(window + 0x40u) / 2.0f, top = rdF(window + 0x4Cu) - rdF(window + 0x44u) / 2.0f;
+            return on ? call(kSpriteTo, {sprite(window, i)}, {left + x, top + y}) : Call{};
+        });
+        run.steps.push_back([=] {
+            const uint32_t s = sprite(window, i);
+            return on ? call(kSpriteAt, {s}, {rdF(s + 0x0Cu) - rdF(window + 0x48u), rdF(s + 0x10u) - rdF(window + 0x4Cu)}) : Call{};
+        });
+        run.steps.push_back([=] { return on ? call(kSpriteTurn, {sprite(window, i)}, {0.0f}) : Call{}; });
+        run.steps.push_back([=] { return virtualCall(sprite(window, i), on ? 0x18u : 0x1Cu); });
+    }
+
     // --- the tables of a window's opening -----------------------------------------------------------------------------
     struct Table
     {
         uint32_t at;
         void sprite(int16_t picture, int16_t u, int16_t v, int16_t w, int16_t h, float x, float y, int16_t layer, uint8_t flip,
-                    std::array<uint8_t, 4> rgba = {0x80, 0x80, 0x80, 0xFF}, bool middle = false)
+                    std::array<uint8_t, 4> rgba = {0x80, 0x80, 0x80, 0xFF}, bool middle = false, int16_t colours = 0 /* which of the picture's */)
         {
             uint8_t b[0x20] = {};
-            const int16_t head[6] = {picture, 0, u, v, w, h};
+            const int16_t head[6] = {picture, static_cast<int16_t>(colours * 16), u, v, w, h};
             std::memcpy(b, head, 12u);
             std::memcpy(b + 0x0C, &x, 4u);
             std::memcpy(b + 0x10, &y, 4u);

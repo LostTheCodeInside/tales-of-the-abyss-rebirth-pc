@@ -150,3 +150,8 @@ src/ee_native.cpp GPFFFFAB28 as GPFFFFAB20
 src/ee_native.cpp GPFFFFAB2C as GPFFFFAB20
 src/achievements.cpp 01FFFFFF 32 MB RAM mask
 src/achievements.cpp 00100000 lowest address of a program, the same in both releases
+src/render/gs_hd_font.cpp 00FFFFFF colour mask
+src/render/gs_hd_font.cpp 00FF0000 bit mask
+src/render/gs_hd_font.h 00FF0000 bit mask of a cell number
+src/render/gs_hd_font_data.inc 00C0D4DC colour of the status icons' tile
+src/render/gs_hd_font_data.inc 002A4151 colour of the status icons' edge

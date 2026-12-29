@@ -13,6 +13,7 @@
 #include "../l2_switch.h"
 #include "../title_menu.h"
 #include "../achievements_card.h"
+#include "../recomp_launcher.h"
 #include "../side_quests.h"
 #include "../sq_map_marks.h"
 #include "../render/live_knobs.h"
@@ -147,7 +148,7 @@ namespace toa::overlay
             // drawing
             bool dirty = true;
             uint32_t drawnW = 0, drawnH = 0;
-            Clock::time_point noticeDrawnAt{}; // the notice card's first non-empty picture ({} = none yet, or the last one empty)
+            Clock::time_point noticeDrawnAt{}; // the first non-empty picture of the notice or the panel ({} = none yet, or the last one empty)
             // play-hang-1221 (native): render::panelShownCount() at the card's first non-empty submit (~0: none yet);
             // the card counts as seen once a Shown present carried the panel after it, not at the submit itself.
             uint64_t noticeShownBase = ~uint64_t(0);
@@ -1349,6 +1350,8 @@ namespace toa::overlay
             loadBinds();
             g.dirty = true;
             g.drawnW = g.drawnH = 0;
+            g.noticeDrawnAt = {};
+            g.noticeShownBase = ~uint64_t(0);
             g.sawArea = false;
             g.openedAt = Clock::now();
             g.representAt = {};
@@ -1482,22 +1485,22 @@ namespace toa::overlay
                 g.drawnH = h;
                 g.dirty = false;
                 g.representAt = {};
-                if (g.notice && !any)
+                if (!any)
                 {
                     g.noticeDrawnAt = {};
                     g.noticeShownBase = ~uint64_t(0);
                 }
-                else if (g.notice && g.noticeDrawnAt == Clock::time_point{})
+                else if (g.noticeDrawnAt == Clock::time_point{})
                 {
                     if (g.pcsx2)
-                        g.noticeDrawnAt = now; // PCSX2 GS: as before (its panel has no present count)
+                        g.noticeDrawnAt = g.notice || hb::held() ? now : Clock::time_point{}; // PCSX2 GS: its panel has no present count
                     else if (g.noticeShownBase == ~uint64_t(0))
                         g.noticeShownBase = render::panelShownCount();
                 }
             }
             // play-hang-1221 (native): seen = a present that carried the panel came back Shown after the first submit. A card whose
             // presents never show (at 60 with the texture network, the game held) stays unseen, so the 10 s give-up below can fire.
-            if (g.notice && !g.pcsx2 && g.noticeDrawnAt == Clock::time_point{} && g.noticeShownBase != ~uint64_t(0) &&
+            if (!g.pcsx2 && g.noticeDrawnAt == Clock::time_point{} && g.noticeShownBase != ~uint64_t(0) &&
                 render::panelShownCount() > g.noticeShownBase)
                 g.noticeDrawnAt = now;
             if (hb::held() && now >= g.representAt)
@@ -1645,7 +1648,7 @@ namespace toa::overlay
             side_quests::Message msg = quests ? side_quests::message() : side_quests::Message{};
             const Clock::time_point now = Clock::now();
             const double seconds = std::min(0.25, std::chrono::duration<double>(now - std::exchange(g.earnedAt, now)).count());
-            g.earned.add(achievements::takeNews());
+            g.earned.add(achievements::takeNews(), recomp::quiet());
             bool seal = false;
             if (g.earned.waiting())
             {
@@ -1830,6 +1833,10 @@ namespace toa::overlay
                     closePanel();
                     return result; // closed: the runtime keeps the pads blocked until every key is let go
                 }
+                // Issue 49: no picture of the panel has reached the screen yet (a frozen game never brings one). The player cannot see
+                // the rows, so a press changes nothing (right on the first row used to save FrameRate=120).
+                if (g.noticeDrawnAt == Clock::time_point{})
+                    return finishTick(result, now);
                 bool changed = false;
                 // the focus runs -1 (the tab strip) .. the tab's last row; the Side quests tab: the Show, Story and List rows and
                 // the list's entries (the list scrolls with the focus)

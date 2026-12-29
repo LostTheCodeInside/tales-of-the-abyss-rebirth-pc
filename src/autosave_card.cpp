@@ -1,5 +1,6 @@
 #include "autosave_card.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "runtime/ps2_save_state.h"
 #include "ps2_runtime_macros.h"
@@ -1197,7 +1198,7 @@ namespace
         if (rd32(GPR_U32(ctx, 29)) != kFrameMagic)
         {
             std::fprintf(stderr, "[autosave-card] resume without a frame (sp 0x%08X): the game cannot go on\n", GPR_U32(ctx, 29));
-            runtime->requestStop();
+            ps2x::stopOnError(*runtime);
             return;
         }
         finishCall(rdram, ctx, runtime);

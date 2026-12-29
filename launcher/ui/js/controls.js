@@ -1,11 +1,20 @@
 // The Controls page: player 1's bindings (toa.ini [Pad1]) for the keyboard and the first gamepad. A binding changes
 // by pressing the key or the gamepad control; the pad map lights up what is held, to check the bindings live.
-import { state, readIni } from './app.js';
+import { state, readIni, setSetting } from './app.js';
 import { call } from './bridge.js';
 import { h, icon, clear, snackbar, dialog, paragraphs } from './ui.js';
+import { row as settingRow, overrideNote } from './settings.js';
 import {
-  ACTIONS, RESERVED, keyFromCode, keyLabel, padElements, firstPad, padFamily, padLabel, parseBinding, formatBinding,
+  ACTIONS, RESERVED, keyFromCode, keyLabel, padElements, firstPad, padFamily, padLabel, parseBinding, formatBinding, bindingOwner,
 } from './input.js';
+
+// These go through saveSettings, never savePad: a partial [Pad1] would unbind the other controls.
+const FF = { key: 'FastForward', label: 'Fast-forward' };
+const FF_MODE = 'Input.FastForwardMode';
+const FF_KEY = 'Input.FastForwardKey';
+const FF_PAD = 'Input.FastForwardPad';
+const FF_DEFAULTS = { [FF_MODE]: 'hold', [FF_KEY]: 'Backspace', [FF_PAD]: '' };
+const ROWS = [FF, ...ACTIONS];
 
 let bindings = null; // action key -> parseBinding()
 let version = 0; // goes up with every change of the bindings, here or in the game
@@ -36,19 +45,20 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-async function save(previous, message) {
+async function save(previous, message, fastForward = null) {
   const pad = Object.fromEntries(ACTIONS.map(({ key }) => [key, formatBinding(bindings[key])]));
   const mine = ++version;
   try {
     await call('savePad', { pad });
     state.pad = pad;
+    const restore = fastForward && version === mine ? setFastForward(fastForward) : null;
     if (message) {
       snackbar(message, previous ? {
         label: 'Undo',
         run: () => {
           if (version !== mine) return; // changed since: these are not the last ones any more
           bindings = previous;
-          save(null, 'Undone');
+          save(null, 'Undone', restore);
           render();
         },
       } : null);
@@ -61,7 +71,27 @@ async function save(previous, message) {
 }
 
 function actionOf(key) {
-  return ACTIONS.find((action) => action.key === key);
+  return ROWS.find((action) => action.key === key);
+}
+
+function setFastForward(values) {
+  const previous = {};
+  for (const [key, value] of Object.entries(values)) {
+    previous[key] = state.settings[key] ?? FF_DEFAULTS[key];
+    setSetting(key, value);
+  }
+  return previous;
+}
+
+function changeFastForward(values) {
+  const previous = setFastForward(values);
+  const mine = ++version;
+  snackbar('Fast-forward updated', { label: 'Undo', run: () => {
+    if (version !== mine) return;
+    setFastForward(previous);
+    render();
+  } });
+  render();
 }
 
 function sameElement(a, b) {
@@ -70,6 +100,8 @@ function sameElement(a, b) {
 
 // Puts a key or a gamepad control on an action; another action that had it loses it (one control, one action).
 function assign(actionKey, device, value) {
+  if (actionKey === FF.key)
+    return changeFastForward(device === 'pad' ? { [FF_PAD]: `SDL-0/${value}` } : { [FF_KEY]: value });
   const previous = clone(bindings);
   const list = device === 'pad' ? 'pad' : 'keys';
   const moved = [];
@@ -86,12 +118,15 @@ function assign(actionKey, device, value) {
 }
 
 function clearBinding(actionKey, device) {
+  if (actionKey === FF.key)
+    return changeFastForward(device === 'pad' ? { [FF_PAD]: '' } : { [FF_KEY]: 'None' });
   const previous = clone(bindings);
   bindings[actionKey][device === 'pad' ? 'pad' : 'keys'] = [];
   save(previous, `${actionOf(actionKey).label}: ${device === 'pad' ? 'gamepad' : 'keyboard'} cleared`);
 }
 
 function resetAction(actionKey) {
+  if (actionKey === FF.key) return changeFastForward(FF_DEFAULTS);
   const previous = clone(bindings);
   const fallback = parseBinding(state.init.padDefaults[actionKey]);
   for (const { key } of ACTIONS) {
@@ -107,7 +142,7 @@ async function resetAll() {
   const choice = await dialog({
     title: 'Reset every control?',
     iconName: 'reset',
-    body: paragraphs('All buttons and stick directions go back to the defaults: face buttons on the arrow keys, the left stick on WASD, and the gamepad as on a PS2 pad.'),
+    body: paragraphs('All buttons and stick directions go back to the defaults: face buttons on the arrow keys, the left stick on WASD, and the gamepad as on a PS2 pad. Fast-forward goes back to holding Backspace.'),
     actions: [
       { label: 'Cancel', value: false, autofocus: true },
       { label: 'Reset', value: true, kind: 'filled' },
@@ -116,7 +151,7 @@ async function resetAll() {
   if (!choice) return;
   const previous = clone(bindings);
   bindings = Object.fromEntries(ACTIONS.map(({ key }) => [key, parseBinding(state.init.padDefaults[key])]));
-  save(previous, 'Controls reset to the defaults');
+  save(previous, 'Controls reset to the defaults', FF_DEFAULTS);
 }
 
 // ---- Capture -----------------------------------------------------------------------------------------------
@@ -127,13 +162,20 @@ async function capture(actionKey, device) {
   if (state.running && await readIni(1000)) render(); // the game's F1 panel may have changed a button
   const action = actionOf(actionKey);
   const pad = firstPad();
+  const fast = actionKey === FF.key;
+  const readPad = () => padElements(firstPad(), fast);
   const error = h('div', { class: 'capture__error', role: 'alert' });
+  const taken = (element) => {
+    const owner = fast && bindingOwner(state.pad, element);
+    if (owner) error.textContent = `Already bound to ${owner.label}. Clear it first or choose another.`;
+    return owner;
+  };
   const hint = device === 'pad'
     ? (pad ? `Listening to ${shortName(pad.id)}.` : 'No gamepad seen yet: connect it and press any button on it.')
     : 'Esc, F1 to F6, F8, F9 and F11 belong to the game window.';
   const body = h('div', { class: 'capture' },
     h('div', { class: 'capture__icon' }, icon(device === 'pad' ? 'gamepad' : 'keyboard', 'icon--lg')),
-    h('div', {}, device === 'pad' ? 'Press a button or push a stick' : 'Press a key'),
+    h('div', {}, device === 'pad' ? (fast ? 'Press a gamepad button' : 'Press a button or push a stick') : 'Press a key'),
     h('div', { class: 'capture__hint' }, hint),
     error);
   let cleanup = () => {};
@@ -160,22 +202,22 @@ async function capture(actionKey, device) {
             error.textContent = `${RESERVED[key]}; choose another key.`;
             return;
           }
-          finish({ value: key });
+          if (!taken(`Keyboard/${key}`)) finish({ value: key });
         };
         element.addEventListener('keydown', onKey, true);
         cleanup = () => element.removeEventListener('keydown', onKey, true);
       } else {
-        let baseline = padElements(firstPad());
+        let baseline = readPad();
         let running = true;
         const poll = () => {
           if (!running) return;
-          const held = padElements(firstPad());
+          const held = readPad();
           const fresh = [...held].find((item) => !baseline.has(item));
-          if (fresh) {
+          if (fresh && !taken(`SDL-0/${fresh}`)) {
             finish({ value: fresh });
             return;
           }
-          baseline = new Set([...baseline].filter((item) => held.has(item))); // released: may count again
+          baseline = held;
           requestAnimationFrame(poll);
         };
         requestAnimationFrame(poll);
@@ -206,8 +248,9 @@ function live() {
     renderStatus();
   }
   const held = padElements(pad);
-  for (const { key } of ACTIONS) {
+  for (const { key } of ROWS) {
     const binding = bindings[key];
+    if (!binding) continue;
     const active = binding.keys.some((item) => keysDown.has(item.toLowerCase()))
       || binding.pad.some((item) => held.has(item) || (!/^[+-]/.test(item) && (held.has(`+${item}`) || held.has(`-${item}`))));
     for (const element of section.querySelectorAll(`[data-live="${key}"]`)) element.classList.toggle('is-live', active);
@@ -330,7 +373,7 @@ function bindCell(actionKey, device) {
 }
 
 function table() {
-  const rows = [];
+  const rows = [fastForwardRow()];
   let group = '';
   for (const action of ACTIONS) {
     if (action.group !== group) {
@@ -353,7 +396,7 @@ function table() {
   }
   return h('div', { class: 'card bindings' },
     h('div', { class: 'bindings__head' },
-      h('span', {}, 'PS2 control'),
+      h('span', {}, 'Control'),
       h('span', {}, icon('gamepad', 'icon--sm'), 'Gamepad'),
       h('span', {}, icon('keyboard', 'icon--sm'), 'Keyboard'),
       h('span', {})),
@@ -368,6 +411,50 @@ function renderStatus() {
   clear(element).append(icon('gamepad'),
     h('span', {}, pad ? `${shortName(pad.id)}: press a button to see it light up.`
       : 'No gamepad seen yet: press a button on it. The game uses the first gamepad.'));
+}
+
+// The choice is marked in place: the page is not drawn again, so the scroll place and the focus stay.
+function choices(key, options, current) {
+  const buttons = options.map(([value, label]) => h('button', {
+    class: 'button group__item', type: 'button', role: 'radio', 'aria-checked': String(current === value),
+    onclick: (event) => {
+      for (const button of buttons) button.setAttribute('aria-checked', String(button === event.currentTarget));
+      if (key === FF_MODE) version += 1;
+      setSetting(key, value);
+    },
+  }, icon('check', 'icon--sm'), label));
+  return h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': `label-${key}` }, buttons);
+}
+
+// How far the left stick goes before the game takes it.
+function stickZone() {
+  const key = 'Game.StickZone';
+  return h('div', { class: 'card list stick-zone' },
+    settingRow(key, 'Stick dead zone', 'Small lets characters react to a lighter push of the stick.',
+      choices(key, [['original', 'Original'], ['small', 'Small']], state.settings[key] === 'small' ? 'small' : 'original')));
+}
+
+function fastForwardRow() {
+  const key = state.settings[FF_KEY] || FF_DEFAULTS[FF_KEY];
+  const pad = state.settings[FF_PAD] || '';
+  const mode = state.settings[FF_MODE]?.toLowerCase() === 'toggle' ? 'toggle' : 'hold';
+  const binding = parseBinding(pad);
+  if (key.toLowerCase() !== 'none') binding.keys.push(key);
+  bindings[FF.key] = binding;
+  const cell = (device, setting, element) => {
+    const owner = element && bindingOwner(state.pad, element);
+    return h('div', {}, bindCell(FF.key, device), overrideNote(setting),
+      owner ? h('div', { class: 'override' }, `Used by ${owner.label}. Choose another.`) : null);
+  };
+  return h('div', { class: 'binding binding--choice', id: `bind-${FF.key}`, 'data-live': FF.key },
+    h('div', {},
+      h('div', { class: 'binding__action', id: `label-${FF_MODE}` }, FF.label),
+      choices(FF_MODE, [['hold', 'Hold'], ['toggle', 'Toggle']], mode), overrideNote(FF_MODE)),
+    cell('pad', FF_PAD, pad), cell('keyboard', FF_KEY, `Keyboard/${key}`),
+    h('button', {
+      class: 'icon-button icon-button--small', type: 'button', 'data-action': 'default',
+      'aria-label': 'Default for Fast-forward', title: 'Default', onclick: () => resetAction(FF.key),
+    }, icon('reset')));
 }
 
 // The keys the game window keeps for itself (input.js RESERVED): the player's first, then the ones for testing.
@@ -398,6 +485,7 @@ function render() {
         h('div', { class: 'pad-status', id: 'pad-status', role: 'status' })),
       h('button', { class: 'button button--outlined banner__corner', type: 'button', onclick: resetAll }, icon('reset'), 'Reset all'),
       padMap()),
+    stickZone(),
     table(),
     gameKeys());
   renderStatus();

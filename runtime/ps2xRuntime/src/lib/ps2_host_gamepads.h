@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,8 @@ namespace ps2_host_gamepads
     void setExternalPump(bool external);
     void handleSdlEvent(const SDL_Event &event);
     [[nodiscard]] bool connected(int device);
+    // Zero when absent. SDL can replace a controller in the same slot between samples.
+    [[nodiscard]] uint32_t connectionId(int device);
     [[nodiscard]] bool button(int device, Button button);
     // Sticks -1..1 (down and right positive), triggers 0..1.
     [[nodiscard]] float axis(int device, Axis axis);

@@ -19,6 +19,8 @@
 #include <iterator>
 #include <vector>
 
+#include "gs_tex_world_soft.h"
+
 namespace toa::render
 {
     inline bool worldMapOn()
@@ -46,7 +48,7 @@ namespace toa::render
     {
         const auto it = std::lower_bound(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), contentHash,
                                          [](const WorldMapTexture &t, uint64_t hash) { return t.hash < hash; });
-        return it != std::end(kWorldMapTextures) && it->hash == contentHash && it->width == width && it->height == height;
+        return (it != std::end(kWorldMapTextures) && it->hash == contentHash && it->width == width && it->height == height) || worldSoftTexture(contentHash, width, height);
     }
 
     // `wrap`: the kTexUpscaleWrapU / V bits the copy was made for. kWorldMapRecipe: another number is another copy.

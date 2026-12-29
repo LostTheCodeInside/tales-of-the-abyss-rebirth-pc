@@ -76,8 +76,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
+                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD",
                                           "PS2X_NATIVE_ANISOTROPY", "PS2X_PCSX2_TEXTURES",
                                           "PS2X_PCSX2_TEXTURE_PRECACHE", "PS2X_PCSX2_TEXTURE_DUMP",
                                           "PS2X_NATIVE_TEXTURE_PACK", "PS2X_WIDESCREEN"};
@@ -980,6 +981,9 @@ namespace
         // handling. The launcher's own descriptors are close-on-exec (pipe2, "e" opens, GLib's).
         sigset_t all;
         sigfillset(&all);
+        // The game may outlive this launcher and its log reader.
+        if (!environmentValue("RL_SESSION").empty() && environmentValue("PS2X_RECOMP_LAUNCHER") != "0")
+            sigdelset(&all, SIGPIPE);
         sigset_t none;
         sigemptyset(&none);
         posix_spawnattr_setsigdefault(&attributes, &all);

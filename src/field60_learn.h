@@ -11,7 +11,7 @@
 //
 // File (text, at most kMaxBytes; anything unexpected = ignored and rebuilt from defaults):
 //   toa-field60-learn 4
-//   exe <16 hex>              the exe's identity (size + write time); another exe = start again
+//   exe <16 hex>              the exe's identity (size + write time); another exe = only the maps' costs stay, with kCarryMs on top (carry)
 //   session <n>               sessions that loaded this file
 //   ratio <class> <r> <falls> one line per class
 //   lock <map> <session>      a map kept at 30 (three parked falls, field60_rules.h relock-1217) in that session, at most kMaxLocks
@@ -58,6 +58,10 @@ constexpr double kJoinMax = 30.0; // ms per frame: a larger measure is a stall, 
 constexpr double kJoinWeight = 0.3;
 constexpr size_t kMaxBytes = 65536;
 constexpr double kNeedMax = 50.0, kNeedWeight = 0.3; // entry60
+// gcentry-1226 (PS2X_FIELD_60_LEARN_CARRY): the file of another exe. Every update of the port made each map a first visit again. Now the maps' measured costs stay: the IOP join, the CPU ratio,
+// and the need at 60 with this much on top, so only a map with that much room is entered as a known one (up to 13 ms of 15.5) until this exe has measured it. What was
+// learned from falls (ratios, locks) starts again as before: a new exe may do better.
+constexpr double kCarryMs = 2.5;
 constexpr double kSessionFade = 0.95; // each session: class ratio = 1 + (ratio - 1) x 0.95 (a faster machine relearns)
 constexpr uint32_t kMapForgetSessions = 10; // a map entry not updated for this many sessions is dropped (one probe)
 // l27: one fall-back moves a ratio only part of the way (a single bad moment, e.g. a stall right after a step-up, must
@@ -93,6 +97,7 @@ struct State
         uint32_t session = 0u;
         double cpu = -1.0;   // l27: the map's CPU ratio (60 / 30); < 0 = not measured
         double need = -1.0;  // entry60: EE need (CPU + IOP join) per 60-tick frame over clean windows; < 0 = not known good
+        bool carried = false; // gcentry-1226: `need` is an older exe's (carry); in memory only
     };
     std::map<uint32_t, MapInfo> maps;
 };
@@ -211,8 +216,28 @@ inline bool readFile(const std::filesystem::path &path, std::string &text)
     return true;
 }
 
-// The state for this exe: the file's when it parses and names this exe, else the defaults. `why` says which.
-inline State load(const std::filesystem::path &path, uint64_t exe, std::string &why)
+// What another exe's state leaves for this one: the maps with a measured cost, their stamps and the session count.
+inline State carry(const State &old, uint64_t exe)
+{
+    State s;
+    s.exe = exe;
+    s.session = old.session;
+    for (const auto &[map, m] : old.maps)
+    {
+        State::MapInfo n;
+        n.join = m.join;
+        n.cpu = m.cpu;
+        n.need = m.need > 0.0 ? std::min(m.need + kCarryMs, kNeedMax) : -1.0;
+        n.session = m.session;
+        n.carried = n.need > 0.0;
+        if (n.join >= 0.0 || n.cpu > 0.0 || n.need > 0.0)
+            s.maps[map] = n;
+    }
+    return s;
+}
+
+// The state for this exe: the file's when it parses and names this exe, what carry() leaves of another exe's (keep), else the defaults. `why` says which.
+inline State load(const std::filesystem::path &path, uint64_t exe, std::string &why, bool keep = false)
 {
     State s;
     s.exe = exe;
@@ -224,6 +249,11 @@ inline State load(const std::filesystem::path &path, uint64_t exe, std::string &
         s = State{};
         s.exe = exe;
         why = "file not readable (corrupt, too big or another version): rebuilt";
+    }
+    else if (s.exe != exe && keep)
+    {
+        s = carry(s, exe);
+        why = "another exe: the maps' costs kept as a first guess";
     }
     else if (s.exe != exe)
     {
@@ -381,7 +411,8 @@ inline bool learnNeed(State &s, uint32_t map, double ms)
     const auto had = s.maps.find(map);
     const bool fresh = had == s.maps.end() || had->second.need < 0.0 || had->second.session != s.session;
     State::MapInfo &m = s.maps[map];
-    m.need = m.need < 0.0 ? o : m.need + kNeedWeight * (o - m.need);
+    m.need = m.need < 0.0 || m.carried ? o : m.need + kNeedWeight * (o - m.need); // this exe's own first measure replaces the older one's
+    m.carried = false;
     m.session = s.session;
     capMaps(s);
     return fresh;

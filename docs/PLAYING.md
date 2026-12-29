@@ -29,7 +29,7 @@ Choose a disc image of the Japanese release (SLPS-25586) in the launcher: it sta
 texts and voices are those of your disc. Both discs can share one game folder:
 
 - Saves are separate (`savedata/SLPS-25586/`); a save from one disc does not load on the other.
-- 11 of the built-in cheats work, and so do the multipliers and "No encounters". Your own `.pnach` files must be made for this disc (AA5EC3A3).
+- 12 of the built-in cheats work, and so do the multipliers and "No encounters". Your own `.pnach` files must be made for this disc (AA5EC3A3).
 
 ## Linux (experimental)
 
@@ -71,11 +71,15 @@ unpacked folder.
 
 ## Settings in toa.ini
 
-The second column says where the launcher's Settings page has it. "None": only in toa.ini, by hand.
+The second column says where the launcher has it: a tab of the Settings page, or the Controls page. "None": only in
+toa.ini, by hand.
 
 | Key | Launcher | Values |
 |---|---|---|
 | `[Game] SkipIntro` | Game > Skip intro | `0` (default); `1` skips the publisher logos, and the opening movie when a save exists |
+| `[Input] FastForwardMode` | Controls > Fast-forward | `hold` (default): fast while the key is down; `toggle`: press once for fast, again for normal speed |
+| `[Input] FastForwardKey`, `FastForwardPad` | Controls > Fast-forward | a key (`Backspace` by default, `None` for no key) and one gamepad button, such as `SDL-0/Guide` (none by default) |
+| `[Game] StickZone` | Controls > Stick dead zone | `original` (default); `small`: characters react to a lighter push of the left stick |
 | `[Input] ButtonIcons` | Game > Button icons | `playstation` (default), `auto` (follows the device pressed last), `xbox`, `keyboard` (the bound keys) |
 | `[Audio] Interp`, `[Audio] AdxResample` | none | HD (default): `sinc16` and `sinc`; Original: `gauss` and `off`, the console's own sound sample for sample |
 | `[Audio] MusicVolume`, `EffectsVolume`, `VoiceVolume`, `MovieVolume` | Sound > Music, Sound effects, Voices, Movies | `0` to `100` in steps of 5; `100` (default) is the game's own level, `0` turns that sound off. Mute still turns all sound off. Takes effect the next time the game starts; the sliders in the F1 panel work at once |
@@ -110,7 +114,7 @@ saves, as on a PS2 memory card; what does not fit is listed and left out. Not av
 The launcher's Achievements page shows the 52 achievements and how far you are. They count on both discs and in every save.
 An older save brings what it already holds when you load it. Hidden ones show only as a number until you have met or earned
 them. Nothing is earned while a cheat or a multiplier is on. What you have earned is in `achievements.json` next to
-`toa.ini`; your saves are not changed.
+`toa.ini`; your saves are not changed. In the game, Library > Extras has the same list in its "Achievements" tab.
 
 ## Updating from 0.4.0 or older on Windows
 

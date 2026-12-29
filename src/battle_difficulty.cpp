@@ -3,6 +3,7 @@
 #include "extras_page.h"
 #include "ng_plus.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -43,10 +44,13 @@ namespace
     {
         int num, den;
     };
-    constexpr Step kHp{8, 7};             // 4 times Normal (Japanese disc: 4.57)
-    constexpr Step kAttack{6, 5};         // 4.2 (4.8), physical and fonic
-    constexpr Step kDefence{1, 1};        // 3.5 (4): a hit is attack - defence / 2, so more of it only makes fights endless
-    constexpr Step kTp{1, 1};             // 3.5 (4)
+    // Health, TP, attack and defence (both kinds) are all 5 times Normal on Chaos.
+#ifdef TOA_REGION_JP
+    constexpr Step kFive{5, 4};
+#else
+    constexpr Step kFive{10, 7};
+#endif
+    constexpr Step kHp = kFive, kAttack = kFive, kDefence = kFive, kTp = kFive;
     constexpr Step kPause{1, 2};          // the wait between two attacks
     constexpr uint32_t kChainPoints = 25; // more chance, of 100, for the second attack of those that can have one
     constexpr Step kExp{3, 2};            // the game's levels change neither this nor Gald and items
@@ -384,7 +388,7 @@ namespace
         if (rd(f) != kFrameMagic)
         {
             std::fprintf(stderr, "[difficulty] resume without a frame (sp 0x%08X): the game cannot go on\n", f);
-            runtime->requestStop();
+            ps2x::stopOnError(*runtime);
             return;
         }
         go(rdram, ctx, runtime);

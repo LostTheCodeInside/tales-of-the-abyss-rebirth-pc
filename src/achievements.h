@@ -35,6 +35,21 @@ namespace toa::achievements
     };
     [[nodiscard]] std::vector<News> takeNews();
 
+    // For the page in the camp menu's Extras (ach_page.cpp): a copy of what there is to show, at most half a second old. Any thread.
+    struct Seen
+    {
+        bool earned = false, old = false; // old: came with an earlier save
+        bool met = false;                 // Hidden::UntilMet: its fight has begun once
+        int64_t at = 0;
+        uint32_t have = 0u;               // the most seen of Row::target
+    };
+    struct Page
+    {
+        bool on = false, cheats = false; // cheats: this run earns nothing
+        std::vector<Seen> rows;          // as achievements_table.h
+    };
+    [[nodiscard]] Page seen();
+
     // Reader cost (gates): frames, total and worst time.
     struct Cost
     {

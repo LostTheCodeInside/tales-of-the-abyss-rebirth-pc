@@ -514,7 +514,7 @@ namespace toa::render
         std::vector<std::string> files;
         if (titleOn)
             files.assign(std::begin(kTitleFiles), std::end(kTitleFiles));
-        if (worldOn)
+        if (worldOn || (titleOn && mapCornerOn())) // the land of its small map comes with the title's
             files.push_back(kWorldMapCvm);
         return files;
     }
@@ -523,9 +523,11 @@ namespace toa::render
     {
         static_assert(TexDiskCache::kPinnedPercent + kPrebakeGroundPercent < TexDiskCache::kPinnedOverPercent);
         uint64_t ground = 0;
+        const auto add = [&](const auto &t) { ground += static_cast<uint64_t>(t.width) * t.height * (scale * scale + 1u) * 4u + 64u; }; // a record: 1x + copy + header
         if (worldOn)
-            for (const WorldMapTexture &t : kWorldMapTextures)
-                ground += static_cast<uint64_t>(t.width) * t.height * (scale * scale + 1u) * 4u + 64u; // a record: 1x + copy + header
+            std::for_each(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), add);
+        if (worldOn && worldSoftOn())
+            std::for_each(std::begin(kWorldSoftTextures), std::end(kWorldSoftTextures), add);
         return disk.pinnedCap() + std::min(ground, disk.cap() / 100u * kPrebakeGroundPercent);
     }
 
@@ -867,25 +869,30 @@ namespace toa::render
                         bool scaled = false, stored = false;
                         try
                         {
-                            const EsrganBorder border{kWorldMapDiscWrap};
+                            const uint64_t content = title ? texContentHash(t.texels) : 0u; // hash is the key of its copy
+                            const EsrganBorder border{title ? titleWrap(content, kWorldMapDiscWrap) : kWorldMapDiscWrap};
+                            std::vector<uint32_t> filled;
+                            const bool soft = world && worldSoftFill(t.texels.data(), w, h, filled);
+                            const uint32_t *const seen = soft ? filled.data() : t.texels.data();
                             if (net)
-                                scaled = net->scale4x(t.texels.data(), w, h, x4, between, nullptr, world || title ? &border : nullptr);
+                                scaled = net->scale4x(seen, w, h, x4, between, nullptr, world || title ? &border : nullptr);
                             else
                             {
                                 std::vector<uint32_t> x2;
                                 const uint8_t wrap = world || title ? border.wrap : uint8_t{0};
-                                texUpscale2x(TexUpscaleMode::Xbrz2, t.texels.data(), w, h, wrap, x2);
+                                texUpscale2x(TexUpscaleMode::Xbrz2, seen, w, h, wrap, x2);
                                 texUpscale2x(TexUpscaleMode::Xbrz2, x2.data(), 2u * w, 2u * h, wrap, x4);
                                 between();
                                 scaled = true;
                             }
                             if (scaled)
                             {
-                                const uint64_t content = title ? texContentHash(t.texels) : 0u; // hash is the key of its copy
                                 if (world || title)
-                                    worldMapCopy(x4.data(), t.texels.data(), w, h, border.wrap, S, out, world || (title && !titleLogo(content)));
+                                    worldMapCopy(x4.data(), seen, w, h, border.wrap, S, out, world || (title && titleLibrary(content)));
                                 else
                                     texDownscaleArea(x4.data(), w, h, S, out);
+                                if (soft)
+                                    worldSoftAlpha(t.texels.data(), w, h, S, out);
                                 const std::string tag = prebakeTag(t.cvm);
                                 stored = disk.store(hash, w, h, S, t.texels.data(), out, tier == 1, tag.c_str());
                             }

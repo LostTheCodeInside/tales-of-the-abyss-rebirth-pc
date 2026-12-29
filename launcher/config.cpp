@@ -72,7 +72,7 @@ namespace toa::config
         }
 
         // SDL element names as PCSX2 writes them (ps2_host_input.cpp kSdlButtonNames / kSdlAxisNames).
-        bool knownPadElement(std::string_view name)
+        bool knownPadElement(std::string_view name, bool buttonsOnly)
         {
             static constexpr std::array<std::string_view, 21> buttons{
                 "FaceSouth", "FaceEast", "FaceWest", "FaceNorth", "Back", "Guide", "Start", "LeftStick", "RightStick",
@@ -84,13 +84,15 @@ namespace toa::config
             { return std::any_of(list.begin(), list.end(), [&](std::string_view known) { return lower(known) == lower(name); }); };
             if (in(buttons))
                 return true;
+            if (buttonsOnly)
+                return false;
             if (!name.empty() && (name.front() == '+' || name.front() == '-'))
                 name.remove_prefix(1u);
             return in(axes);
         }
 
         // "<source>/<element>": Keyboard/W, SDL-0/FaceSouth, SDL-1/-LeftY, Pointer-0/LeftButton.
-        bool validElement(std::string_view text)
+        bool validElement(std::string_view text, bool padButtonOnly = false)
         {
             text = trim(text);
             const size_t slash = text.find('/');
@@ -98,15 +100,17 @@ namespace toa::config
                 return false;
             const std::string source = lower(text.substr(0, slash));
             const std::string_view element = text.substr(slash + 1u);
-            if (source == "keyboard")
-                return knownKey(element);
             const auto device = [&](std::string_view prefix)
             {
                 return source.size() == prefix.size() + 1u && std::string_view(source).substr(0, prefix.size()) == prefix &&
                        source.back() >= '0' && source.back() <= '7';
             };
             if (device("sdl-"))
-                return knownPadElement(element);
+                return knownPadElement(element, padButtonOnly);
+            if (padButtonOnly)
+                return false;
+            if (source == "keyboard")
+                return knownKey(element);
             if (device("pointer-"))
                 return element.size() <= 24u && std::all_of(element.begin(), element.end(), [](char ch)
                                                              { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '+' || ch == '-'; });
@@ -180,6 +184,7 @@ namespace toa::config
             {"Game", "NewGamePlusGrade", "10000"}, // Grade the New Game+ shop shows (0-9999999). No row in the page
             {"Game", "ExtraArtes", "0"}, // 1: a second page of artes and shortcuts (toa.exe: PS2X_EXTRA_ARTES; on only when "1")
             {"Game", "L2Switch", "0"}, // L2 + D-pad changes the character in battle (toa.exe: PS2X_L2_SWITCH): 1 previous / next, 2 one direction per character
+            {"Game", "StickZone", "original"}, // original | small: how far the left stick goes before the game takes it (toa.exe: PS2X_STICK_ZONE). Not in [Pad1]: one line there would unbind every button
             {"Game", "Field60", "1"}, // towns, dungeons and the world map at 60 game ticks (toa.exe: PS2X_FIELD_60=2): on by default, only 0 turns it off
             {"Game", "SideQuestMarkers", "missable"}, // off | missable | all: side-quest toasts and the panel's Side quests tab (toa.exe: PS2X_SIDEQUEST_MARKERS; no launcher row)
             {"Game", "StoryMarker", "on"},            // on | off: the star on the world map where the main quest goes on (toa.exe: PS2X_STORY_MARKER; no launcher row)
@@ -216,6 +221,9 @@ namespace toa::config
             {"Audio", "EffectsVolume", "100"},
             {"Audio", "VoiceVolume", "100"},
             {"Audio", "MovieVolume", "100"},
+            {"Input", "FastForwardMode", "hold"},
+            {"Input", "FastForwardKey", "Backspace"},
+            {"Input", "FastForwardPad", ""},
             {"Input", "ButtonIcons", "playstation"}, // button icons: playstation (the game's own) | auto (last device used) | xbox | keyboard
             {"Cheats", "Builtin", ""}, // ids of cheats/builtin.pnach, comma separated (src/cheats.cpp; cheats-1211)
             {"Cheats", "Files", ""}, TOA_CHEATS_JP_KEYS // the player's .pnach files in <data folder>/cheats, ';' separated
@@ -329,6 +337,8 @@ namespace toa::config
             return oneOf(value, {"0", "1"});
         if (section == "Game" && key == "L2Switch")
             return oneOf(value, {"0", "1", "2"});
+        if (section == "Game" && key == "StickZone")
+            return oneOf(value, {"original", "small"});
         if (section == "Game" && key == "SideQuestMarkers")
             return oneOf(value, {"off", "missable", "all"});
         if (section == "Game" && key == "SaveFormat")
@@ -398,6 +408,12 @@ namespace toa::config
             return cheats::validMultiplier(std::string(value));
         if (section == "Cheats" && (key == "NoEncounters" || key == "NoEncountersJP"))
             return oneOf(value, {"0", "1"});
+        if (section == "Input" && key == "FastForwardMode")
+            return oneOf(lower(value), {"hold", "toggle"});
+        if (section == "Input" && key == "FastForwardKey")
+            return value.empty() || lower(value) == "none" || knownKey(value);
+        if (section == "Input" && key == "FastForwardPad")
+            return value.empty() || validElement(value, true);
         if (section == "Input" && key == "ButtonIcons")
             return oneOf(value, {"playstation", "auto", "xbox", "keyboard"});
         if (section == "Launcher")

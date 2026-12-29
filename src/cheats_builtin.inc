@@ -41,6 +41,11 @@ patch=1,EE,206D437C,extended,FFFFFFFF
 patch=1,EE,406D2F80,extended,000700D4
 patch=1,EE,00000079,extended,00000000
 
+[Items/Item limit 99]
+// id: item-limit-99
+// note: Carry up to 99 of each item. A save made with it keeps the limit.
+patch=1,EE,006D2C3E,extended,00000063
+
 [Items/All consumables and herbs]
 // id: items-consumables
 // note: 15 of each.

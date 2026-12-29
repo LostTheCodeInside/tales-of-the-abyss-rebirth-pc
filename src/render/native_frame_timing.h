@@ -177,6 +177,7 @@ namespace toa::render
         std::atomic<uint64_t> untimed{0};     // submissions whose pair could not be read (counted, not added)
         std::atomic<uint64_t> submitCpuNs{0}; // the device's own CPU time in its frame submissions (flush, submit, retire)
         std::atomic<uint64_t> submits{0};     // those submissions
+        std::atomic<bool> wantShadows{false}; // PS2X_NATIVE_SHADOWS: the shadows' guard reads ns: stamps on
         std::atomic<int> state{0};            // 0 no device yet, 1 timestamps on, 2 not supported (no GPU numbers)
         // =5 (R0e): the timed submissions split. flightNs / presentNs: the GPU time of flight submissions and of present submissions
         // (their sum is ns). kindNs / kindSegs: inside flights, the time from one op's first stamp to the next stamp, by
@@ -213,5 +214,12 @@ namespace toa::render
     {
         static NativeGpuTiming t;
         return t;
+    }
+
+    // The field's map now, for the light of the characters' shadows (gs_shadow.h): the game thread writes it once a tick, the GS thread reads it.
+    inline std::atomic<uint32_t> &shadowMapNumber()
+    {
+        static std::atomic<uint32_t> number{0};
+        return number;
     }
 }

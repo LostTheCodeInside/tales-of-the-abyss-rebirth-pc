@@ -33,6 +33,7 @@
 #include "extra_artes.h"
 #include "l2_switch.h"
 #include "mystic_place.h"
+#include "party_ai.h"
 #include "battle_end.h"
 #include "battle_shake.h"
 #include "battle_subs.h"
@@ -49,12 +50,14 @@
 #include "achievements.h"
 #include "sq_map_marks.h"
 #include "skit_fix.h"
+#include "endroll_text.h"
 #include "skit_player.h"
 #include "extras_menu.h"
 #include "bgm_player.h"
 #include "log_page.h"
 #include "text_log.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2_host_backend.h"
 #include "runtime/ps2_display_options.h"
@@ -751,6 +754,7 @@ namespace
             presentSharpDefault();
             if (hdIcons != "0") // HD button icons (btn-hd-1130): on unless toa.ini says NativeHdIcons=0
                 setDefault("PS2X_NATIVE_HD_ICONS", "1");
+            setDefault("PS2X_NATIVE_HD_FONT", "1"); // sharp letters and numbers (gs_hd_font.h): always on, no setting (=0 in the environment: tests)
             setDefault("PS2X_NATIVE_FXAA", "1"); // edge smoothing: always on, no setting (edges-1224; =0 in the environment: tests)
             for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_NATIVE_MASKED_WRITE=1", "PS2X_NATIVE_CLUT_CPU=1",
                                      "PS2X_NATIVE_FAST_UPLOAD=1", "PS2X_NATIVE_PALETTE_CACHE=1", "PS2X_GS_WAKE_BATCH=1",
@@ -784,6 +788,7 @@ namespace
             presentSharpDefault();
             if (hdIcons != "0")
                 setDefault("PS2X_NATIVE_HD_ICONS", "1");
+            setDefault("PS2X_NATIVE_HD_FONT", "1"); // sharp letters and numbers (gs_hd_font.h): always on, no setting (=0 in the environment: tests)
             setDefault("PS2X_NATIVE_FXAA", "1"); // edge smoothing: always on, no setting (edges-1224; =0 in the environment: tests)
             for (const char *knob : {"PS2X_HOST_WINDOW=sdl3", "PS2X_GS_WAKE_BATCH=1", "PS2X_NATIVE_VERTEX_DIRECT=1", "PS2X_NATIVE_VERTEX_SPAN=1",
                                      "PS2X_NATIVE_SWAP_KEEP=1", "PS2X_GS_PACKET_LOCK=1", "PS2X_NATIVE_RT_SCALE=1",
@@ -806,7 +811,9 @@ namespace
         setDefault("PS2X_ADX_RESAMPLE", get("Audio", "AdxResample"));
         setDefault("PS2X_AUDIO_LATENCY_MS", get("Audio", "Latency")); // ms of queued sound (40..300), empty: off
         setDefault("PS2X_AUDIO_LOWLAT", get("Audio", "LowLat")); // 1: small adaptive queue, our own low-latency sound device (empty: off)
-        setDefault("PS2X_FF_KEY", get("Input", "FastForwardKey"));           // hold-to-fast-forward key, default Backspace
+        setDefault("PS2X_FF_KEY", get("Input", "FastForwardKey"));           // default Backspace
+        setDefault("PS2X_FF_MODE", get("Input", "FastForwardMode"));         // hold (default) or toggle
+        setDefault("PS2X_FF_PAD", get("Input", "FastForwardPad"));           // one SDL button, unset by default
         setDefault("TOA_CUTSCENE_SKIP", get("Input", "CutsceneSkip"));       // hold Triangle 2 s to skip; 0 off, empty: on
         // Button icons (btn-icons-1123): playstation (default, the game's own), auto (last device used), xbox, keyboard.
         setDefault("PS2X_BUTTON_ICONS", get("Input", "ButtonIcons"));
@@ -819,6 +826,7 @@ namespace
         setDefault("TOA_NGPLUS_GRADE", get("Game", "NewGamePlusGrade")); // Grade the New Game+ shop shows (empty: 10000)
         setDefault("PS2X_EXTRA_ARTES", get("Game", "ExtraArtes"));  // 1: a second page of artes, L1 in battle (issue 12); empty: off
         setDefault("PS2X_L2_SWITCH", get("Game", "L2Switch"));     // L2 + D-pad changes the character in battle (Moon Selector): 1 left / right = previous / next, 2 one direction each; empty: off
+        setDefault("PS2X_STICK_ZONE", get("Game", "StickZone"));   // original (empty) | small: a lighter push of the left stick is enough; nothing beside a Deadzone or AxisScale of the player's own in [Pad1]
         setDefault("PS2X_SIDEQUEST_MARKERS", get("Game", "SideQuestMarkers")); // off | missable (empty) | all; toa_jp: always off
         setDefault("PS2X_STORY_MARKER", get("Game", "StoryMarker")); // on (empty) | off: the main quest's star on the world map
         // Save format: one file per save (savedata/SLUS-21386, with save-NN.json) is the default since 2026-11-17.
@@ -1347,6 +1355,7 @@ int main(int argc, char *argv[])
         toa::se_bank_ready::install(runtime); // the world map's sound bank wait (finding 022)
         toa::wm_music::install(runtime);      // world map theme, Katsbert ferry .. Akzeriuth (issue 11)
         toa::skit_fix::install(runtime);      // the skit "Poor Thing" can be offered (issue 34)
+        toa::endroll_text::install(runtime);  // the staff roll's text ends with a line end (issue 49)
         {
             const char *renderer = std::getenv("PS2X_GS_RENDERER");
             const std::string_view r = renderer ? renderer : "";
@@ -1380,6 +1389,7 @@ int main(int argc, char *argv[])
         toa::text_log::install(runtime);      // the last lines of the message windows (issue 11)
         toa::title_menu::install(runtime, paths.cdImage); // Continue, New Game+ and Load Game in the title menu
         toa::battle_difficulty::install(runtime); // the difficulty Chaos; after title_menu
+        toa::party_ai::install();             // the computer's allies on Unknown and Chaos; after battle_difficulty
         toa::log_page::install(runtime);      // the log as a menu page, also over a talk or a skit; after title_menu
         toa::skip_intro::install(runtime, paths.mcRoot.parent_path() / "Mcd001.ps2"); // SkipIntro=1
         if (const char *f60 = std::getenv("PS2X_FIELD_60"); f60 && (std::string_view(f60) == "1" || std::string_view(f60) == "2"))
@@ -1411,5 +1421,5 @@ int main(int argc, char *argv[])
         std::cerr << "fatal: " << e.what() << std::endl;
         return 1;
     }
-    return 0;
+    return ps2x::stoppedOnError() ? 1 : 0; // 1: the launcher then says that the game stopped with an error
 }

@@ -3,6 +3,7 @@
 
 #include "gs_memory.h"
 #include "gs_native_frame_rate.h"
+#include "live_knobs.h"
 #include "gs_renderer.h"
 #include "runtime/gs/gs_levelb.h"
 #include "runtime/gs/gs_flip_hold.h"
@@ -318,6 +319,8 @@ namespace toa::render
                 m_renderer->setFastClear(!fastClear || *fastClear != '0');
                 const char *depthMask = environment("PS2X_NATIVE_DEPTH_MASK"); // depth-mask-1223; 0 = the depth of field's mask sprite by sprite, as before
                 m_renderer->setDepthMask(!depthMask || *depthMask != '0');
+                if (const char *shadows = environment("PS2X_NATIVE_SHADOWS"); !shadows || std::strcmp(shadows, "0") != 0)
+                    std::fprintf(stderr, "[gs] native shadows: %s\n", m_device->shadowSupported() && m_renderer->warmShadow() ? "ready" : "not available, the game's own stay");
                 if (const char *runs = environment("PS2X_NATIVE_FEEDBACK_RUNS"))
                     m_renderer->setFeedbackRuns(*runs != '0');
                 // n4-b: PS2X_NATIVE_SCOPE_DEFER=0 records every draw at once and ends the render scope before every
@@ -509,6 +512,7 @@ namespace toa::render
             void setTextureFilters(bool hdText, bool cubic) { m_renderer->setTextureFilters(hdText, cubic); } // PS2X_NATIVE_HD_TEXT, _TEX_FILTER
             void setTexUpscale(TexUpscaleMode mode, bool sync) { m_renderer->setTexUpscale(mode, sync); } // PS2X_NATIVE_TEX_UPSCALE
             void setHdIcons(bool on) { m_renderer->setHdIcons(on); } // PS2X_NATIVE_HD_ICONS
+            void setHdFont(bool on, bool wait) { m_renderer->setHdFont(on, wait); } // PS2X_NATIVE_HD_FONT
 
             ~NativeBackend() override
             {
@@ -1609,6 +1613,9 @@ namespace toa::render
                 // PS2X_NATIVE_FXAA=1 (toa sets it; =0 for tests): the picture that is shown; a compared one stays as the CPU merge makes it.
                 static const bool fxaa = [] { const char *v = environment("PS2X_NATIVE_FXAA"); return v && *v != '0'; }();
                 merge.fxaa = fxaa && !compareIt && !upscale;
+                // PS2X_NATIVE_TITLE_SMOOTH: on by default, on the title screen only; =0 off, =2 every picture (tests).
+                static const int titleSmooth = [] { const char *v = environment("PS2X_NATIVE_TITLE_SMOOTH"); return !v || !*v ? 1 : *v == '0' ? 0 : *v == '2' ? 2 : 1; }();
+                merge.smooth = !compareIt && !upscale && (titleSmooth == 2 || (titleSmooth == 1 && live::titleScreen.load(std::memory_order_relaxed)));
                 if (fxaa)
                 {
                     if (m_uiFrom != m_renderer.get())
@@ -3623,6 +3630,21 @@ namespace toa::render
             {
                 native->setHdIcons(true);
                 std::fprintf(stderr, "[gs] native hd icons: on (PS2X_NATIVE_HD_ICONS), button icons drawn from the port's own art at a scale above 1\n");
+            }
+        }
+        // PS2X_NATIVE_HD_FONT=1 (Vulkan): the letters and numbers of the battle display, the menus and the results drawn from the port's own curves at
+        // a scale above 1 (gs_hd_font.h); 2 waits for each picture (tests).
+        if (const char *font = environment("PS2X_NATIVE_HD_FONT"))
+        {
+            const bool wait = std::strcmp(font, "2") == 0, on = wait || std::strcmp(font, "1") == 0;
+            if (!on && std::strcmp(font, "0") != 0)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_FONT=%s: not 0, 1 or 2, off\n", font);
+            else if (on && dx12)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_HD_FONT: Vulkan only, off\n");
+            else if (on)
+            {
+                native->setHdFont(true, wait);
+                std::fprintf(stderr, "[gs] native hd font: on (PS2X_NATIVE_HD_FONT), %u letters, numbers and words, the box of the battle display, the arte names, the results screen with its plates, the text of the game and the title's words, from the port's own curves at a scale above 1\n", HdFont::cellCount());
             }
         }
         // PS2X_NATIVE_TEX_UPSCALE=xbrz2|hybrid2|esrgan (Vulkan, default off): textures loaded into GS memory scaled 2x on a worker

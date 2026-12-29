@@ -1,7 +1,9 @@
 #include "runtime/ps2_save_state.h"
 #include "runtime/ps2_hold.h"
+#include "runtime/ps2_fast_forward.h"
 #include "ps2_path3_fifo.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/iop/se_diag.h"
@@ -1318,10 +1320,11 @@ bool EeScheduler::serviceStateRequests()
     catch (const std::exception &error)
     {
         notify(std::string("Load failed, emulation state is undefined: ") + error.what());
-        m_runtime.requestStop();
+        ps2x::stopOnError(m_runtime);
         requestStop();
         return true;
     }
+    ps2x::ff::cancelToggle();
     ps2x::savestate::g_loadCount.fetch_add(1u, std::memory_order_acq_rel);
     publishSnapshotNow();
     notify("State loaded (field " + std::to_string(m_vsyncTick) + ")");

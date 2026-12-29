@@ -292,6 +292,17 @@ namespace ps2_host_gamepads
         return glfwJoystickIsGamepad(device) != 0;
     }
 
+    uint32_t connectionId(int device)
+    {
+        if (!connected(device))
+            return 0;
+#if defined(PS2X_HAS_SDL3)
+        if (g_sdl)
+            return g_devices[static_cast<size_t>(device)].id;
+#endif
+        return 1; // GLFW exposes only presence at the slot.
+    }
+
     bool button(int device, Button button)
     {
         if (device < 0 || device >= kMaxDevices || button < 0 || button >= ButtonCount)

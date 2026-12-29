@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.0.0
+
+### Added
+- HD text in the whole game: dialogue, menus, skits, place names and battle subtitles. Japanese letters stay as they were.
+- HD battles: the damage numbers, arte names, HP/TP boxes and the results screen.
+- HD menus: frames, icons, tabs, page titles, HP and TP bars, the party's photo frames and the title screen's words.
+- With AI textures, the battle cards, the Magic Lens card, the party's portraits and photos, the dialogue name plate and the
+  shop drawing are in HD too, and an area you enter is in HD as soon as it appears.
+- Characters cast a shadow in their own shape in towns and dungeons.
+- On Unknown and Chaos, the characters the computer plays fight smarter: they heal sooner, use weaknesses, run out of the way
+  of spells and link longer combos. What you set under Strategy still comes first.
+- Library > Extras has an "Achievements" tab that shows what each one asks for and how far you are.
+- Started from RecompLauncher, the game also tells it which achievements you earn (#54).
+- Fast-forward can be put on any key or gamepad button, to hold or to switch on and off (#46).
+- Controls page: "Stick dead zone". With "Small", characters react to a lighter push of the left stick (#47).
+- Cheats page: "Item limit 99" lets you carry up to 99 of each item (#52).
+
+### Changed
+- Chaos is harder: enemies have more health and TP, hit harder and take less damage.
+- Fast-forward is faster in towns and dungeons at 60 FPS.
+- World map: the small map in the corner and its compass are in HD. With AI textures, its land and the ground under the towns
+  are in HD too.
+- If the game has to stop because of an error, the launcher now says so instead of just closing (#49).
+
+### Fixed
+- Wide view: the sky fills the whole view from Luke's window in the opening scene (#50).
+- Wide view: in some rooms, such as the corridors of Luke's home, the scenery outside no longer shows beside the room (#44).
+- Wide view: the desert oasis and the desert at the Zao Ruins are no longer covered by a grid (#48).
+- Pictures no longer look torn while the screen fades when you enter or leave an area (#45).
+- Title screen: the dark walls of the library no longer show steps and blocks of colour (#43).
+- Towns such as Grand Chokmah are back at 60 FPS almost right away when you return to them.
+- World map: the main quest star stands closer to its town, and the quest marks no longer change sides as you come closer.
+- Texture packs: textures no longer flicker when a pack is too large for the memory limit.
+- The large character picture on the Status page is in HD at lower resolution scales too.
+- The game no longer closes after the credits with some edited discs (#49).
+- Buttons pressed while the game is frozen no longer change settings unseen (#49).
+
 ## 0.9.0 - 2026-12-27
 
 ### Added

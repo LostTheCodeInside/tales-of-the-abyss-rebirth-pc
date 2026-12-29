@@ -3,6 +3,7 @@
 #include "extras_page.h"
 
 #include "../launcher/config.h"
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "ps2x/iop/audio_volume.h"
@@ -338,7 +339,7 @@ namespace
         if (rd(f) != kFrameMagic)
         {
             std::fprintf(stderr, "[sound-menu] resume without a frame (sp 0x%08X): the game cannot go on\n", f);
-            runtime->requestStop();
+            ps2x::stopOnError(*runtime);
             return;
         }
         go(rdram, ctx, runtime);

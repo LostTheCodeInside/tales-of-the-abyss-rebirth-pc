@@ -45,7 +45,7 @@ const TEX_UPSCALE_HINTS = {
 const ANISOTROPY = [['0', 'Off'], ['2', '2×'], ['4', '4×'], ['8', '8×'], ['16', '16×']];
 // Environment variables that win over a setting (launcher.cpp kOverrides).
 const OVERRIDES = {
-  'Game.ExtraArtes': 'PS2X_EXTRA_ARTES', 'Game.L2Switch': 'PS2X_L2_SWITCH', 'Game.Field60': 'PS2X_FIELD_60', 'Game.BattleSubs': 'PS2X_BATTLE_SUBS', 'Game.AutosaveIcon': 'TOA_AUTOSAVE_ICON',
+  'Game.ExtraArtes': 'PS2X_EXTRA_ARTES', 'Game.L2Switch': 'PS2X_L2_SWITCH', 'Game.StickZone': 'PS2X_STICK_ZONE', 'Game.Field60': 'PS2X_FIELD_60', 'Game.BattleSubs': 'PS2X_BATTLE_SUBS', 'Game.AutosaveIcon': 'TOA_AUTOSAVE_ICON',
   'Display.Scale': 'PS2X_GS_SCALE', 'Display.FrameRate': 'PS2X_FRAME_RATE', 'Display.Vsync': 'PS2X_PCSX2_VSYNC', 'Display.Aspect': 'PS2X_ASPECT', 'Display.Widescreen': 'PS2X_WIDESCREEN',
   'Display.FXAA': 'PS2X_PCSX2_FXAA', 'Display.Anisotropy': 'PS2X_PCSX2_ANISOTROPY', 'Display.FpsCounter': 'PS2X_SHOW_FPS',
   'Display.NativeAnisotropy': 'PS2X_NATIVE_ANISOTROPY', 'Display.NativeHdText': 'PS2X_NATIVE_HD_TEXT',
@@ -56,6 +56,7 @@ const OVERRIDES = {
   'Game.SkipIntro': 'PS2X_SKIP_INTRO', 'Input.ButtonIcons': 'PS2X_BUTTON_ICONS', 'Audio.Interp': 'PS2X_SPU2_INTERP', 'Audio.AdxResample': 'PS2X_ADX_RESAMPLE',
   'Audio.MusicVolume': 'PS2X_AUDIO_VOL_MUSIC', 'Audio.EffectsVolume': 'PS2X_AUDIO_VOL_EFFECTS', 'Audio.VoiceVolume': 'PS2X_AUDIO_VOL_VOICE',
   'Audio.MovieVolume': 'PS2X_AUDIO_VOL_MOVIE',
+  'Input.FastForwardMode': 'PS2X_FF_MODE', 'Input.FastForwardKey': 'PS2X_FF_KEY', 'Input.FastForwardPad': 'PS2X_FF_PAD',
 };
 
 // "Auto (monitor)": what the launcher window's monitor gives (launcher.cpp displayJson, src/display_auto.h: the same formulas as
@@ -189,7 +190,7 @@ export function focusSetting(key, tries = 30) {
 
 // The Native renderer reads its texture pack setting from PS2X_NATIVE_TEXTURE_PACK, PCSX2 GS from PS2X_PCSX2_TEXTURES.
 const overrideName = (key) => (key === 'Display.TexturePack' && isNative() ? 'PS2X_NATIVE_TEXTURE_PACK' : OVERRIDES[key]);
-function overrideNote(...keys) {
+export function overrideNote(...keys) {
   const variable = keys.map(overrideName).find((name) => name && state.init.overrides?.includes(name));
   if (!variable) return null;
   return h('div', { class: 'override' }, `${variable} is set in your environment and wins over this setting.`);
@@ -205,7 +206,7 @@ function supportingText(supporting, variants) {
     texts.map((text) => (text === supporting ? h('span', {}, text) : h('span', { class: 'is-reserve', 'aria-hidden': 'true' }, text))));
 }
 
-function row(key, title, supporting, control, { disabled = false, extraClass = '', variants = null } = {}) {
+export function row(key, title, supporting, control, { disabled = false, extraClass = '', variants = null } = {}) {
   return h('div', { class: `row ${extraClass} ${disabled ? 'is-disabled' : ''}` },
     h('div', {},
       h('div', { class: 'row__title', id: `label-${key}` }, title),

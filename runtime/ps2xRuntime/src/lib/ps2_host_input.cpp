@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -237,6 +238,13 @@ namespace ps2_host_input
         constexpr std::array<std::string_view, StickHalfCount> kStickKeys{"LUp", "LRight", "LDown", "LLeft",
                                                                           "RUp", "RRight", "RDown", "RLeft"};
 
+        // toa.ini [Game] StickZone = small
+        bool smallZoneWanted()
+        {
+            const char *zone = std::getenv("PS2X_STICK_ZONE");
+            return zone != nullptr && lowerName(trimView(zone)) == "small";
+        }
+
         struct PadConfig
         {
             std::array<Bindings, kPadButtonKeys.size()> buttons;
@@ -246,6 +254,7 @@ namespace ps2_host_input
             bool enabled = true;         // Type = None: no controller on this port/slot
             float deadzone = 0.0f;
             float axisScale = 1.33f;
+            bool smallZone = smallZoneWanted(); // the left stick, see smallZone()
             float buttonDeadzone = 0.0f;
             float largeMotorScale = 1.0f;
             float smallMotorScale = 1.0f;
@@ -447,6 +456,8 @@ namespace ps2_host_input
             return parts;
         }
 
+        std::pair<uint8_t, uint8_t> leftStick(const PadConfig &config, const std::array<float, StickHalfCount> &halves);
+
         std::optional<ScriptStep> parseStep(std::string_view text)
         {
             constexpr double kDefaultHoldSeconds = 1.0;
@@ -464,8 +475,20 @@ namespace ps2_host_input
                 step.start = std::stod(std::string(start));
                 const double defaultHold = step.fields ? kDefaultHoldFields : kDefaultHoldSeconds;
                 step.end = step.start + (fields.size() == 3u ? std::stod(std::string(fields[2])) : defaultHold);
+                std::array<float, StickHalfCount> light{};
                 for (std::string_view name : split(fields[1], '+'))
                 {
+                    // "lright@0.3": the stick pushed that far, as from a gamepad.
+                    if (const size_t at = name.find('@'); at != std::string_view::npos)
+                    {
+                        const auto half = std::find_if(kStickKeys.begin(), kStickKeys.begin() + RUp, [&](std::string_view key)
+                                                       { return lowerName(key) == name.substr(0, at); });
+                        if (half == kStickKeys.begin() + RUp)
+                            return std::nullopt;
+                        light[static_cast<size_t>(half - kStickKeys.begin())] = std::stof(std::string(name.substr(at + 1u)));
+                        std::tie(step.axes[0], step.axes[1]) = leftStick(padConfigs()[0], light);
+                        continue;
+                    }
                     const auto axis = std::find_if(kAxisNames.begin(), kAxisNames.end(), [&](const AxisName &entry)
                                                    { return entry.name == name; });
                     if (axis != kAxisNames.end())
@@ -739,15 +762,17 @@ namespace ps2_host_input
         std::atomic<ButtonSource> g_buttonSource{nullptr};
         std::atomic<ButtonFilter> g_buttonFilter{nullptr};
 
-        // The fast-forward key: PS2X_FF_KEY (toa.ini [Input] FastForwardKey, a key name as in controls.ini), default
-        // Backspace (the default pad map does not use it; Tab is Select). A key that a pad binding already uses is
-        // never taken: the binding stays, fast-forward has no key and one log line says so (-1).
-        // Worked out again after player 1's bindings changed (kUnknownKey). Window thread.
-        constexpr int kUnknownKey = -100;
         // Window thread: the bindings changed while the panel was open, and the keys that were down as it closed.
         bool g_bindingsChanged = false;
         std::vector<Element> g_heldAtClose;
-        int g_fastForwardKey = kUnknownKey;
+
+        struct FastForwardBindings
+        {
+            int key = -1;
+            std::optional<Element> pad;
+            bool toggle = false;
+        };
+        std::optional<FastForwardBindings> g_fastForward; // resolved once and after a panel rebind
 
         std::string fastForwardKeySetting()
         {
@@ -755,55 +780,64 @@ namespace ps2_host_input
             return env && *env ? env : "Backspace";
         }
 
-        int fastForwardKeyCode()
+        // Game bindings win, even one part of a chord or a stick direction on another player.
+        std::string_view boundTo(const Element &candidate)
         {
-            if (g_fastForwardKey != kUnknownKey)
-                return g_fastForwardKey;
-            g_fastForwardKey = []
+            const auto uses = [&](const Bindings &bindings)
             {
-                const std::string name = fastForwardKeySetting();
-                const auto found = keyCode(name);
-                if (!found)
-                {
+                for (const Chord &chord : bindings)
+                    for (const Element &element : chord)
+                        if (element.source == candidate.source && element.device == candidate.device && element.code == candidate.code)
+                            return true;
+                return false;
+            };
+            for (const PadConfig &config : padConfigs())
+            {
+                for (size_t i = 0; i < kPadButtonKeys.size(); ++i)
+                    if (uses(config.buttons[i]))
+                        return kPadButtonKeys[i].first;
+                for (size_t i = 0; i < kStickKeys.size(); ++i)
+                    if (uses(config.sticks[i]))
+                        return kStickKeys[i];
+            }
+            return {};
+        }
+
+        FastForwardBindings fastForwardBindings()
+        {
+            FastForwardBindings out;
+            if (const char *mode = std::getenv("PS2X_FF_MODE"))
+                out.toggle = lowerName(trimView(mode)) == "toggle";
+            const std::string name = fastForwardKeySetting();
+            if (lowerName(name) != "none")
+            {
+                const auto key = keyCode(name);
+                if (!key)
                     std::fprintf(stderr, "[ff] unknown key '%s' (PS2X_FF_KEY); fast-forward has no key\n", name.c_str());
-                    return -1;
-                }
-                for (const PadConfig &config : padConfigs())
-                {
-                    const auto uses = [&](const Bindings &bindings)
-                    {
-                        for (const Chord &chord : bindings)
-                            for (const Element &element : chord)
-                                if (element.source == Source::Keyboard && element.code == *found)
-                                    return true;
-                        return false;
-                    };
-                    for (size_t i = 0; i < kPadButtonKeys.size(); ++i)
-                    {
-                        if (uses(config.buttons[i]))
-                        {
-                            std::fprintf(stderr, "[ff] key %s is bound to %.*s; set [Input] FastForwardKey\n", name.c_str(),
-                                         static_cast<int>(kPadButtonKeys[i].first.size()), kPadButtonKeys[i].first.data());
-                            return -1;
-                        }
-                    }
-                    for (size_t i = 0; i < kStickKeys.size(); ++i)
-                    {
-                        if (uses(config.sticks[i]))
-                        {
-                            std::fprintf(stderr, "[ff] key %s is bound to %.*s; set [Input] FastForwardKey\n", name.c_str(),
-                                         static_cast<int>(kStickKeys[i].size()), kStickKeys[i].data());
-                            return -1;
-                        }
-                    }
-                }
-                return *found;
-            }();
-            return g_fastForwardKey;
+                else if (const auto action = boundTo({Source::Keyboard, 0, *key}); !action.empty())
+                    std::fprintf(stderr, "[ff] key %s is bound to %.*s; set [Input] FastForwardKey\n", name.c_str(),
+                                 static_cast<int>(action.size()), action.data());
+                else
+                    out.key = *key;
+            }
+            if (const char *pad = std::getenv("PS2X_FF_PAD"); pad && *pad)
+            {
+                // parseElement also accepts axes and non-pad sources. Take just SDL-0..7/<button>, as in the panel.
+                const auto text = trimView(pad);
+                const auto button = text.find('/') == 5u && text[4] >= '0' && text[4] <= '7' ? parseElement(text) : std::nullopt;
+                if (!button || button->source != Source::PadButton)
+                    std::fprintf(stderr, "[ff] unknown button '%s' (PS2X_FF_PAD); fast-forward has no button\n", pad);
+                else if (const auto action = boundTo(*button); !action.empty())
+                    std::fprintf(stderr, "[ff] button %s is bound to %.*s; set [Input] FastForwardPad\n", pad,
+                                 static_cast<int>(action.size()), action.data());
+                else
+                    out.pad = button;
+            }
+            return out;
         }
 
         // PS2X_FF_FORCE=1: held all run (tests); =<a>-<b>: held from second a to second b after the first sample.
-        bool fastForwardHeld()
+        ps2x::ff::Input fastForwardInput()
         {
             static const auto start = std::chrono::steady_clock::now();
             static const auto force = []() -> std::pair<double, double>
@@ -819,12 +853,29 @@ namespace ps2_host_input
             if (force.first >= 0.0)
             {
                 const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-                return t >= force.first && t < force.second;
+                return {.keyDown = t >= force.first && t < force.second};
             }
-            const int key = fastForwardKeyCode();
-            // Not while the in-game menu or the port's overlay has the input.
-            return key >= 0 && !g_blocked.load(std::memory_order_relaxed) && hostWindowFocused() && hostKeyDown(static_cast<HostKey>(key));
+
+            if (!g_fastForward)
+                g_fastForward = fastForwardBindings();
+            const auto &binding = *g_fastForward;
+            ps2x::ff::Input in;
+            in.toggle = binding.toggle;
+            in.blocked = g_blocked.load(std::memory_order_relaxed);
+            in.focused = hostWindowFocused();
+            if (binding.key >= 0)
+            {
+                const HostKey key = static_cast<HostKey>(binding.key);
+                in.keyDown = hostKeyDown(key);
+                in.keyPressed = in.toggle && hostKeyPressed(key);
+            }
+            if (binding.pad)
+                in.padId = ps2_host_gamepads::connectionId(binding.pad->device);
+            if (in.padId)
+                in.buttonDown = ps2_host_gamepads::button(binding.pad->device, static_cast<ps2_host_gamepads::Button>(binding.pad->code));
+            return in;
         }
+
         std::atomic<uint32_t> g_invertRightDefault{0u};
         std::atomic<bool> g_mouseCameraEnabled{false};
         std::atomic<bool> g_mouseStickEnabled{true};
@@ -1202,6 +1253,43 @@ namespace ps2_host_input
             return {(invert & 1u) != 0u ? -x : x, (invert & 2u) != 0u ? -y : y};
         }
 
+        // StickZone = small: the bytes for a light push, none from 3/4 of the way on (stick() is past the game's full speed there).
+        // The game (sub_00331DB0) takes a push under 55 as none and 55..105 as 0..1, times |cos| and |sin| once more; a town
+        // moves from 0.1 on. So 10 % of the way becomes 0.1, 75 % becomes 1, and the direction is bent back against that.
+        std::optional<std::pair<uint8_t, uint8_t>> smallZone(float x, float y)
+        {
+            constexpr float kRest = 0.10f, kFull = 0.75f;
+            const float push = std::hypot(x, y);
+            if (push >= kFull)
+                return std::nullopt;
+            if (push < kRest)
+                return std::pair{kAxisNeutral, kAxisNeutral};
+            const float cosine = std::abs(x) / push, sine = std::abs(y) / push, sum = cosine + sine;
+            const float length = (0.1f + 0.9f * (push - kRest) / (kFull - kRest)) * sum;
+            // From length 1 on the game takes the direction as it is, at full speed (a little before: the bytes are rounded).
+            const bool light = length < 0.98f;
+            const float reach = light ? 55.0f + 50.0f * length : 108.0f;
+            auto toByte = [&](float value, float part) -> uint8_t
+            {
+                const float away = std::round(reach * (light ? std::sqrt(part / sum) : part));
+                return away == 0.0f ? kAxisNeutral : static_cast<uint8_t>(128.0f + std::copysign(away, value));
+            };
+            return std::pair{toByte(x, cosine), toByte(y, sine)};
+        }
+
+        std::pair<uint8_t, uint8_t> leftStick(const PadConfig &config, const std::array<float, StickHalfCount> &halves)
+        {
+            // A Deadzone or an AxisScale of the player's own goes first.
+            if (config.smallZone && config.deadzone == 0.0f && config.axisScale == 1.33f)
+            {
+                const float x = halves[LRight] - halves[LLeft], y = halves[LDown] - halves[LUp];
+                if (const auto bytes = smallZone((config.invertL & 1u) != 0u ? -x : x, (config.invertL & 2u) != 0u ? -y : y))
+                    return *bytes;
+            }
+            const auto [x, y] = stick(config, halves, LUp, config.invertL);
+            return {axisToByte(x), axisToByte(y)};
+        }
+
         // Player n (0-based): controls.ini [Pad<n+1>], plus the mouse as the right stick for player 1 (mouse camera).
         PadInputState readPort(uint32_t player)
         {
@@ -1233,7 +1321,6 @@ namespace ps2_host_input
             std::array<float, StickHalfCount> halves{};
             for (size_t i = 0; i < halves.size(); ++i)
                 halves[i] = bindingsValue(config.sticks[i]);
-            const auto [leftX, leftY] = stick(config, halves, LUp, config.invertL);
             const uint32_t invertRight = config.invertR | rightStickInvert();
             auto [rightX, rightY] = stick(config, halves, RUp, invertRight);
             if (player == 0u && g_mouseMoved && g_mouseStickEnabled.load(std::memory_order_relaxed))
@@ -1243,8 +1330,7 @@ namespace ps2_host_input
             }
             if (player == 0u && ps2x::btnicons::mode() == ps2x::btnicons::Auto)
                 noteLastDevice(config, values, halves);
-            state.leftX = axisToByte(leftX);
-            state.leftY = axisToByte(leftY);
+            std::tie(state.leftX, state.leftY) = leftStick(config, halves);
             state.rightX = axisToByte(rightX);
             state.rightY = axisToByte(rightY);
             return state;
@@ -1300,7 +1386,7 @@ namespace ps2_host_input
         sampleMouse();
         {
             const std::atomic<uint64_t> *counter = g_fieldCounter.load();
-            ps2x::ff::update(fastForwardHeld(), counter ? counter->load(std::memory_order_relaxed) : 0u);
+            ps2x::ff::update(fastForwardInput(), counter ? counter->load(std::memory_order_relaxed) : 0u);
         }
         // Only the players that have a (port, slot): 2 without a multitap, 5 with one, 8 with two.
         const uint32_t taps = multitapPorts();
@@ -1361,6 +1447,8 @@ namespace ps2_host_input
     void setBlocked(bool blocked)
     {
         g_blocked.store(blocked, std::memory_order_relaxed);
+        if (blocked)
+            ps2x::ff::cancelToggle();
     }
 
     void setButtonSource(ButtonSource source)
@@ -1445,7 +1533,8 @@ namespace ps2_host_input
             applyPadSetting(config, 0u, key, value);
         padConfigs()[0] = std::move(config);
         g_bindingsChanged = true;
-        g_fastForwardKey = kUnknownKey;
+        g_fastForward.reset();
+        ps2x::ff::cancelToggle();
         if (ps2x::btnicons::g_labelsReady.load(std::memory_order_relaxed))
         {
             publishKeyLabels(padConfigs()[0]);

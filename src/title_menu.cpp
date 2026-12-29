@@ -4,6 +4,7 @@
 #include "ng_plus.h"
 #include "title_labels.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 
@@ -544,7 +545,7 @@ namespace
         if (rd32(rdram, GPR_U32(ctx, 29)) != kFrameMagic)
         {
             std::fprintf(stderr, "[title-menu] resume without a frame (sp 0x%08X): the game cannot go on\n", GPR_U32(ctx, 29));
-            runtime->requestStop();
+            ps2x::stopOnError(*runtime);
             return;
         }
         runFrame(rdram, ctx, runtime);

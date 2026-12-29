@@ -11,8 +11,11 @@
 // next draw takes their pages from GSMemory again (at 1x: an upscaled target loses its detail there).
 #pragma once
 
+#include "gs_tex_share.h"
 #include "gs_depth_mask.h"
 #include "gs_memory.h"
+#include "gs_shadow.h"
+#include "gs_hd_font.h"
 #include "gs_tex_pack.h"
 #include "gs_tex_upscale.h"
 #include "native_frame_timing.h"
@@ -24,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -35,6 +39,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace toa_lbgpu { struct Run; }
 
 namespace toa::render
 {
@@ -185,6 +191,13 @@ namespace toa::render
         {
             m_lines = on;
             m_lineLog = log;
+        }
+        // Characters' shadows in their own shape (gs_shadow.h, on by default; PS2X_NATIVE_SHADOWS=0: off). Without this call the game's blots stay.
+        bool warmShadow()
+        {
+            if (!m_shadowMask)
+                m_device.warmShadow(shadow::kCols * shadow::kCell, shadow::kRows * shadow::kCell, m_shadowMask, m_shadowDepth, m_shadowTexture);
+            return m_shadowMask != nullptr;
         }
         // TEXFLUSH: the next batch starts a new draw, so a texture that is a render target is read again.
         void textureFlush();
@@ -414,6 +427,8 @@ namespace toa::render
         // PS2X_NATIVE_HD_ICONS: at a scale above 1 the button icon textures (runtime/ps2_button_icons.h's table: the game's
         // PS icons, the Xbox and key cap sets) are drawn from our own art at the targets' scale (gs_hd_icons.h).
         void setHdIcons(bool on) { m_hdIcons = on; }
+        // PS2X_NATIVE_HD_FONT: the letters and numbers of the battle display, the menus and the results from our own curves (gs_hd_font.h).
+        void setHdFont(bool on, bool wait) { m_hdFont = on ? std::make_unique<HdFont>(m_device, wait) : nullptr; if (on) m_hdFont->keep(m_scale); }
         // edges-1224: keep the cells text, HUD and menus touch (for the edge smoothing), and take a shown frame buffer's.
         void keepUiCells() { m_uiCells.resize(512); }
         const std::array<uint32_t, 28> *takeUiCells(uint32_t fbp)
@@ -503,8 +518,13 @@ namespace toa::render
             // esrgan: the hash of the pages' bytes at the last fill (0: not known), and the version the copy is for. A load of the
             // same bytes again (R5) keeps the copy: the slot takes the new version, upVersion stays.
             uint64_t upHash = 0, upVersion = 0;
-            std::unique_ptr<Texture> upscaled;
+            std::shared_ptr<Texture> upscaled;
             size_t upBytes = 0;
+            // sharpentry-1226: upContent: its texels and palette whatever its address (0: not known); upCopy: `upscaled` is one of m_share's;
+            // upStandIn: bound by the content before this slot's own answer came (still asked for, as without it).
+            uint64_t upContent = 0;
+            TexShare<Texture>::Ref upCopy;
+            bool upStandIn = false;
             // addearly-1225: an additive draw read it (its copy gets Texture::bounds too); m_field of its last fill; bounds made or not to be made at this version
             bool boundsWanted = false, boundsDone = false;
             uint64_t boundsFill = 0;
@@ -513,10 +533,15 @@ namespace toa::render
             uint8_t hdState = 0;
             uint8_t hdScale = 0;
             std::unique_ptr<Texture> hdIcon;
+            // gs_hd_font.h: the letters known in this texture (0: not looked up at these texels, 1: none, 2: `font`).
+            uint8_t fontState = 0;
+            std::shared_ptr<HdFont::Face> font;
             // texpack-native (PS2X_NATIVE_TEXTURE_PACK): the pack's replacement of this texture at `packVersion` (0: not
             // looked up at this version, 1: a load queued, 2: made or none), at packScale texels per GS texel. Drawn only in
             // state 2: after new texels the replacement is kept unbound until the lookup finds the same name again (packPath).
             uint8_t packState = 0;
+            bool packKnown = false; // the pack has a file for these texels
+            uint64_t packRetry = 0; // packState 3 (no room within the limit): the field to ask again
             const std::string *packPath = nullptr; // the pack file packTex (or the queued load) is from (owned by m_pack)
             uint8_t packScale = 0;
             uint64_t packTag = 0;
@@ -616,6 +641,7 @@ namespace toa::render
             bool library = false;
             size_t at = 0; // of copy.mips
         };
+        bool knownCandidate(const GSDrawState &st) const; // its format, size and wrap could be one's
         bool knownBind(const GSDrawState &st, CachedTexture &slot, const std::vector<uint64_t> &key, const std::bitset<512> &pages, uint32_t partCount);
         void knownTake(TexUpscaleResult &&r);
         // The soft half-size picture the game lays over the title's library by distance, while the library is drawn with its copies: left out.
@@ -625,12 +651,12 @@ namespace toa::render
         void knownEndField();
         std::unordered_map<uint64_t, KnownCopy> m_known;
         std::vector<uint64_t> m_knownGoing; // state 4, in order
-        bool m_knownOn = false;
+        bool m_knownOn = false, m_titleOn = false; // the title's (network) or the world map's corner (drawn), the title's
         size_t m_knownBytes = 0, m_knownPeak = 0;
         uint64_t m_knownAsked = 0, m_knownDraws = 0, m_knownField = ~0ull;
         // esrgan (R1): note a batch's magnification on its texture's place; whether a place's median passes at this scale.
         void noteMag(const GSDrawState &st, const Draw &d, uint64_t place);
-        bool upMagPass(uint64_t place);
+        bool upMagPass(uint64_t place, bool statusPicture = false);
         void notePicture(const GSDrawState &st, const Texture *texture); // esrgan: remember a picture-shaped texture
         void markPicture(float x0, float y0, float x1, float y1);         // esrgan: its sprite on the published rect
         Texture *scratchDepth(uint32_t width, uint32_t height);
@@ -704,6 +730,64 @@ namespace toa::render
             size_t boxes = 0;    // its first run in m_pendingBoxes
         };
         std::vector<PendingDraw> m_pending; // setScopeDefer: the open scope's draws, recorded when it ends
+        // the scope's shadows. The blot is kept as it came; when the scope ends and its character came in the same scope, the character is
+        // drawn into the mask first and the blot's place in the scope is taken by the shadow. So the ground is there, the character is not yet: no shadow of
+        // a character on itself, and never both. Draws recorded at once (scope defer off): defer is on from a blot to the first draw after the characters.
+        struct Shadow
+        {
+            size_t blot0 = 0, blot1 = 0;    // the blot's draws in m_pending
+            struct Caster { size_t draw = 0; uint32_t top = 0, info = 0, vertices = 0; }; // vertices: a run cut for the screen; its whole strip (vuTop, vuInfo) for the mask
+            std::vector<Caster> casters;    // the character's
+            shadow::Frame frame;
+            float dark = 0.0f;              // the blot's own darkness (it fades with the character) times the strength
+            uint32_t fog = 0;               // what the blot's black became in the fog, RGB
+            Draw draw;                      // the shadow on the ground
+            std::array<GpuVertex, 6> rect{};
+        };
+        enum class ShadowState : uint8_t { None, Blot, Casters };
+        ShadowState m_shadowState = ShadowState::None;
+        std::vector<Shadow> m_shadows;
+        std::array<shadow::Corner, 4> m_blot{};
+        uint32_t m_blotBatches = 0, m_blotColor = 0, m_blotFog = 0; // batches in the blot's state; its alpha; its fog
+        size_t m_blotPending = 0;
+        shadow::DepthLaw m_shadowLaw;
+        uint32_t m_casterSeen = 0, m_casterTested = 0, m_casterNear = 0, m_casterColor = 0;
+        bool m_casterFlat = true;
+        uint32_t m_casterPassed = 0;
+        Shadow::Caster m_casterStrip; // level B: the cut run's strip, for shadowKept
+        int m_casterKind = -1; // level B: the run's kind; -1: a level A draw
+        bool m_shadowHold = false, m_shadowReleaseDue = false; // scope defer is on for a blot and its characters only; the first other draw came
+        float m_shadowWant = 0.0f;
+        std::unique_ptr<Texture> m_shadowMask, m_shadowTexture;
+        uint64_t m_shadowDrawn = 0, m_shadowCut = 0, m_shadowNoCaster = 0, m_shadowFar = 0, m_shadowPasses = 0, m_shadowLogField = 0;
+        bool shadowBlotState(const GSDrawState &st) const;
+        size_t m_shadowCell = 0;                // the atlas cell the next shadow takes
+        bool m_shadowLive = false;              // in a hold: the device's scope is still open, as it was before the hold
+        void shadowRelease();                   // the hold's draws go to the device, masks first; draws are recorded at once again
+        void shadowLiveEnd();                   // something other than a draw is coming: the device's scope ends, the kept draws get one of their own
+        std::chrono::steady_clock::time_point m_holdFrom{};
+        double m_holdMs = 0.0, m_holdMost = 0.0; // time draws were held back
+        uint64_t m_holds = 0;
+        void shadowNext(const GSDrawState &st); // a new state is coming, the draws of the last one are out
+        void shadowArm(const GSDrawState &st);  // its targets are bound: a blot starts the hold
+        void shadowBlotDone();
+        void shadowBlotRun(const toa_lbgpu::Run &run, const GSDrawState &st);
+        void shadowRunNear(const toa_lbgpu::Run &run, uint32_t kind, const GSDrawState &st);
+        void shadowKept();                      // emit() kept a draw
+        void shadowPass();                      // the scope ends: masks, and the blots' draws replaced
+        struct Seen { uint64_t field = 0; int32_t x = 0, y = 0; double depth = 0.0; uint64_t vertices = 0; uint32_t refused = 0; };
+        std::array<Seen, 64> m_shadowSeen{};
+        size_t m_shadowSeenAt = 0;
+        uint64_t m_shadowHalf = 0;
+        std::unique_ptr<Texture> m_shadowDepth;
+        std::array<uint32_t, 7> m_shadowWhy{}; // tests: blots seen, taken, and why not
+        uint32_t m_trimOwed = 0;
+        uint64_t m_shadowLate = 0;
+        void shadowLog();
+        void shadowGuard();                     // once a picture: F7's step, and off by itself when the card has no room
+        std::chrono::steady_clock::time_point m_shadowGuardAt{}, m_shadowOffAt{};
+        uint64_t m_shadowGuardAll = 0, m_shadowGuardShows = 0, m_shadowGuardTimed = 0;
+        int m_shadowBusy = 0, m_shadowOffs = 0;
         // The scope's vertices. Without setVertexSpan a std::vector, as before. With it, a device span opened at the
         // first vertex and ended by clear() once the scope's draws are recorded; a span that runs full is copied to
         // host memory (the rest of the scope goes there) and the next one asks the device for more room. Only written
@@ -952,9 +1036,30 @@ namespace toa::render
         // Changes seen: new texels, a new palette from the same CBP / CSA (CLUT written again), one from another place;
         // places marked animated by the first two, by the third.
         uint64_t m_upTexelChanges = 0, m_upClutRewrites = 0, m_upOtherPalettes = 0, m_upAnimatedKinds = 0;
-        std::vector<std::unique_ptr<Texture>> m_upRetired;
+        std::vector<std::shared_ptr<Texture>> m_upRetired;
+        // sharpentry-1226 (gs_tex_share.h, PS2X_NATIVE_TEX_ENTRY; 0: as before). m_entryBlack: fields with draws left in which the picture
+        // counts as black (a flat black quad over all of it, alpha 96 or more, was drawn); m_entryLater: textures filled while it was.
+        const uint32_t m_entry = texEntry();
+        TexShare<Texture> m_share;
+        uint32_t m_entryBlack = 0;
+        bool m_entryDrawn = false, m_entryBurst = false;
+        struct EntryAsk
+        {
+            std::vector<uint64_t> key;
+            GSDrawState st;
+            std::array<uint16_t, 512> clut;
+            std::array<uint32_t, 2> clutCbp;
+        };
+        std::vector<EntryAsk> m_entryLater;
+        uint64_t m_shareBound = 0, m_shareSame = 0, m_entryAsked = 0, m_entryUs = 0, m_entryMaxUs = 0, m_entryKeyUs = 0, m_entryKeys = 0, m_entryBlackFields = 0;
+        size_t m_shareIdlePeak = 0;
+        void upDrop(CachedTexture &slot); // its copy goes (m_upBytes, m_upRetired)
+        void entryFilled(const GSDrawState &st, CachedTexture &slot, const std::vector<uint64_t> &key);
+        bool entryBind(const GSDrawState &st, CachedTexture &slot);
+        void entryEndField();
         const Texture *m_textureUp = nullptr, *m_textureKeptUp = nullptr; // texture()'s copy of the texture it returned
         uint16_t m_textureUpWrap = 0, m_textureKeptUpWrap = 0;
+        uint64_t m_fontPiece = 0, m_fontKeptPiece = 0; // HdFont::piece() of this primitive and of the kept draw's
         uint64_t m_texturePlace = 0, m_textureKeptPlace = 0; // esrgan: the bound texture's place in m_upMotion (0: none)
         uint64_t m_upAsked = 0, m_upFull = 0, m_upMade = 0, m_upStale = 0, m_upFailed = 0, m_upBudgetOut = 0, m_upAnimated = 0;
         uint64_t m_upSkipped[3] = {}; // not asked: made from a target, size, drawn by the GS
@@ -1007,6 +1112,29 @@ namespace toa::render
         };
         void hdIconCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
         bool m_hdIcons = false;
+        // The camp menu's party photos and their tape lie at a slant, each half of a picture on a triangle. Its corners as x, s, y, t and the part of the alpha each keeps, with
+        // the picture's two edges on this half faded over a target pixel: 15, or 0 for anything else.
+        int slantedPicture(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[15][4], bool (&clear)[15]) const;
+        // Once per primitive of a texture of the font's shape: the letter and the size of its picture (HdFont::wanted).
+        uint32_t fontWanted(const GSPrimitiveBatch &batch);
+        // An HP, TP or Over Limit bar's outline and strokes (HdFont::bar): the corners they get, x, s, y, t. False: not one, or strokes without an outline.
+        bool barPicture(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[3][4]);
+        struct BarPiece
+        {
+            float x0, y0, x1, y1, rows, line; // target pixels; the texture's rows it shows; how wide its end line is
+            uint64_t field;
+        };
+        std::array<BarPiece, 128> m_barPieces{}; // the last ones of the outlines
+        uint32_t m_barNext = 0;
+        uint64_t m_battleField = 0; // the last one that showed the battle display
+        void hdFontCheck(const GSDrawState &st, CachedTexture &slot, const std::bitset<512> &pages, uint32_t partCount);
+        std::unique_ptr<HdFont> m_hdFont;
+        uint32_t m_fontWant = 0;                // for texture(): fontWanted of the primitive that starts the draw
+        std::shared_ptr<HdFont::Face> m_font;   // texture()'s, of the kept draw; null: no letters of ours
+        uint32_t m_fontScale = 0;               // the kept draw's: one picture's scale, or 0 (the game's own texels)
+        uint64_t m_fontStale = 0, m_fontDraws = 0, m_fontLater = 0, m_fontOld = 0;
+        uint64_t m_fontKinds[9] = {}; // the draws by what they show: the sheets, "New", the status icons
+        uint32_t m_fontKind = 0;      // the kept draw's
         // Edge smoothing keeps off text, HUD and menus: per frame buffer, the cells (32 x 28 to the picture) its 2D draws touch.
         struct UiCells
         {
@@ -1068,6 +1196,11 @@ namespace toa::render
         };
         std::map<std::tuple<const std::string *, uint32_t, uint32_t>, PackGpu> m_packGpu;
         std::vector<std::shared_ptr<Texture>> m_packRetired; // released this field: kept draws may still read them
+        // At the limit with every replacement on screen: the files refused, until the field they may ask again.
+        std::unordered_map<const std::string *, uint64_t> m_packNoRoom;
+        bool m_packTrade = false;
+        // Draws with the game's own texture though the pack has it: still loading / no room / anything else.
+        uint64_t m_packRefused = 0, m_packOwnLoading = 0, m_packOwnNoRoom = 0, m_packOwnOther = 0;
         uint64_t m_packShared = 0;                           // lookups bound from m_packGpu
         uint64_t m_packHashed = 0, m_packHashMicros = 0, m_packMisses = 0, m_packHits = 0, m_packMade = 0, m_packFailed = 0, m_packEvicted = 0,
                  m_packStale = 0, m_packFiltered = 0, m_packIneligible = 0, m_packDraws = 0, m_packAfDraws = 0, m_packRegionSkipped = 0, m_packQueueFull = 0,

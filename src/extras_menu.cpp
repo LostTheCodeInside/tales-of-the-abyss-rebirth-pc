@@ -1,5 +1,6 @@
 #include "extras_menu.h"
 
+#include "ach_page.h"
 #include "bgm_player.h"
 #include "extras_label.h"
 #include "extras_page.h"
@@ -7,6 +8,7 @@
 #include "log_page.h"
 #include "skit_player.h"
 
+#include "ps2_error_stop.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ps2_save_state.h"
@@ -67,12 +69,12 @@ namespace
     enum Dirty : uint32_t
     {
         kKnown = 1u, kRowsNew = 2u, kLineNew = 4u, kHelpNew = 8u, kTabNew = 0x10u, kCursorMoves = 0x20u, kCursorNew = 0x40u, kLeaves = 0x80u, kOnlySettles = 0x100u,
-        kWindowNew = 0x200u,
+        kWindowNew = 0x200u, kDetailNew = 0x400u, // the box under the achievements
     };
 
     bool g_enabled = true, g_bound = false;
     std::filesystem::path g_disc;
-    struct Last { uint32_t tab = kSkits, focus = kTabs; std::array<uint32_t, kTabCount> sel{}, top{}; } g_last; // EE thread
+    struct Last { uint32_t tab = kSkits, focus = kTabs; std::array<uint32_t, kTabCount> sel{}, top{}; uint32_t group = 0u; } g_last; // EE thread
 
     // --- what the lists show ------------------------------------------------------------------------------------------
     struct Entries
@@ -80,18 +82,22 @@ namespace
         std::vector<uint16_t> skits;
         uint32_t skitTotal = 0u;
         std::vector<bgm_player::Track> music;
-        uint32_t count(uint32_t tab) const { return tab == kLog ? log_page::rowCount() : static_cast<uint32_t>(tab == kSkits ? skits.size() : music.size()); }
+        uint32_t count(uint32_t tab) const { return tab == kLog ? log_page::rowCount() : tab == kAch ? ach_page::rowCount() : static_cast<uint32_t>(tab == kSkits ? skits.size() : music.size()); }
     } g_entries; // made when the page opens, and after a loaded save state
     void readEntries()
     {
         g_entries.skits = skit_player::seenIds(g_entries.skitTotal);
         g_entries.music = bgm_player::tracks();
         log_page::readRows();
+        ach_page::readRows();
     }
-    uint32_t tab() { return std::min<uint32_t>(get(kBTab), kTabCount - 1u); }
+    uint32_t tabCount() { return ach_page::open() ? kTabCount : kTabCount - 1u; }
+    uint32_t tab() { return std::min(get(kBTab), tabCount() - 1u); }
     uint32_t count() { return g_entries.count(tab()); }
     uint32_t selected() { return get(kBSel, tab()); }
     uint32_t top() { return get(kBTop, tab()); }
+    uint32_t visible(uint32_t t) { return t == kLog ? log_page::visibleRows() : t == kAch ? ach_page::kRowsShown : kVisible; }
+    uint32_t windowOf(uint32_t t) { return t == kLog ? kLogWindow : t == kAch ? kAchList : kList; }
     // Names of music not heard yet would give away the story (heard_tracks).
     bool entryOpen(uint32_t i) { return tab() == kSkits || heard_tracks::open(g_entries.music[i].id); }
     uint32_t entryText(uint32_t i)
@@ -109,10 +115,10 @@ namespace
             log_page::clampTop();
             return;
         }
-        const uint32_t n = g_entries.count(t), last = n != 0u ? n - 1u : 0u;
+        const uint32_t n = g_entries.count(t), last = n != 0u ? n - 1u : 0u, rows = visible(t);
         const uint32_t sel = std::min(get(kBSel, t), last);
-        uint32_t first = std::min(get(kBTop, t), n > kVisible ? n - kVisible : 0u);
-        first = sel < first ? sel : sel >= first + kVisible ? sel - kVisible + 1u : first;
+        uint32_t first = std::min(get(kBTop, t), n > rows ? n - rows : 0u);
+        first = sel < first ? sel : sel >= first + rows ? sel - rows + 1u : first;
         set(kBSel, sel, t);
         set(kBTop, first, t);
     }
@@ -138,6 +144,8 @@ namespace
                 std::snprintf(line, sizeof line, "Seen %zu of %u", g_entries.skits.size(), g_entries.skitTotal);
 #endif
         }
+        else if (tab() == kAch)
+            std::snprintf(line, sizeof line, "Earned %u of %u", ach_page::earned(), ach_page::total());
         else if (tab() == kLog)
             std::snprintf(line, sizeof line, "%s",
 #ifdef TOA_REGION_JP
@@ -167,6 +175,11 @@ namespace
             log_page::addRows(run);
             return;
         }
+        if (tab() == kAch)
+        {
+            ach_page::addRows(run);
+            return;
+        }
         for (uint32_t r = 0u; r < kVisible; ++r)
         {
             const uint32_t i = top() + r;
@@ -191,27 +204,39 @@ namespace
         run.steps.push_back([] {
             const bool stops = tab() == kMusic && get(kBFocus) == kEntries && count() != 0u && entryPlays(selected());
             const Word verb = tab() == kSkits ? kWWatch : stops ? kWStop : kWPlay;
-            const bool log = tab() == kLog;
-            const std::array<uint32_t, 8> table{word(log ? kIScroll : kIAccept), word(log ? kWScroll : verb), word(kICancel), word(kWReturn), word(kIPage), word(kWPage), 0u, 0u};
+            const bool log = tab() == kLog, ach = tab() == kAch;
+            const std::array<uint32_t, 8> table{word(log || ach ? kIScroll : kIAccept), word(log || ach ? kWScroll : verb), word(kICancel), word(kWReturn), word(kIPage), word(ach ? kWCategory : kWPage), 0u, 0u};
             for (uint32_t i = 0u; i < table.size(); ++i)
                 set(kBHelp, table[i], i);
             return call(kHelpBar, {kSheet, at(kBHelp)}, {0.0f});
         });
     }
-    void addWindow(Run &run) // the list's window, or the log's
+    void addWindow(Run &run) // the list's window, the log's or the achievements'
     {
-        const bool log = tab() == kLog;
-        run.steps.push_back([log] { return virtualCall(log ? kList : kLogWindow, 0x28u); });
-        run.steps.push_back([log] { return virtualCall(log ? kLogWindow : kList, 0x24u); });
+        const uint32_t on = windowOf(tab());
+        const auto show = [&run](uint32_t w, bool shown) { run.steps.push_back([=] { return virtualCall(w, shown ? 0x24u : 0x28u); }); };
+        for (const uint32_t w : {kList, kLogWindow})
+            if (w != on)
+                show(w, false);
+        if (ach_page::open())
+        {
+            for (const uint32_t w : {kAchList, kAchStamps})
+                show(w, on == kAchList);
+            ach_page::addNotice(run);
+        }
+        if (on != kAchList)
+            show(on, true);
     }
     void addTab(Run &run) // the band over the list and the tab that is open while the cursor is in the list
     {
         if (tab() == kLog)
             log_page::addTitle(run);
+        else if (tab() == kAch)
+            ach_page::addTitle(run);
         else
-        addText(run, kList, kBandText, word(tab() == kSkits ? kWSkits : kWMusic), 14.0f, 3.0f, {0x12u, 0x14u}, kCream, false, 200.0f);
-        for (uint32_t t = 0u; t < kTabCount; ++t)
-            run.steps.push_back([t] { return virtualCall(sprite(kPanel, t), get(kBFocus) == kEntries && tab() == t ? 0x18u : 0x1Cu); });
+            addText(run, kList, kBandText, word(tab() == kSkits ? kWSkits : kWMusic), 14.0f, 3.0f, {0x12u, 0x14u}, kCream, false, 200.0f);
+        for (uint32_t t = 0u; t < tabCount(); ++t)
+            run.steps.push_back([t] { return virtualCall(sprite(kPanel, tabLight(t)), get(kBFocus) == kEntries && tab() == t ? 0x18u : 0x1Cu); });
     }
     void addCursor(Run &run, bool moved, bool atOnce) // moved: from one column to the other
     {
@@ -221,12 +246,13 @@ namespace
             return;
         }
         const bool list = get(kBFocus) == kEntries;
+        const float listY = tab() == kAch ? ach_page::kY : kListY;
         if (moved)
         {
-            run.steps.push_back([list] {
+            run.steps.push_back([list, listY] {
                 const float w = list ? kListW - 26.0f : static_cast<float>(kTabW), h = list ? static_cast<float>(kRowH) : static_cast<float>(kTabH);
-                const float x = (list ? kListX + 6.0f : kPanelX + kTabX) + w / 2.0f, y = (list ? kListY + kRow0 : kPanelY + kTabY) + h / 2.0f;
-                return call(kCursorRows, {kCursor, list ? std::min(count(), kVisible) : static_cast<uint32_t>(kTabCount), 0u},
+                const float x = (list ? kListX + 6.0f : kPanelX + kTabX) + w / 2.0f, y = (list ? listY + kRow0 : kPanelY + kTabY) + h / 2.0f;
+                return call(kCursorRows, {kCursor, list ? std::min(count(), visible(tab())) : tabCount(), 0u},
                             {x, y, 0.0f, static_cast<float>(list ? kRowH : kTabStep)});
             });
             run.steps.push_back([list] {
@@ -236,7 +262,7 @@ namespace
         run.steps.push_back([=] { return call(kCursorTo, {kCursor, list ? selected() - top() : tab(), moved ? 1u : 0u, atOnce ? 1u : 0u}); });
         if (moved)
         {
-            run.steps.push_back([list] { return call(kCursorLayer, {kCursor, rd(text(list ? kList : kPanel, list ? 0u : kTabText) + kTextLayer) + 1u}); });
+            run.steps.push_back([list] { return call(kCursorLayer, {kCursor, rd(text(list ? windowOf(tab()) : kPanel, list ? 0u : kTabText) + kTextLayer) + 1u}); });
             run.steps.push_back([] { return virtualCall(kCursor, 0x24u); });
         }
     }
@@ -267,14 +293,21 @@ namespace
     void panelTables(Table &t, uint32_t &texts)
     {
         constexpr std::array<uint8_t, 4> kDark{0x36, 0x26, 0x1C, 0xFF}, kGlow{0x80, 0x80, 0x80, 0x40};
-        for (int16_t i = 0; i < static_cast<int16_t>(kTabCount); ++i) // 0..: the open tab's light
+        for (int16_t i = 0; i < static_cast<int16_t>(kAch); ++i) // 0..: the open tab's light
             t.sprite(32, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(kTabY + i * kTabStep), -2, 0u, kGlow);
-        for (int16_t i = 0; i < static_cast<int16_t>(kTabCount); ++i)
+        for (int16_t i = 0; i < static_cast<int16_t>(kAch); ++i)
             t.sprite(22, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(kTabY + i * kTabStep), -1, 0u);
         t.box(44, 0.0f, 0.0f, kPanelW, kPanelH, 0, kDark);
+        const bool ach = ach_page::open();
+        if (ach)
+        {
+            constexpr float kY = kTabY + static_cast<int>(kAch) * kTabStep;
+            t.sprite(32, 0, 0, kTabW, kTabH, kTabX, kY, -2, 0u, kGlow);
+            t.sprite(22, 0, 0, kTabW, kTabH, kTabX, kY, -1, 0u);
+        }
         t.endSprites();
         texts = t.at;
-        for (uint32_t i = 0u; i < kPanelTexts; ++i)
+        for (uint32_t i = 0u; i < (ach ? kNoticeText + kNoticeTexts : kPanelTexts); ++i)
             t.text(18, 20, -4);
         t.endTexts();
     }
@@ -376,13 +409,15 @@ namespace
     {
         constexpr float kMiddle = kPanelW / 2.0f;
         addText(run, kPanel, 0u, word(kWExtras), kMiddle, 24.0f, {0x18u, 0x1Au}, kCream, true, 180.0f);
-        constexpr Word kTabWords[kTabCount] = {kWSkits, kWMusic, kWLog};
-        for (uint32_t t = 0u; t < kTabCount; ++t)
-            addText(run, kPanel, kTabText + t, word(kTabWords[t]), kTabX + kTabW / 2.0f,
+        constexpr Word kTabWords[kTabCount] = {kWSkits, kWMusic, kWLog, kWAch};
+        for (uint32_t t = 0u; t < tabCount(); ++t)
+            addText(run, kPanel, tabText(t), word(kTabWords[t]), kTabX + kTabW / 2.0f,
                     static_cast<float>(kTabY + static_cast<int>(t) * kTabStep) + kTabH / 2.0f, {0x16u, 0x18u}, kRed, true, 170.0f);
         addWindow(run);
         addTab(run);
         addRows(run);
+        if (tab() == kAch)
+            ach_page::addDetail(run);
         addLine(run);
         addHelp(run);
         addCursor(run, true, true);
@@ -436,11 +471,21 @@ namespace
         }
         log_page::addReset(run, ctx);
         window(kLogWindow, &log_page::tables);
+        const bool ach = ach_page::open();
+        if (ach)
+        {
+            ach_page::addReset(run, ctx);
+            window(kAchList, &ach_page::listTables);
+            window(kAchStamps, &ach_page::stampTables);
+            ach_page::addIcons(run);
+        }
         run.steps.push_back([] { const uint32_t next = at(kBParams) + 0x18u; return call(kOpenChild, {kPage, rd(next), kCursor, next, 0u}); });
         std::vector<Place> places{{kSheet, 0.0f, 0.0f}};
         if (!talk)
             places.insert(places.end(), {{kPanel, kPanelX, kPanelY}, {kList, kListX, kListY}});
         places.push_back(log_page::place());
+        if (ach)
+            places.insert(places.end(), {ach_page::listPlace(), ach_page::stampPlace()});
         for (const Place &p : places)
             run.steps.push_back([p] { return call(kAttach, {kPage, p.window}); });
         run.steps.push_back([] { return call(kAttach, {kPage, kCursor}); });
@@ -488,6 +533,12 @@ namespace
             sound(kSoundMove);
             return kRowsNew;
         }
+        if (t == kAch && (repeat & (kPageUp | kPageDown)) != 0u && (trigger & (kCancel | kAccept)) == 0u)
+        {
+            ach_page::turn((repeat & kPageUp) != 0u);
+            sound(kSoundMove);
+            return kRowsNew | kTabNew | kDetailNew | (entries ? kCursorNew : 0u);
+        }
         if (!entries)
         {
             if ((trigger & kCancel) != 0u)
@@ -505,10 +556,10 @@ namespace
             }
             if ((repeat & (kUp | kDown)) == 0u)
                 return 0u;
-            set(kBTab, (t + ((repeat & kUp) != 0u ? kTabCount - 1u : 1u)) % kTabCount);
+            set(kBTab, (t + ((repeat & kUp) != 0u ? tabCount() - 1u : 1u)) % tabCount());
             set(kBMessage, 0u);
             sound(kSoundMove);
-            return kRowsNew | kTabNew | kWindowNew | kLineNew | kHelpNew | kCursorMoves;
+            return kRowsNew | kTabNew | kWindowNew | kLineNew | kHelpNew | kCursorMoves | (tab() == kAch ? kDetailNew : 0u);
         }
         if ((trigger & (kCancel | kLeft)) != 0u)
         {
@@ -518,6 +569,8 @@ namespace
         }
         if ((trigger & kAccept) != 0u)
         {
+            if (t == kAch) // only to be read
+                return 0u;
             if (t == kSkits)
             {
                 const uint16_t id = g_entries.skits[selected()];
@@ -560,7 +613,7 @@ namespace
         set(kBSel, next, t);
         clampList(t);
         sound(kSoundMove);
-        return (top() != first ? kRowsNew : 0u) | (t == kMusic ? kHelpNew : 0u) | kCursorMoves;
+        return (top() != first ? kRowsNew : 0u) | (t == kMusic ? kHelpNew : t == kAch ? kDetailNew : 0u) | kCursorMoves;
     }
     uint32_t follow() // what changes without the pad
     {
@@ -613,6 +666,8 @@ namespace
                 addTab(run);
             if ((dirty & kRowsNew) != 0u)
                 addRows(run);
+            if ((dirty & kDetailNew) != 0u)
+                ach_page::addDetail(run);
             if ((dirty & kLineNew) != 0u)
                 addLine(run);
             if ((dirty & kHelpNew) != 0u)
@@ -620,8 +675,7 @@ namespace
             if ((dirty & (kCursorNew | kCursorMoves)) != 0u)
                 addCursor(run, (dirty & kCursorNew) != 0u, false);
             run.steps.push_back([] {
-                const bool log = tab() == kLog;
-                const uint32_t w = log ? kLogWindow : kList, rows = log ? log_page::visibleRows() : kVisible;
+                const uint32_t w = windowOf(tab()), rows = visible(tab());
                 return call(kArrows, {w, sprite(w, 2u), at(kBPhase), top(), count() > rows ? count() - rows : 0u, 1u});
             });
         }
@@ -658,6 +712,7 @@ namespace
             windows.insert(windows.end(), {kPanel, kList});
         for (const uint32_t w : windows)
             run.steps.push_back([w] { return call(kWindowClose, {w}); });
+        ach_page::addClose(run);
         run.steps.push_back([] { return get(kBLogText) != 0u ? call(kFree, {get(kBLogText)}) : Call{}; });
         run.steps.push_back([] { return virtualCall(kCursor, 0xCu); });
         if (talk)
@@ -668,10 +723,13 @@ namespace
                 g_last.tab = tab(), g_last.focus = get(kBFocus);
                 for (uint32_t t = 0u; t < kTabCount; ++t)
                     g_last.sel[t] = get(kBSel, t), g_last.top[t] = get(kBTop, t);
+                g_last.group = get(kBAchGroup);
             }
             wr(kPanel, kPanelClass);
             wr(kList, kListClass);
             wr(kLogWindow, kLogClass);
+            if (ach_page::open())
+                ach_page::giveBack();
             wr(f + kFSource, get(kBLabel)), wr(f + kFSource + 4u, get(kBLabelTex)); // the camp menu may be open again already
             std::memset(g_ram + (kBlock & kRamMask), 0, kBlockSize);
             bgm_player::leave();
@@ -764,7 +822,7 @@ namespace
         if (rd(f) != kFrameMagic)
         {
             std::fprintf(stderr, "[extras] resume without a frame (sp 0x%08X): the game cannot go on\n", f);
-            runtime->requestStop();
+            ps2x::stopOnError(*runtime);
             return;
         }
         if (!made(f))
@@ -848,6 +906,8 @@ namespace
                 heard_tracks::noteCurrent();
                 readEntries();
                 g_loads = ps2x::savestate::loadCount();
+                set(kBAch, talk == 0u && ach_page::available() ? 1u : 0u);
+                set(kBAchGroup, g_last.group);
                 set(kBTab, talk != 0u ? static_cast<uint32_t>(kLog) : g_last.tab);
                 set(kBFocus, talk != 0u ? static_cast<uint32_t>(kEntries) : g_last.focus);
                 set(kBPlaying, kNone);
@@ -865,7 +925,7 @@ namespace
                 return;
             }
             if (rd(kPanel) == kPlainClass) // never closed by us (a loaded save state): the Sound Test needs its own again
-                wr(kPanel, kPanelClass), wr(kList, kListClass), wr(kLogWindow, kLogClass);
+                wr(kPanel, kPanelClass), wr(kList, kListClass), wr(kLogWindow, kLogClass), ach_page::giveBack();
             if (ours())
                 set(kBState, kNoList);
         }

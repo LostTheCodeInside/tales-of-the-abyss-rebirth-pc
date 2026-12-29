@@ -1,6 +1,7 @@
 #include "achievements.h"
 
 #include "achievements_rules.h"
+#include "recomp_launcher.h"
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
@@ -8,6 +9,7 @@
 
 #include "achievements_file.h" // last: windows.h
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -94,7 +96,22 @@ namespace
     } g_fight;
 
     std::vector<News> g_news;
+    std::mutex g_pageMutex;
+    Page g_page; // seen(): any thread
     Cost g_cost;
+    bool g_report = false;
+    uint32_t g_reportedLoads = 0u;
+
+    // A state can land in a fight, before the next full look at the save.
+    void reportState()
+    {
+        const uint32_t loads = ps2x::savestate::loadCount();
+        if (loads != g_reportedLoads)
+        {
+            g_reportedLoads = loads;
+            recomp::casual(recomp::Reason::State);
+        }
+    }
 
     bool inRam(uint32_t at, uint32_t size) { return at != 0u && at < PS2_RAM_SIZE && size <= PS2_RAM_SIZE - at; }
     uint32_t rd32(uint32_t at)
@@ -140,15 +157,19 @@ namespace
         size_t others = 0u;
         for (size_t i = 0u; i < kAll; ++i)
             others += g_data.has(kRows[i].id) ? 1u : 0u;
-        if (others == kAll)
+        if (others == kAll && !g_cheats.load(std::memory_order_relaxed))
             earn(kAll, news);
         if (news.rows.empty())
             return;
         std::string ids;
         for (const uint8_t id : news.rows)
+        {
             ids += std::string(ids.empty() ? "" : " ") + kRows[id].id;
+            if (g_report)
+                recomp::event(id, g_cost.frames, news.earlier);
+        }
         std::fprintf(stderr, "[achievements] %s: %s\n", news.earlier ? "already earned in this save" : "earned", ids.c_str());
-        if (g_news.size() < 64u)
+        if (g_news.size() < 64u && !recomp::quiet())
             g_news.push_back(std::move(news));
     }
 
@@ -308,6 +329,11 @@ namespace
         const bool state = loads != g_loads, jump = g_look.time < g_time || g_look.time - g_time > kJump;
         if (!g_seen || state || jump) // another save, a new game, a save state
         {
+            if (g_report)
+            {
+                reportState();
+                recomp::saveLoaded(g_cost.frames);
+            }
             const std::string key = keyText(recordsKey(g_look.facts.records.data()));
             const int said = g_fromState.exchange(-1);
             const bool tainted = g_data.isCheated(key) || (state && said == 1);
@@ -340,6 +366,11 @@ namespace
         g_copied = g_copied || s.written;
         const Data written = s.data;
         g_data.root = std::move(s.data.root);
+        // A second game may have added rows to the same file.
+        if (g_report)
+            for (uint8_t i = 0; i < kCount; ++i)
+                if (!g_data.has(kRows[i].id) && s.data.has(kRows[i].id))
+                    recomp::event(i, g_cost.frames, true);
         join(g_data, s.data);
         if (!s.written || !(g_data == written))
             g_dirty = true; // something new came meanwhile, or it goes again
@@ -377,6 +408,23 @@ namespace
     }
 
     bool tainted() { return g_cheats.load(std::memory_order_relaxed) || g_tainted.load(std::memory_order_relaxed); }
+
+    void showPage()
+    {
+        std::vector<Seen> rows(kCount);
+        for (size_t i = 0u; i < kCount; ++i)
+        {
+            Seen &s = rows[i];
+            if (const auto e = g_data.earned.find(std::string_view(kRows[i].id)); e != g_data.earned.end())
+                s.earned = true, s.old = e->second.old, s.at = e->second.at;
+            if (const auto most = g_data.progress.find(std::string_view(kRows[i].id)); most != g_data.progress.end())
+                s.have = most->second;
+            s.met = kRows[i].boss != 0u && g_data.met.contains(kRows[i].boss);
+        }
+        rows[kAll].have = static_cast<uint32_t>(std::count_if(rows.begin(), rows.begin() + kAll, [](const Seen &s) { return s.earned; }));
+        const std::lock_guard<std::mutex> hold(g_pageMutex);
+        g_page.rows.swap(rows);
+    }
 
     // The game's thread: the save's block is ready. Its records are what a later load finds.
     void buildHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -427,7 +475,20 @@ void install(PS2Runtime &runtime, const std::filesystem::path &folder, bool chea
             g_fromState.store(byte == 1u ? 1 : 0);
         });
     g_loads = ps2x::savestate::loadCount();
+    g_report = recomp::start();
+    if (g_report)
+    {
+        g_reportedLoads = g_loads;
+        if (cheatsOn)
+            recomp::casual(recomp::Reason::Cheats);
+        // Both old and live entries on disk predate this session.
+        for (uint8_t i = 0; i < kCount; ++i)
+            if (g_data.has(kRows[i].id))
+                recomp::event(i, 0, true);
+    }
     g_ram = runtime.memory().getRDRAM();
+    showPage();
+    g_page.on = true; // before the game's thread is there
     std::fprintf(stderr, "[achievements] %zu of %zu earned%s\n", g_data.earned.size(), static_cast<size_t>(kCount), cheatsOn ? ", cheats are on: none in this run" : "");
 }
 
@@ -438,6 +499,8 @@ void frame()
     if (g_ram == nullptr)
         return;
     const Clock::time_point t0 = Clock::now();
+    if (g_report)
+        reportState();
     if (const uint32_t game = gameBlock(); game != 0u)
         fightFrame(game);
     if (t0 >= g_nextLook)
@@ -445,6 +508,7 @@ void frame()
         g_nextLook = t0 + kEvery;
         look();
         writeFrame(t0);
+        showPage();
     }
     const uint64_t ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count());
     ++g_cost.frames;
@@ -462,6 +526,12 @@ void close()
     writeFrame(Clock::now());
     if (g_writing.valid())
         adopt(g_writing.get());
+    if (g_report)
+    {
+        reportState();
+        recomp::stop();
+        g_report = false;
+    }
     if (g_cost.frames != 0u)
         std::fprintf(stderr, "[achievements] cost: %.2f us a frame, worst %.0f us, %llu full looks of %.1f us\n", g_cost.totalNs / 1000.0 / static_cast<double>(g_cost.frames),
                      g_cost.worstNs / 1000.0, static_cast<unsigned long long>(g_cost.evals), g_cost.evals ? g_cost.evalNs / 1000.0 / static_cast<double>(g_cost.evals) : 0.0);
@@ -471,7 +541,18 @@ void close()
 void cheated(const char *why)
 {
     if (!g_cheats.exchange(true))
+    {
+        recomp::casual(recomp::Reason::Debug);
         std::fprintf(stderr, "[achievements] %s: nothing is earned in this run from here on\n", why);
+    }
+}
+
+Page seen()
+{
+    const std::lock_guard<std::mutex> hold(g_pageMutex);
+    Page page = g_page;
+    page.cheats = g_cheats.load(std::memory_order_relaxed);
+    return page;
 }
 
 std::vector<News> takeNews() { return std::exchange(g_news, {}); }

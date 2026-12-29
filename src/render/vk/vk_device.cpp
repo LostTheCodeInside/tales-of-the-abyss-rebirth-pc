@@ -41,6 +41,12 @@
 #include "gs_draw_vs_spirv.h"
 #include "gs_draw_vs_vu1_cut_spirv.h"
 #include "gs_draw_vs_vu1_spirv.h"
+#ifndef TOA_RENDER_NO_SHADOW_SPIRV // a macOS prebuilt shader dir without the four: PS2X_NATIVE_SHADOWS is compiled out
+#include "gs_shadow_ps_mask_spirv.h"
+#include "gs_shadow_ps_spirv.h"
+#include "gs_shadow_vs_mask_spirv.h"
+#include "gs_shadow_vs_mask_vu1_spirv.h"
+#endif
 #ifndef TOA_RENDER_NO_GSROUND_SPIRV // a macOS prebuilt shader dir without the two variants: PS2X_NATIVE_GS_ROUNDING is compiled out
 #include "gs_draw_ps_exact_gsround_spirv.h"
 #include "gs_draw_ps_gsround_spirv.h"
@@ -80,6 +86,7 @@
 #include "../gs_present_direct.h"
 #ifndef TOA_RENDER_NO_WARP_SPIRV // a macOS prebuilt shader dir without the warp headers: the warp is compiled out
 #include "gs_warp_luma_spirv.h"
+#include "gs_warp_fade_spirv.h"
 #include "gs_warp_flow1_spirv.h"
 #include "gs_warp_flow2_spirv.h"
 #include "gs_warp_flowfilt_spirv.h"
@@ -94,6 +101,9 @@
 #endif
 #ifndef TOA_RENDER_NO_FXAA_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_FXAA is compiled out
 #include "gs_fxaa_cs_spirv.h"
+#endif
+#ifndef TOA_RENDER_NO_SMOOTH_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_TITLE_SMOOTH is compiled out
+#include "gs_smooth_cs_spirv.h"
 #endif
 #ifndef TOA_RENDER_NO_SHARP_SPIRV // a macOS prebuilt shader dir without it: PS2X_NATIVE_PRESENT_SHARP is compiled out
 #include "gs_sharp_cs_spirv.h"
@@ -577,6 +587,11 @@ namespace toa::render
             bool clearTarget(Texture &target, uint32_t value) override;
             bool clearTargetSupported() const override { return true; }
             bool ownPixelSupported() const override { return m_psExactOwn != VK_NULL_HANDLE; }
+            bool shadowSupported() const override;
+            bool warmShadow(uint32_t width, uint32_t height, std::unique_ptr<Texture> &mask, std::unique_ptr<Texture> &depth, std::unique_ptr<Texture> &texture) override;
+            void chunkPoint() override;
+            bool chunkIdle() override;
+            bool m_chunkDrawn = false; // a draw was recorded since the last submission
             bool addBlendSupported() const override { return m_psAdd != VK_NULL_HANDLE; }
             bool copyTarget(Texture &to, Texture &from, const Rect *areas, uint32_t count) override;
             bool targetCopySupported() const override { return m_exactSupported; }
@@ -861,6 +876,7 @@ namespace toa::render
             VkDescriptorSet m_frameSet = VK_NULL_HANDLE;
             VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
             VkPipelineLayout m_addLayout = VK_NULL_HANDLE; // ps_add: the same, and set 3 = Texture::bounds
+            VkShaderModule m_shadowModules[4] = {}; // gs_shadow.hlsl: vs_mask, vs_mask_vu1, ps_mask, ps_shadow; made by warmShadow
             VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_psAdd = VK_NULL_HANDLE, m_psAddLean = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE,
                            m_vsVu1Cut = VK_NULL_HANDLE;
             // copyTargetToTexture (exact mode): cs_texels, its sets from a pool reset at every submission.
@@ -893,6 +909,19 @@ namespace toa::render
                 uint64_t pictures = 0, kept = 0; // smoothed, and of these with the text / HUD cells known (one line at the end)
             };
             FxaaState m_fxaa;
+            // PresentMerge::smooth (PS2X_NATIVE_TITLE_SMOOTH, gs_smooth.hlsl), made on the first title screen. Alone: the merge writes fxaa's scratch, the pass the picture. With the
+            // edges too: the merge writes the picture, this pass the scratch, the edges the picture again.
+            struct SmoothState
+            {
+                bool tried = false;
+                VkShaderModule module = VK_NULL_HANDLE;
+                VkPipeline pipe = VK_NULL_HANDLE;
+                uint64_t pictures = 0;
+            };
+            SmoothState m_smooth;
+            bool smoothReady();
+            bool passScratch(uint32_t width, uint32_t height, VkTexture *&scratch);
+            void smoothPass(VkDescriptorSet set, VkTexture &from, const PresentMerge &merge);
             // PS2X_MOVIE_UPSCALE (anime4k-build-1219, vk_movie_upscale.inc): made at the first movie frame, never before
             std::unique_ptr<MovieUpscaleState> m_a4k;
             bool m_a4kWindow = false;
@@ -943,9 +972,9 @@ namespace toa::render
                 bool tried = false, ok = false;
                 VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
                 VkPipelineLayout layout = VK_NULL_HANDLE;
-                VkShaderModule modules[6] = {};
-                VkPipeline pipes[6] = {}; // luma, flow1, flow2, flowfilt, warp, warp with WARP_NEAR (made with PS2X_FRAME_RATE_WARP_REAL=1 / 2 only)
-                int showPipe = 4;         // the pipeline of an in-between show: 4, or 5 with that knob
+                VkShaderModule modules[7] = {};
+                VkPipeline pipes[7] = {}; // luma, flow1, flow2, flowfilt, warp, fade, warp with WARP_NEAR (made with PS2X_FRAME_RATE_WARP_REAL=1 / 2 only)
+                int showPipe = 4;         // the pipeline of an in-between show: 4, or 6 with that knob
                 VkDescriptorPool pool = VK_NULL_HANDLE;
                 VkDescriptorSet keepSets[kFlights] = {};
                 VkDescriptorSet showSets[kMaxSlots] = {};
@@ -1161,7 +1190,7 @@ namespace toa::render
             void markGpu(uint8_t kind);
             uint64_t m_timingMask = 0;
             bool m_timingBar = false; // the timestamps are on for the FPS bar's GPU field (while it shows) and the texture network's budget (while it runs)
-            bool timingNow() const { return m_timingPool && (!m_timingBar || ps2_host_display::fpsBarVisible() || texUpscaleWantsGpuTime()); }
+            bool timingNow() const { return m_timingPool && (!m_timingBar || ps2_host_display::fpsBarVisible() || texUpscaleWantsGpuTime() || nativeGpuTiming().wantShadows.load(std::memory_order_relaxed)); }
             void initTiming();
             void readTiming(uint32_t pair);
             // L1 (PS2X_NATIVE_SUBMIT_CHUNK_MS=<ms>, default 0 = one submission per field, as before): a draw recorded <ms> or more after the
@@ -1363,6 +1392,9 @@ namespace toa::render
                     std::fprintf(stderr, "[gs] native add lean: %llu of these draws (PS2X_NATIVE_ADD_LEAN)\n", static_cast<unsigned long long>(m_addLeanDraws));
                 if (m_psExact)
                     vk.vkDestroyShaderModule(m_device, m_psExact, nullptr);
+                for (VkShaderModule m : m_shadowModules)
+                    if (m)
+                        vk.vkDestroyShaderModule(m_device, m, nullptr);
                 if (m_vsVu1)
                     vk.vkDestroyShaderModule(m_device, m_vsVu1, nullptr);
                 if (m_vsVu1Cut)
@@ -1401,6 +1433,10 @@ namespace toa::render
                     m_warp.fine.reset(), m_warp.fineMed.reset();
                 a4kTeardown();
                 m_fxaa.scratch.reset();
+                if (m_smooth.pipe)
+                    vk.vkDestroyPipeline(m_device, m_smooth.pipe, nullptr);
+                if (m_smooth.module)
+                    vk.vkDestroyShaderModule(m_device, m_smooth.module, nullptr);
                 if (m_fxaa.pipe)
                     vk.vkDestroyPipeline(m_device, m_fxaa.pipe, nullptr);
                 if (m_fxaa.module)
@@ -1798,6 +1834,9 @@ namespace toa::render
 #ifndef TOA_RENDER_NO_MERGE_DIRECT_SPIRV
                 TOA_PC_BLOB(kGsPresentDirectCsSpirv),
 #endif
+#ifndef TOA_RENDER_NO_SHADOW_SPIRV
+                TOA_PC_BLOB(kGsShadowVsMaskSpirv), TOA_PC_BLOB(kGsShadowVsMaskVu1Spirv), TOA_PC_BLOB(kGsShadowPsMaskSpirv), TOA_PC_BLOB(kGsShadowPsSpirv),
+#endif
 #ifndef TOA_RENDER_NO_OWN_SPIRV
                 TOA_PC_BLOB(kGsDrawPsExactOwnSpirv), TOA_PC_BLOB(kGsDrawPsExactOwnGsRoundSpirv),
 #endif
@@ -1814,7 +1853,7 @@ namespace toa::render
                 TOA_PC_BLOB(kGsMemoryDecodeSpirv), TOA_PC_BLOB(kGsMemoryLoadSpirv), TOA_PC_BLOB(kGsMemoryMergeSpirv),
                 TOA_PC_BLOB(kGsMemoryStoreSpirv), TOA_PC_BLOB(kGsOverlayPsSpirv), TOA_PC_BLOB(kGsOverlayVsSpirv), TOA_PC_BLOB(kGsPresentCsSpirv),
 #ifndef TOA_RENDER_NO_WARP_SPIRV
-                TOA_PC_BLOB(kGsWarpLumaSpirv), TOA_PC_BLOB(kGsWarpFlow1Spirv), TOA_PC_BLOB(kGsWarpFlow2Spirv), TOA_PC_BLOB(kGsWarpFlowfiltSpirv),
+                TOA_PC_BLOB(kGsWarpLumaSpirv), TOA_PC_BLOB(kGsWarpFadeSpirv), TOA_PC_BLOB(kGsWarpFlow1Spirv), TOA_PC_BLOB(kGsWarpFlow2Spirv), TOA_PC_BLOB(kGsWarpFlowfiltSpirv),
                 TOA_PC_BLOB(kGsWarpWarpSpirv),
 #ifndef TOA_RENDER_NO_WARP_NEAR_SPIRV
                 TOA_PC_BLOB(kGsWarpNearSpirv),
@@ -1826,6 +1865,9 @@ namespace toa::render
 #endif
 #ifndef TOA_RENDER_NO_FXAA_SPIRV
                 TOA_PC_BLOB(kGsFxaaCsSpirv),
+#endif
+#ifndef TOA_RENDER_NO_SMOOTH_SPIRV
+                TOA_PC_BLOB(kGsSmoothCsSpirv),
 #endif
 #ifndef TOA_RENDER_NO_SHARP_SPIRV
                 TOA_PC_BLOB(kGsSharpCsSpirv),
@@ -2663,6 +2705,7 @@ namespace toa::render
             wait = wait || syncSubmits;
             const bool chunk = m_chunkNow, flush = m_flushNow; // L1: this submission's tags (taken first: a submission inside is not it)
             m_chunkNow = m_flushNow = false;
+            m_chunkDrawn = false;
             if (!flushPending())
                 return false;
             const WaitSite site = m_site;
@@ -2798,7 +2841,7 @@ namespace toa::render
                     if (!m_spanSpare.buffer)
                         m_spanSpare = next.span;
                     else
-                        freeBuffer(next.span);
+                        done.span = next.span; // that one went without: freed here, it would be made again in play (22 MB, up to 27 ms)
                 }
                 else
                 {
@@ -2841,7 +2884,7 @@ namespace toa::render
         // meanwhile (a show's work) is queued behind one chunk at most. A busy seat is passed (probed again 50 us later, at a draw).
         bool VulkanDevice::chunkDue()
         {
-            if (!m_cmdOpen)
+            if (!m_cmdOpen || m_spanOpen) // held draws being recorded: their vertex buffer stays with the recording, so the submission waits for the span's end
                 return false;
             const auto now = std::chrono::steady_clock::now();
             if (m_chunkStart == std::chrono::steady_clock::time_point{})
@@ -3405,6 +3448,79 @@ namespace toa::render
             return false;
         }
 
+        bool VulkanDevice::chunkIdle()
+        {
+            for (uint32_t k = 1; m_chunkMs > 0.0 && k < kFlights; ++k)
+            {
+                const Flight &f = m_flights[(m_flight + k) % kFlights];
+                if (f.pending && vk.vkGetFenceStatus(m_device, f.fence) != VK_SUCCESS)
+                    return false;
+            }
+            return true;
+        }
+
+        void VulkanDevice::chunkPoint()
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (m_chunkMs <= 0.0 || !m_error.empty() || !m_cmdOpen || !m_chunkDrawn || m_chunkStart == std::chrono::steady_clock::time_point{} ||
+                std::chrono::duration<double, std::milli>(now - m_chunkStart).count() < 0.25 * m_chunkMs || now - m_chunkProbe < std::chrono::microseconds(50))
+                return;
+            if (!chunkIdle())
+            {
+                m_chunkProbe = now;
+                return;
+            }
+            m_chunkNow = true;
+            drain();
+        }
+
+        bool VulkanDevice::shadowSupported() const
+        {
+#ifndef TOA_RENDER_NO_SHADOW_SPIRV
+            return m_exactSupported;
+#else
+            return false;
+#endif
+        }
+
+        bool VulkanDevice::warmShadow(uint32_t width, uint32_t height, std::unique_ptr<Texture> &mask, std::unique_ptr<Texture> &depth, std::unique_ptr<Texture> &texture)
+        {
+            if (!m_error.empty() || !shadowSupported())
+                return false;
+            bool made = true;
+#ifndef TOA_RENDER_NO_SHADOW_SPIRV
+            const std::pair<const void *, size_t> codes[4] = {{kGsShadowVsMaskSpirv, sizeof(kGsShadowVsMaskSpirv)}, {kGsShadowVsMaskVu1Spirv, sizeof(kGsShadowVsMaskVu1Spirv)},
+                                                              {kGsShadowPsMaskSpirv, sizeof(kGsShadowPsMaskSpirv)}, {kGsShadowPsSpirv, sizeof(kGsShadowPsSpirv)}};
+            for (size_t i = 0; made && i < 4u; ++i)
+            {
+                VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                info.codeSize = codes[i].second;
+                info.pCode = static_cast<const uint32_t *>(codes[i].first);
+                made = m_shadowModules[i] || vk.vkCreateShaderModule(m_device, &info, nullptr, &m_shadowModules[i]) == VK_SUCCESS;
+            }
+#endif
+            PipelineKey key;
+            key.exact = true;
+            for (const auto &[shadow, vu1] : {std::pair<uint8_t, bool>{1u, false}, {1u, true}, {2u, false}})
+            {
+                key.shadow = shadow;
+                key.vu1 = vu1;
+                made = made && pipeline(key) != VK_NULL_HANDLE;
+            }
+            const std::vector<uint32_t> zero(static_cast<size_t>(width) * height, 0u);
+            made = made && (mask = createTarget(width, height, Format::R32U, zero.data())) != nullptr;
+            made = made && (depth = createTarget(width, height, Format::R32U, zero.data())) != nullptr;
+            made = made && (texture = createTexture(width / 2u, height / 2u, nullptr, true)) != nullptr;
+            if (made)
+                return true;
+            std::fprintf(stderr, "[gs] native shadows: not available (%s)\n", m_error.c_str());
+            mask.reset();
+            depth.reset();
+            texture.reset();
+            m_error.clear(); // the picture does not need them
+            return false;
+        }
+
         std::unique_ptr<Buffer> VulkanDevice::createBuffer(const void *data, uint32_t bytes)
         {
             ClassScope clsScope_(m_cls, NativeDeviceClasses::CreateBuffer); // R0c
@@ -3733,6 +3849,18 @@ namespace toa::render
             stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             stages[1].module = key.exact ? (key.add ? (key.lean ? m_psAddLean : m_psAdd) : key.own ? m_psExactOwn : m_psExact) : m_ps;
             stages[1].pName = key.exact ? (key.add ? "ps_add" : "ps_exact") : "ps";
+            if (key.shadow == 1u)
+            {
+                stages[0].module = m_shadowModules[key.vu1 ? 1 : 0];
+                stages[0].pName = key.vu1 ? "vs_mask_vu1" : "vs_mask";
+                stages[1].module = m_shadowModules[2];
+                stages[1].pName = "ps_mask";
+            }
+            else if (key.shadow == 2u)
+            {
+                stages[1].module = m_shadowModules[3];
+                stages[1].pName = "ps_shadow";
+            }
             const VkVertexInputBindingDescription vb{0, sizeof(GpuVertex), VK_VERTEX_INPUT_RATE_VERTEX};
             const VkVertexInputAttributeDescription attributes[4] = {
                 {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(GpuVertex, x)},
@@ -4044,6 +4172,7 @@ namespace toa::render
             }
             if (!p)
                 return;
+            m_chunkDrawn = true;
             if (bytes && !inSpan)
                 std::memcpy(static_cast<uint8_t *>(m_ring.mapped) + m_ringUsed, d.vertices, bytes);
             // Only what changed since the last draw of the rendering scope (a game field has thousands of draws).
@@ -5143,6 +5272,8 @@ namespace toa::render
                              m_noExclusive ? "; exclusive fullscreen disallowed" : "");
             std::fprintf(stderr, "[gs] native edge smoothing: %llu pictures smoothed, %llu of them around text and HUD\n",
                          static_cast<unsigned long long>(m_fxaa.pictures), static_cast<unsigned long long>(m_fxaa.kept));
+            if (m_smooth.pictures)
+                std::fprintf(stderr, "[gs] native title smoothing: %llu pictures\n", static_cast<unsigned long long>(m_smooth.pictures));
             m_presentStats = PresentStats{};
             destroySwapchain();
             destroyOverlay();
@@ -6043,17 +6174,21 @@ namespace toa::render
             if (!a4k && merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
                 return PresentResult::Failed;
             const bool fxaaOn = scratch != nullptr;
+            const bool smoothOn = !a4k && merge.smooth && smoothReady();
+            if (smoothOn && !scratch && !passScratch(merge.width, merge.height, scratch))
+                return PresentResult::Failed;
+            const bool bothOn = fxaaOn && smoothOn; // the merge writes the picture itself then
             if (a4k)
                 scratch = m_a4k->merged.get();
-            const uint32_t setCount = fxaaOn ? 2u : 1u;
+            const uint32_t setCount = 1u + (fxaaOn ? 1u : 0u) + (smoothOn ? 1u : 0u);
             if (m_texelsSets + 2u * setCount > kTexelsSets && (m_site = WaitSite::PresentTexelsSets, !drain())) // the pool is reset when the submission is done
                 return PresentResult::Failed;
-            const VkDescriptorSetLayout setLayouts[2] = {m_mergeSetLayout, m_mergeSetLayout};
+            const VkDescriptorSetLayout setLayouts[3] = {m_mergeSetLayout, m_mergeSetLayout, m_mergeSetLayout};
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = m_texelsPool;
             ai.descriptorSetCount = setCount;
             ai.pSetLayouts = setLayouts;
-            VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+            VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             VkResult r = vk.vkAllocateDescriptorSets(m_device, &ai, sets);
             const VkDescriptorSet set = sets[0];
             if (r != VK_SUCCESS)
@@ -6065,7 +6200,7 @@ namespace toa::render
             VkTexture &image = *slot.image;
             const VkDescriptorImageInfo images[3] = {{VK_NULL_HANDLE, sources[0]->view, VK_IMAGE_LAYOUT_GENERAL},
                                                      {VK_NULL_HANDLE, sources[1]->view, VK_IMAGE_LAYOUT_GENERAL},
-                                                     {VK_NULL_HANDLE, scratch ? scratch->view : image.view, VK_IMAGE_LAYOUT_GENERAL}};
+                                                     {VK_NULL_HANDLE, scratch && !bothOn ? scratch->view : image.view, VK_IMAGE_LAYOUT_GENERAL}};
             VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             wr.dstSet = set;
             wr.descriptorCount = 3;
@@ -6074,6 +6209,8 @@ namespace toa::render
             vk.vkUpdateDescriptorSets(m_device, 1, &wr, 0, nullptr);
             if (fxaaOn)
                 fxaaBind(sets[1], *scratch, image);
+            if (smoothOn)
+                fxaaBind(sets[setCount - 1u], bothOn ? image : *scratch, bothOn ? *scratch : image);
             if (a4k && !a4kTargetSet(image, a4kSet))
                 return PresentResult::Skipped; // said once; the next present is the plain one
 
@@ -6121,6 +6258,8 @@ namespace toa::render
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
+            if (smoothOn)
+                smoothPass(sets[setCount - 1u], bothOn ? image : *scratch, merge);
             if (fxaaOn)
                 fxaaPass(sets[1], *scratch, merge);
             if (a4k)
@@ -6201,6 +6340,13 @@ namespace toa::render
             }
             if (!m_fxaa.pipe)
                 return true;
+            return passScratch(width, height, scratch);
+#endif
+        }
+
+        // The picture between two passes, of the picture's size.
+        bool VulkanDevice::passScratch(uint32_t width, uint32_t height, VkTexture *&scratch)
+        {
             if (!m_fxaa.scratch || m_fxaa.scratch->width != width || m_fxaa.scratch->height != height)
             {
                 m_fxaa.scratch = createImage(width, height, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -6209,7 +6355,63 @@ namespace toa::render
             }
             scratch = m_fxaa.scratch.get();
             return true;
+        }
+
+        // ---- PresentMerge::smooth (gs_smooth.hlsl) ----
+
+        bool VulkanDevice::smoothReady()
+        {
+#ifdef TOA_RENDER_NO_SMOOTH_SPIRV
+            if (!m_smooth.tried)
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TITLE_SMOOTH: not built in, ignored\n");
+            m_smooth.tried = true;
+#else
+            if (!m_smooth.tried)
+            {
+                m_smooth.tried = true;
+                std::vector<uint32_t> words((sizeof(kGsSmoothCsSpirv) + 3) / 4);
+                std::memcpy(words.data(), kGsSmoothCsSpirv, sizeof(kGsSmoothCsSpirv));
+                VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                smi.codeSize = sizeof(kGsSmoothCsSpirv);
+                smi.pCode = words.data();
+                // a module or a pipeline that cannot be made leaves the title screen as it is, it does not stop the present
+                const auto ignored = [](const char *call, VkResult result)
+                {
+                    std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TITLE_SMOOTH: %s failed (%s), ignored\n", call, resultName(result));
+                    return false;
+                };
+                VkResult r = vk.vkCreateShaderModule(m_device, &smi, nullptr, &m_smooth.module);
+                if (r != VK_SUCCESS)
+                {
+                    m_smooth.module = VK_NULL_HANDLE;
+                    return ignored("vkCreateShaderModule", r);
+                }
+                VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                ci.stage.module = m_smooth.module;
+                ci.stage.pName = "cs_smooth";
+                ci.layout = m_mergeLayout;
+                if ((r = vk.vkCreateComputePipelines(m_device, m_pipeCache, 1, &ci, nullptr, &m_smooth.pipe)) != VK_SUCCESS)
+                {
+                    m_smooth.pipe = VK_NULL_HANDLE;
+                    return ignored("vkCreateComputePipelines", r);
+                }
+                std::fprintf(stderr, "[gs] native: PS2X_NATIVE_TITLE_SMOOTH: the title screen's colour steps are smoothed\n");
+            }
 #endif
+            return m_smooth.pipe != VK_NULL_HANDLE;
+        }
+
+        void VulkanDevice::smoothPass(VkDescriptorSet set, VkTexture &from, const PresentMerge &merge)
+        {
+            ++m_smooth.pictures;
+            barrier(m_cmd, from, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_GENERAL); // after the merge's write
+            vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_smooth.pipe);
+            vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
+            const uint32_t size[4] = {merge.width, merge.height, std::max(merge.scale, 1u) * 80u / 3u, 0u}; // the reach: 27 pixels of the game's own picture
+            vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+            vk.vkCmdDispatch(m_cmd, (merge.width + 7u) / 8u, (merge.height + 7u) / 8u, 1);
         }
 
         void VulkanDevice::fxaaBind(VkDescriptorSet set, VkTexture &scratch, VkTexture &image)
@@ -6445,7 +6647,7 @@ namespace toa::render
                 const char *entry;
             };
             // PS2X_FRAME_RATE_WARP_REAL=1 / 2 (battle-smooth-1128, default off): the shows use cs_warp's WARP_NEAR variant (the nearer
-            // real picture on moving pixels the flow does not carry); unset, the sixth pipeline is not made and nothing changes.
+            // real picture on moving pixels the flow does not carry); unset, the seventh pipeline is not made and nothing changes.
             const char *realEnv = std::getenv("PS2X_FRAME_RATE_WARP_REAL");
             bool nearWanted = realEnv && (realEnv[0] == '1' || realEnv[0] == '2') && realEnv[1] == '\0';
 #ifdef TOA_RENDER_NO_WARP_NEAR_SPIRV
@@ -6458,13 +6660,14 @@ namespace toa::render
             const unsigned char *nearCode = kGsWarpNearSpirv;
             const size_t nearSize = sizeof(kGsWarpNearSpirv);
 #endif
-            const Code codes[6] = {{kGsWarpLumaSpirv, sizeof(kGsWarpLumaSpirv), "cs_luma"},
+            const Code codes[7] = {{kGsWarpLumaSpirv, sizeof(kGsWarpLumaSpirv), "cs_luma"},
                                    {kGsWarpFlow1Spirv, sizeof(kGsWarpFlow1Spirv), "cs_flow1"},
                                    {kGsWarpFlow2Spirv, sizeof(kGsWarpFlow2Spirv), "cs_flow2"},
                                    {kGsWarpFlowfiltSpirv, sizeof(kGsWarpFlowfiltSpirv), "cs_flowfilt"},
                                    {kGsWarpWarpSpirv, sizeof(kGsWarpWarpSpirv), "cs_warp"},
+                                   {kGsWarpFadeSpirv, sizeof(kGsWarpFadeSpirv), "cs_fade"},
                                    {nearCode, nearSize, "cs_warp"}};
-            for (int i = 0; i < (nearWanted ? 6 : 5); ++i)
+            for (int i = 0; i < (nearWanted ? 7 : 6); ++i)
             {
                 std::vector<uint32_t> words((codes[i].size + 3) / 4);
                 std::memcpy(words.data(), codes[i].code, codes[i].size);
@@ -6484,7 +6687,7 @@ namespace toa::render
             }
             if (nearWanted)
             {
-                m_warp.showPipe = 5;
+                m_warp.showPipe = 6;
                 std::fprintf(stderr, "[gs] native warp: PS2X_FRAME_RATE_WARP_REAL=%c: moving pixels the flow does not carry show the nearer real picture\n", realEnv[0]);
             }
             constexpr uint32_t sets = kFlights + kMaxSlots;
@@ -6529,7 +6732,7 @@ namespace toa::render
                 if (!m_warp.ring[i] || !m_warp.luma[i])
                     return false;
             }
-            m_warp.coarse = createImage(20, 14, VK_FORMAT_R32G32B32A32_SINT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
+            m_warp.coarse = createImage(20, 15, VK_FORMAT_R32G32B32A32_SINT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
             m_warp.fine = createImage(40, 28, VK_FORMAT_R32G32B32A32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
             m_warp.fineMed = createImage(40, 28, VK_FORMAT_R32G32B32A32_SFLOAT, storage, VK_IMAGE_ASPECT_COLOR_BIT);
             if (!m_warp.coarse || !m_warp.fine || !m_warp.fineMed)
@@ -6618,17 +6821,21 @@ namespace toa::render
             if (!a4k && merge.fxaa && !fxaaScratch(merge.width, merge.height, scratch))
                 return PresentResult::Failed;
             const bool fxaaOn = scratch != nullptr;
+            const bool smoothOn = !a4k && merge.smooth && smoothReady();
+            if (smoothOn && !scratch && !passScratch(merge.width, merge.height, scratch))
+                return PresentResult::Failed;
+            const bool bothOn = fxaaOn && smoothOn; // the merge writes the picture itself then
             if (a4k)
                 scratch = m_a4k->merged.get();
-            const uint32_t setCount = fxaaOn ? 2u : 1u;
+            const uint32_t setCount = 1u + (fxaaOn ? 1u : 0u) + (smoothOn ? 1u : 0u);
             if (m_texelsSets + 2u * setCount > kTexelsSets && (m_site = WaitSite::PresentTexelsSets, !drain()))
                 return PresentResult::Failed;
-            const VkDescriptorSetLayout setLayouts[2] = {m_mergeSetLayout, m_mergeSetLayout};
+            const VkDescriptorSetLayout setLayouts[3] = {m_mergeSetLayout, m_mergeSetLayout, m_mergeSetLayout};
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = m_texelsPool;
             ai.descriptorSetCount = setCount;
             ai.pSetLayouts = setLayouts;
-            VkDescriptorSet sets[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+            VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
             VkResult r = vk.vkAllocateDescriptorSets(m_device, &ai, sets);
             const VkDescriptorSet set = sets[0];
             if (r != VK_SUCCESS)
@@ -6646,7 +6853,7 @@ namespace toa::render
             VkTexture &image = *m_warp.ring[idx];
             const VkDescriptorImageInfo images[3] = {{VK_NULL_HANDLE, sources[0]->view, VK_IMAGE_LAYOUT_GENERAL},
                                                      {VK_NULL_HANDLE, sources[1]->view, VK_IMAGE_LAYOUT_GENERAL},
-                                                     {VK_NULL_HANDLE, scratch ? scratch->view : image.view, VK_IMAGE_LAYOUT_GENERAL}};
+                                                     {VK_NULL_HANDLE, scratch && !bothOn ? scratch->view : image.view, VK_IMAGE_LAYOUT_GENERAL}};
             VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             wr.dstSet = set;
             wr.descriptorCount = 3;
@@ -6655,6 +6862,8 @@ namespace toa::render
             vk.vkUpdateDescriptorSets(m_device, 1, &wr, 0, nullptr);
             if (fxaaOn)
                 fxaaBind(sets[1], *scratch, image);
+            if (smoothOn)
+                fxaaBind(sets[setCount - 1u], bothOn ? image : *scratch, bothOn ? *scratch : image);
             if (a4k && !a4kTargetSet(image, a4kSet))
                 return PresentResult::Skipped; // said once; the next present is the plain one
 
@@ -6702,6 +6911,8 @@ namespace toa::render
             vk.vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_mergeLayout, 0, 1, &set, 0, nullptr);
             vk.vkCmdPushConstants(m_cmd, m_mergeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(k), &k);
             vk.vkCmdDispatch(m_cmd, (mergeW + 7u) / 8u, (mergeH + 7u) / 8u, 1);
+            if (smoothOn)
+                smoothPass(sets[setCount - 1u], bothOn ? image : *scratch, merge);
             if (fxaaOn)
                 fxaaPass(sets[1], *scratch, merge);
             if (a4k)
@@ -6730,6 +6941,9 @@ namespace toa::render
             {
                 warpMemoryBarrier(m_cmd);
                 markGpu(kWarpKindBase + 2u);
+                vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_warp.pipes[5]); // a fade between the two? (row 14 of coarse)
+                vk.vkCmdDispatch(m_cmd, 1u, 1u, 1);
+                warpMemoryBarrier(m_cmd);
                 vk.vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_warp.pipes[1]);
                 vk.vkCmdDispatch(m_cmd, 20u, 14u, 1);
                 warpMemoryBarrier(m_cmd);

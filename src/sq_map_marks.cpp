@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -50,8 +51,8 @@ extern PS2Runtime::RecompiledFunction g_ps2RecompiledFunctionTable_field[];
 // the entry's alpha (solid while the map is fully shown, fading with it).
 //
 // A side-quest mark is a pin: its tail ends on the dot. The star and the mark of one place are a fixed pair: the star close to
-// the dot as when it is alone, the pin beside it. Marks keep clear of other dots, of the plates and of the player's arrow, which
-// the game draws over them.
+// the dot as when it is alone, the pin beside it. Marks keep clear of other dots and of the plates, and stay on
+// their side while the player moves; the game draws the player's arrow over them.
 // The game's own 4:3 picture may be shown wider (Aspect 16:9 or stretch with the wide view off). The marks are made narrower
 // by as much, so they stay round, and stand on whole render pixels, so the "!" looks the same at every place.
 //
@@ -92,7 +93,6 @@ namespace
     constexpr float kWorldUnits = 108800.0f;  // once round the world
     constexpr uint32_t kView = 0x8E498u - kLess;      // 0 corner map, 1 large map, 2 none
     constexpr uint32_t kWorkSize = 0x8E4A0u - kLess;
-    constexpr uint32_t kLeaderX = 0x574u, kLeaderY = 0x57Cu; // the player on the map, world units from its middle
     // entry
     constexpr uint32_t kPosX = 0x10u, kPosY = 0x14u, kPosZ = 0x18u, kType = 9u, kTextured = 0xAu, kOn = 0xBu, kUsed = 0xCu; // bytes; our tag: 0xD..0xF
     constexpr uint32_t kW = 0x1Cu, kH = 0x20u, kPivotX = 0x24u, kPivotY = 0x28u, kColor = 0x38u, kColorStep = 0xCu;
@@ -132,7 +132,6 @@ namespace
     constexpr float kStarRadius[2] = {6.5f, 5.72f};
     // From the dot's middle to a mark's, and to the tip of its tail; 1 = the mark's radius.
     constexpr float kPinReach = 2.16f, kTip = 0.42f;
-    constexpr float kArrow = 9.0f; // the player's arrow, half its length
     constexpr float kMapUnit[2] = {0.5f, 0.75f}; // one map pixel
     constexpr float kWorld = 512.0f;             // map pixels round the world
     // Where the game shows a place's name over the large map, and "Enter" under its right end, in its 512 x 448 picture.
@@ -319,32 +318,37 @@ namespace
         });
     }
 
-    // Where each mark last stood, so that it does not go to and fro while the player's arrow passes.
-    struct Kept
-    {
-        float mapX, mapY;
-        uint32_t view;
-        int side;
-    };
-    std::vector<Kept> g_kept;
+    uint64_t mix(uint64_t h, uint32_t v) { return (h ^ v) * 0x100000001B3ull; }
 
-    // Each mark goes beside its dot: above it, or the first of the eight sides where it covers no other dot or mark, is not
-    // under a plate and not under the player's arrow; with no such side the one with the least of that, the star counting most.
+    // The marks of the last tick, the view and the picture's shape, and the side of each: as long as the same marks are shown no
+    // side changes, whatever moves or is found beside them.
+    uint64_t g_shownMarks = 0u;
+    std::vector<int> g_sides;
+
+    // Each mark goes beside its dot: above it, or the first of the eight sides where it covers no other dot or mark and is not
+    // under a plate; with no such side the one with the least of that, the star counting most.
     // The star and the mark of the same dot (the first two) go as a pair: the star above, below, right or left, the pin on one
     // of its two sides. A star without a dot stands on its place. All in units as the picture is shown.
-    void layOut(Scan &s, std::vector<Mark> &marks, uint32_t view, float leaderX, float leaderY)
+    void layOut(Scan &s, std::vector<Mark> &marks, uint32_t view)
     {
         const float unit = kMapUnit[view], round = view == 0u ? kWorld * unit : 0.0f;
         for (uint32_t i = 0; i < s.dotCount; ++i)
             s.dots[i].radius = (view == 0u ? 8.0f : 6.0f) / std::max(0.5f, s.dots[i].radius); // 8 units x scale / divisor, halved
-        constexpr float k = 0.70710678f, a = 0.96592583f, b = 0.25881905f; // 45 and 75 degrees
+        constexpr float k = 0.70710678f, a = 0.86602540f, b = 0.5f; // 45 and 30 degrees
         constexpr float kSides[8][2] = {{0, -1}, {k, -k}, {-k, -k}, {1, 0}, {-1, 0}, {0, 1}, {k, k}, {-k, k}};
         constexpr uint8_t kBelow[8] = {5, 6, 7, 3, 4, 1, 2, 0}; // the order when a plate is above the dot
-        constexpr float c = 0.54463904f, d = 0.83867057f, e = 0.66913061f, f = 0.74314483f; // 33 and 42 degrees
-        constexpr float kPairs[12][4] = {{0, -1, a, -b}, {0, -1, -a, -b}, {0, 1, a, b}, {0, 1, -a, b}, // the star's side, the mark's
-                                         {1, 0, b, -a}, {1, 0, b, a}, {-1, 0, -b, -a}, {-1, 0, -b, a},
-                                         {-c, -d, e, -f}, {c, -d, -e, -f}, {-c, d, e, f}, {c, d, -e, f}}; // both on one side of the dot, for the edge of a plate
-        std::vector<Kept> kept;
+        constexpr float c = 0.57357644f, d = 0.81915204f, e = 0.90630779f, f = 0.42261826f; // 35 and 65 degrees
+        constexpr float kPairs[12][4] = {{0, -1, a, b}, {0, -1, -a, b}, {0, 1, a, -b}, {0, 1, -a, -b}, // the star's side, the mark's: 120 degrees apart
+                                         {1, 0, -b, -a}, {1, 0, -b, a}, {-1, 0, b, -a}, {-1, 0, b, a},
+                                         {-c, -d, a, -b}, {c, -d, -a, -b}, {-c, d, e, f}, {c, d, -e, f}}; // both on one side of the dot, for the edge of a plate
+        uint64_t shown = mix(mix(0xCBF29CE484222325ull, view), std::bit_cast<uint32_t>(g_wide));
+        for (const Mark &mark : marks)
+        {
+            shown = mix(mix(shown, mark.kind), mark.dot == kNoDot);
+            if (!mark.follows)
+                shown = mix(mix(shown, std::bit_cast<uint32_t>(mark.mapX)), std::bit_cast<uint32_t>(mark.mapY));
+        }
+        const bool same = shown == g_shownMarks && g_sides.size() == marks.size();
         for (size_t n = 0; n < marks.size(); ++n)
         {
             Mark &mark = marks[n];
@@ -354,7 +358,6 @@ namespace
             const Dot &dot = s.dots[mark.dot];
             const auto awayX = [&](float mapX) { return wrapped((mapX - mark.mapX) * unit, round) * g_wide; };
             const auto awayY = [&](float mapY) { return wrapped((mapY - mark.mapY) * unit, round); };
-            const float arrowX = awayX(leaderX), arrowY = awayY(leaderY);
             const float atX = (mark.mapX - 256.0f) * unit * g_wide, atY = (mark.mapY - 256.0f) * unit;
             const bool plates = view != 0u && !dotUnderPlate(dot);
             const auto hits = [&](float x, float y, float r) {
@@ -368,24 +371,23 @@ namespace
                         cover(awayX(s.dots[j].x), awayY(s.dots[j].y), s.dots[j].radius, 1.0f);
                 for (size_t j = 0; j < n; ++j)
                     cover(awayX(marks[j].mapX) + marks[j].x, awayY(marks[j].mapY) + marks[j].y, marks[j].radius(view), marks[j].kind == kStar ? 8.0f : 1.0f);
-                cover(arrowX, arrowY, kArrow, 2.0f);
                 return hit;
             };
-            const auto was = std::find_if(g_kept.begin(), g_kept.end(), [&](const Kept &q) { return q.view == view && q.mapX == mark.mapX && q.mapY == mark.mapY; });
-            const bool arrowNear = arrowX * arrowX + arrowY * arrowY < 40.0f * 40.0f;
-            const int last = was != g_kept.end() && arrowNear ? was->side : -1;
-            const float r = mark.radius(view), reach = mark.kind == kStar ? dot.radius + 0.84f * r : kPinReach * r;
+            // the star's body (0.56 of its radius) goes a quarter of the dot's radius into the dot
+            const float r = mark.radius(view), reach = mark.kind == kStar ? 0.75f * dot.radius + 0.56f * r : kPinReach * r;
             const float r2 = pair ? marks[1].radius(view) : 0.0f, markReach = kPinReach * r2;
             const bool below = !pair && plates && underPlate(atX, atY - reach, r) > 0.0f;
-            float best = 0.0f;
+            float best = std::numeric_limits<float>::infinity();
             for (int i = 0; i < (pair ? 12 : 8); ++i)
             {
                 const int side = below ? kBelow[i] : i;
+                if (same && side != g_sides[n])
+                    continue;
                 const float *p = pair ? kPairs[side] : kSides[side];
                 const float x = p[0] * reach, y = p[1] * reach;
                 const float x2 = pair ? p[2] * markReach : 0.0f, y2 = pair ? p[3] * markReach : 0.0f;
-                const float hit = hits(x, y, r) + (pair ? hits(x2, y2, r2) : 0.0f) - (side == last ? 3.0f : 0.0f);
-                if (i != 0 && hit >= best - 0.01f)
+                const float hit = hits(x, y, r) + (pair ? hits(x2, y2, r2) : 0.0f);
+                if (hit >= best - 0.01f)
                     continue;
                 best = hit;
                 mark.side = side;
@@ -398,11 +400,13 @@ namespace
                     marks[1].y = y2;
                 }
             }
-            kept.push_back({mark.mapX, mark.mapY, view, mark.side});
             if (pair)
                 ++n;
         }
-        g_kept.swap(kept);
+        g_shownMarks = shown;
+        g_sides.clear();
+        for (const Mark &mark : marks)
+            g_sides.push_back(mark.side);
     }
 
     // The entry of a mark: a plain square round it, set up like the game's own dots. Divisor 2: the game then draws at the
@@ -620,8 +624,6 @@ namespace
         return std::clamp(ratio / ps2_widescreen::kGameRatio, 0.5f, 4.0f);
     }
 
-    uint64_t mix(uint64_t h, uint32_t v) { return (h ^ v) * 0x100000001B3ull; }
-
     void update(uint8_t *ram)
     {
         const uint32_t m = rd<uint32_t>(ram, kMgr) & 0x1FFFFFFu;
@@ -680,10 +682,9 @@ namespace
         const uint32_t wanted = static_cast<uint32_t>(marks.size()), count = std::min(wanted, room);
 
         const uint32_t view = rd<uint32_t>(ram, m + kView) == 0u ? 0u : 1u;
-        const auto onMap = [&](uint32_t at) { return rd<float>(ram, m + at) / kWorldUnits * kWorld + kWorld * 0.5f; };
         g_squeeze = ps2_widescreen::g_squeeze2d;
         g_wide = shownWider();
-        layOut(s, marks, view, onMap(kLeaderX), onMap(kLeaderY));
+        layOut(s, marks, view);
         uint64_t h = mix(mix(mix(0xCBF29CE484222325ull, view), wanted), std::bit_cast<uint32_t>(g_wide));
         for (const Mark &k : marks)
         {

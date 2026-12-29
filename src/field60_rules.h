@@ -476,6 +476,16 @@ inline bool queueWaits(double queuedMs, double targetMs, double waitedS)
 {
     return targetMs > 0.0 && queuedMs < queueReady(targetMs) && waitedS < kQueueWaitS; // target 0: no sound yet
 }
+// gcentry-1226 (PS2X_FIELD_60_RETURN): a visit too short for kCleanWindows makes the map known too, for this session only: it was left at 60, nothing fell, at least one window was judged and
+// not one had many late frames or trouble with the sound, also not one the warm-up let pass (a map that is really too slow has those). Its largest need counts, or what the step up predicted.
+struct Stay
+{
+    int clean = 0;      // good windows of this visit
+    bool dirty = false; // a window that was let pass, a fall-back, a try
+    double need = 0.0;
+    int open = 0;       // late frames since the last window's end
+};
+inline double stayNeed(const Stay &s, bool at60, double predicted) { return at60 && s.clean > 0 && !s.dirty && s.open <= kLateMax ? (s.need > predicted ? s.need : predicted) : -1.0; }
 inline Entry pickEntry(bool barred, bool sameVisitAt60, double need, double limit)
 {
     if (barred)

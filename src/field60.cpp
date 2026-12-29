@@ -14,6 +14,7 @@
 #include "runtime/vu_load.h"
 #include "runtime/gs/gs_levelb.h"
 #include "ps2x/iop/iop_subsystem.h"
+#include "render/live_knobs.h"
 #include "render/native_frame_timing.h"
 #include "render/submit_adapt.h"
 #include "render/thread_cpu.h"
@@ -247,6 +248,7 @@ namespace
     bool g_leftAt60 = false;    // the last field frame ran at 60
     int g_cleanRun = 0;         // good 60 windows in a row, and their summed EE need
     double g_cleanNeed = 0.0;
+    double g_entryNeed = -1.0;  // the need this entry was judged by
     int g_needSinceSave = 0;
     int64_t g_barMap = -1;      // the next entry on this map is a first visit
     std::chrono::steady_clock::time_point g_enterAt{}, g_fastAt{}; // this entry's start; the last fast entry's step up
@@ -369,6 +371,10 @@ namespace
         g_tryPredicted = rules::share60(g_gpuFlight, g_gpuPresent);
         ++g_tries;
     }
+    // gcentry-1226: two cures of a slow entry, each with its own switch for tests.
+    bool g_returnKnown = true, g_learnCarry = true; // PS2X_FIELD_60_RETURN, PS2X_FIELD_60_LEARN_CARRY
+    rules::Stay g_stay;                               // this visit (rules::stayNeed)
+    std::unordered_map<uint32_t, double> g_stayNeeds; // maps left at 60 after a short clean visit, this session
     std::unordered_map<uint32_t, rules::LevelBAuto> g_lbMaps; // lbrule-1222: what each map has shown of level B, this session (levelBTick)
     void tryEnded(uint32_t map, Clock::time_point now, bool held)
     {
@@ -624,7 +630,7 @@ namespace
             std::fprintf(stderr, "[lbgpu] fight: starts, level B %s (map %u%s); pipelines so far %u\n", rule.on || knob == 2 ? "on" : "off", map,
                          rule.on || knob == 2 ? "" : rule.noRoom ? ", the GPU had no room for it before" : ", no GPU times", toa_lbgpu::g_pipes.load(std::memory_order_relaxed));
         }
-        if (f.n == 0 || period > 100.0 || ps2x::ff::skipping()) // no load, no fast forward in a window
+        if (f.n == 0 || period > 100.0 || ps2x::ff::active()) // no load, no fast forward in a window
             start();
         else if (++f.n > 30)
         {
@@ -795,6 +801,8 @@ namespace
         g_cleanNeed = 0.0;
         g_lookFell.insert(map);
         g_look = false;
+        g_stay.dirty = true;
+        g_stayNeeds.erase(map);
         const bool cleared = learn::clearNeed(g_learn, map);
         if (const auto it = g_holds.find(map); it != g_holds.end())
             it->second.proven = false;
@@ -863,7 +871,9 @@ namespace
             const char *v = std::getenv("TOA_CUTSCENE_SKIP_FIELD30");
             return !(v && *v == '0');
         }();
-        if (hold30 && ps2x::ff::skipping())
+        // Fast-forward (held or toggled) does the same: at 60 a heavy town was no faster than normal, and its unpaced frames
+        // made the guard fall back to 30 for ~10 s after it.
+        if ((hold30 && ps2x::ff::skipping()) || ps2x::ff::manual() != ps2x::ff::Manual::Off)
         {
             // g_last stays: the skip's time is a gap as after hold30. The warm-up and the period skip are armed here as well,
             // so a skip under 1 s gets them too (counted from its last frame).
@@ -974,6 +984,14 @@ namespace
         }
         if (field && map != g_map)
         {
+            // gcentry-1226: the map just left (a state load set g_map to none)
+            if (const double stayed = rules::stayNeed(g_stay, g_leftAt60 && !g_fallback && !g_forced && g_tryAt == Clock::time_point{}, g_stepPred); g_returnKnown && stayed > 0.0 && g_map != 0xFFFFFFFFu)
+            {
+                if (g_stayNeeds.size() > 512u)
+                    g_stayNeeds.clear();
+                g_stayNeeds[g_map] = stayed;
+            }
+            g_stay = {};
             g_map = map;
             g_mapFalls = 0;
             tryDropped(); // left in the middle of a try: no result
@@ -1018,7 +1036,10 @@ namespace
         }
         else if (enter)
         {
-            const double need = learn::needFor(g_learn, map);
+            double need = learn::needFor(g_learn, map);
+            if (const auto short60 = g_stayNeeds.find(map); need < 0.0 && short60 != g_stayNeeds.end())
+                need = short60->second;
+            g_entryNeed = need;
             g_entryKind = g_entryFast ? rules::pickEntry(g_barMap == static_cast<int64_t>(map), sameVisit, need, rules::kRetryWorkMax) : rules::Entry::First;
             if (g_barMap == static_cast<int64_t>(map))
                 g_barMap = -1;
@@ -1105,7 +1126,7 @@ namespace
                 if (parked && !parked->held && g_entryKind != rules::Entry::Resume)
                     tryStarts(now, parked, true);
                 std::fprintf(stderr, "[field60] guard: fast entry at 60 (map %u, %s, EE need at 60 %.2f ms, under %.1f), %.2f s after the entry%s\n", map,
-                             entryName(), learn::needFor(g_learn, map), limit, std::chrono::duration<double>(now - g_enterAt).count(), g_soundText);
+                             entryName(), g_entryNeed, limit, std::chrono::duration<double>(now - g_enterAt).count(), g_soundText);
                 return true;
             }
             if (!fast && g_calm >= rules::kCalmFirst)
@@ -1418,7 +1439,7 @@ namespace
         g_sumMs += ms < 100.0 ? ms : 100.0;
         g_waitSumMs += waitMs < 100.0 ? waitMs : 100.0;
         if (ms > g_limitMs)
-            ++g_late;
+            ++g_late, ++g_stay.open;
         if (ms > rules::kHitchMs)
             ++g_hitches;
         // l28: only a real stall ends a window early (3 frames in a row over twice the late limit); it falls back but
@@ -1497,8 +1518,12 @@ namespace
             learnSave();
         }
         const int lateRecent = verdict.lateRecent;
+        g_stay.open = 0;
+        g_stay.dirty = g_stay.dirty || verdict.kind != rules::Kind::Good || g_strict > 0;
         if (verdict.kind == rules::Kind::Good)
         {
+            ++g_stay.clean;
+            g_stay.need = std::max(g_stay.need, need);
             // entry60: clean windows in a row make the map known good, also inside the warm-up (a short visit counts).
             ++g_cleanRun;
             g_cleanNeed += need;
@@ -1638,6 +1663,12 @@ namespace
         uint16_t mode = 0u;
         std::memcpy(&mode, rdram + ((game + 0x3ACu) & kRamMask), sizeof mode);
         return mode & 0xFFFu;
+    }
+
+    // The title screen (mode 8001 once it has started) for the renderer: PS2X_NATIVE_TITLE_SMOOTH.
+    void noteTitle(const uint8_t *rdram)
+    {
+        toa::render::live::titleScreen.store(gameMode(rdram) == 1u, std::memory_order_relaxed);
     }
 
     bool fieldMode(const uint8_t *rdram)
@@ -2013,12 +2044,14 @@ namespace
         bool active = false;
         const uint32_t sys = load32(rdram, kSysPtr);
         const bool field = ctx->pc == kTiming && sys != 0u && fieldMode(rdram);
+        noteTitle(rdram);
         static bool allow = true;
         if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
         {
             const uint32_t fm = field && gameMode(rdram) == 6u ? load32(rdram, kFieldMapObj) : 0u;
             g_scene = fm != 0u && (load32(rdram, fm + 0x264u) != 0u || (load32(rdram, fm + 8u) & 1u) != 0u);
             const uint32_t map = load32(rdram, kCurrentMap);
+            toa::render::shadowMapNumber().store(map, std::memory_order_relaxed);
             const uint32_t vars = load32(rdram, kVarTable);
             static const bool holdScenes = []
             {
@@ -2035,7 +2068,7 @@ namespace
             const bool ran60 = g_prevAllow;
             allow = guardTick(field, map, hold);
             if (!levelBFightTick(gameMode(rdram) == 8u, map))
-                levelBTick(field && !hold && !ps2x::ff::skipping(), map, ran60);
+                levelBTick(field && !hold && !ps2x::ff::active(), map, ran60);
             traceWindow(rdram);
             if (g_npcCount && g_level == 0 && sys != 0u && (gameMode(rdram) == 6u || gameMode(rdram) == 9u))
             {
@@ -2187,6 +2220,8 @@ namespace
     {
         const uint32_t sys = load32(rdram, kSysPtr);
         const uint32_t mode = sys != 0u ? gameMode(rdram) : 0u; // fieldMode() is false at level 0: the field and the world map
+        toa::render::shadowMapNumber().store(load32(rdram, kCurrentMap), std::memory_order_relaxed);
+        noteTitle(rdram);
         if (ctx->pc == kTiming && GPR_U32(ctx, 31) == kFrameReturn)
             levelBFightTick(mode == 8u, load32(rdram, kCurrentMap)); // fightlb-1225: fights are at 60 with field60 off too
         if (ctx->pc == kTiming && (mode == 6u || mode == 9u) && rdram[(sys + 0x68u) & kRamMask] == 0u &&
@@ -2960,6 +2995,11 @@ void install(PS2Runtime &runtime)
         g_entryFast = false;
         std::fprintf(stderr, "[field60] entry: old (60 + 60 ticks at 30 on every entry; PS2X_FIELD_60_ENTRY=0)\n");
     }
+    const auto on = [](const char *name) { const char *v = std::getenv(name); return !(v && std::string_view(v) == "0"); };
+    g_returnKnown = on("PS2X_FIELD_60_RETURN");
+    g_learnCarry = on("PS2X_FIELD_60_LEARN_CARRY");
+    std::fprintf(stderr, "[field60] entry: a map left at 60 is known on the way back %s (PS2X_FIELD_60_RETURN), the maps' costs of an older exe %s (PS2X_FIELD_60_LEARN_CARRY)\n",
+                 g_returnKnown ? "on" : "off", g_learnCarry ? "kept" : "dropped");
     if (const char *g = std::getenv("PS2X_FIELD_60_SECOND_LOOK"); g && std::string_view(g) == "0")
         g_lookOn = false;
     std::fprintf(stderr, "[field60] second look at a held entry: %s (PS2X_FIELD_60_SECOND_LOOK)\n", g_lookOn ? "on" : "off");
@@ -3022,7 +3062,7 @@ void install(PS2Runtime &runtime)
         else
         {
             std::string why;
-            g_learn = learn::load(g_learnFile, g_exeId, why);
+            g_learn = learn::load(g_learnFile, g_exeId, why, g_learnCarry);
             learn::startSession(g_learn);
             g_writer = new learn::Writer(g_learnFile); // never freed: its thread may still write at the process end
             std::fprintf(stderr, "[field60] learn: %s, %s, session %u, ratio %.2f (%s; %u fall-back(s) learned), %zu map(s) kept at 30, IOP join %.2f ms for an unmeasured map (%zu map(s) known), CPU ratio %.2f for an unmeasured map\n",

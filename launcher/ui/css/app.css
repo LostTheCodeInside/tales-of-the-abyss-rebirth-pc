@@ -710,6 +710,11 @@ button { font: inherit; }
 .bind:focus-within .bind__clear { opacity: 1; }
 .binding .icon-button[data-action="default"] { justify-self: end; }
 
+/* Fast-forward: its choice under the name, so the row is taller than the others. */
+.binding--choice { padding-block: 12px; }
+.binding--choice .group { margin-top: 8px; }
+.binding--choice .bind + .override, .binding--choice .override + .override { margin-left: 10px; }
+
 .capture {
   display: grid;
   justify-items: center;

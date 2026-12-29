@@ -90,12 +90,15 @@ const STANDARD_BUTTONS = [
 const STANDARD_AXES = ['LeftX', 'LeftY', 'RightX', 'RightY'];
 
 // Which controls of a pad are held now: a Set of SDL names ("FaceSouth", "-LeftY").
-export function padElements(pad) {
+export function padElements(pad, buttonsOnly = false) {
   const held = new Set();
   if (!pad) return held;
   pad.buttons.forEach((button, index) => {
-    if (STANDARD_BUTTONS[index] && (button.pressed || button.value > 0.5)) held.add(STANDARD_BUTTONS[index]);
+    const name = STANDARD_BUTTONS[index];
+    if (!name || (buttonsOnly && /^[+-]/.test(name))) return; // triggers are SDL axes
+    if (button.pressed || button.value > 0.5) held.add(name);
   });
+  if (buttonsOnly) return held;
   pad.axes.forEach((value, index) => {
     if (!STANDARD_AXES[index]) return;
     if (value < -0.55) held.add(`-${STANDARD_AXES[index]}`);
@@ -164,4 +167,11 @@ export function parseBinding(text) {
 
 export function formatBinding({ keys, pad, device, other }) {
   return [...keys.map((key) => `Keyboard/${key}`), ...pad.map((element) => `SDL-${device}/${element}`), ...other].join(';');
+}
+
+// A game binding wins even if the key or button is part of a chord.
+export function bindingOwner(pad, element) {
+  const canonical = (item) => item.trim().toLowerCase().replace(/^keyboard\/enter$/, 'keyboard/keypad+enter');
+  const target = canonical(element);
+  return ACTIONS.find(({ key }) => (pad[key] ?? '').split(/[;&]/).some((part) => canonical(part) === target));
 }

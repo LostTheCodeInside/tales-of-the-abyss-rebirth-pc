@@ -11,4 +11,6 @@ namespace toa::render::live
     // The in-between frame rate above 60: 0 as started, else 120 / 144 / 240 (gs_native_frame_rate.cpp). Only set when
     // the run started above 60 (the start-time group of the >60 path stays as it is).
     inline std::atomic<uint32_t> frameRate{0u};
+    // Not a setting: the title screen is up (src/field60.cpp, from the game's mode; PS2X_NATIVE_TITLE_SMOOTH).
+    inline std::atomic<bool> titleScreen{false};
 }

@@ -46,7 +46,7 @@ you can still miss.
 
 | | PlayStation 2 | Rebirth PC |
 |:---:|---|---|
-| <img src="docs/images/tile-picture.svg" width="36" alt=""><br>**Picture** | 640×448 | Up to 8x that, or matched to your monitor |
+| <img src="docs/images/tile-picture.svg" width="36" alt=""><br>**Picture** | 640×448 | Up to 8x that, or matched to your monitor, with HD text and menus and real character shadows |
 | <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | 4:3 | 16:9, 21:9, 3440×1440 and 32:9, showing more of the world (experimental) |
 | <img src="docs/images/tile-upscaling.svg" width="36" alt=""><br>**Textures** | As on the disc | Sharpened with xBRZ, with AI on Windows, or replaced by a texture pack in PCSX2's format |
 | <img src="docs/images/tile-framerate.svg" width="36" alt=""><br>**Frame&nbsp;rate** | 60 in battle, 30 in towns, dungeons and on the world map | 60 everywhere; a place that is too heavy for your PC goes back to 30. Up to 240 with in-between frames (experimental) |
@@ -65,7 +65,7 @@ you can still miss.
 <tr><td align="center"><img src="docs/images/tile-achievements.svg" width="36" alt=""><br><b>Achievements</b></td>
 <td>52 of them, for the story, bosses, battles, the party and collecting. Your old saves count for most of them.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-chaos.svg" width="36" alt=""><br><b>Chaos</b></td>
-<td>A fifth difficulty above Unknown: enemies have far more health, hit harder and attack more often.</td></tr>
+<td>A fifth difficulty above Unknown: enemies have far more health, hit harder and attack more often. On Unknown and Chaos, your allies fight smarter too.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-log.svg" width="36" alt=""><br><b>Dialogue log</b></td>
 <td>Missed a line? SELECT (or F6) during a message or a skit brings back the last 200, your answers included. The scene waits.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-subtitles.svg" width="36" alt=""><br><b>Battle subtitles</b></td>
@@ -73,13 +73,13 @@ you can still miss.
 <tr><td align="center"><img src="docs/images/tile-autosave.svg" width="36" alt=""><br><b>Autosave</b></td>
 <td>The game saves by itself in new areas and before cutscenes and boss fights, in a slot of its own. Continue on the title menu picks it up.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-intro.svg" width="36" alt=""><br><b>Skip</b></td>
-<td>Hold Triangle for two seconds to skip a cutscene or a movie. Choices and battles still wait for you.</td></tr>
+<td>Hold Triangle for two seconds to skip a cutscene or a movie. Choices and battles still wait for you. Fast-forward goes on any key or gamepad button.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-newgame.svg" width="36" alt=""><br><b>New Game+</b></td>
 <td>From the title menu, without finishing the game first: 10,000 Grade to spend and every difficulty open.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-battle.svg" width="36" alt=""><br><b>In battle</b></td>
 <td>A second page of artes on L1, and a character switch on L2: left and right, or one direction per character (once you have the Moon Selector). Both are off until you turn them on.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-extras.svg" width="36" alt=""><br><b>Extras</b></td>
-<td>In the camp menu's Library: replay the skits you have seen, and listen to the music.</td></tr>
+<td>In the camp menu's Library: replay the skits you have seen, listen to the music, and check your achievements.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-cheats.svg" width="36" alt=""><br><b>Cheats</b></td>
 <td>Up to 16x EXP, Gald and arte usage, no encounters, a built-in list, and your own .pnach files.</td></tr>
 </table>

@@ -2,6 +2,8 @@
 // merged pictures (RGBA8, output size) instead of drawing the scene again. One flow estimate per new real frame, one cheap
 // pass per in-between image.
 //   cs_luma     F1's picture -> luma on the flow grid (GW x GH = 320 x 224, whatever the output scale)
+//   cs_fade     is the whole picture getting darker or brighter (a fade)? Then the flow's matches weigh F0 at F1's brightness;
+//               gain 1, offset 0 otherwise, which leaves every match as it was
 //   cs_flow1    coarse block flow F1 -> F0 on the half grid (160 x 112): one vector per 8 px block, +-8 px search, 7x7 SAD window
 //   cs_flow2    refined on the grid (+-2 px around the coarse vector), one vector per 8 px block; zero where the windows agree
 //   cs_flowfilt 3x3 median of the block vectors
@@ -22,7 +24,7 @@ struct Constants
 [[vk::binding(2, 0)]] [[vk::image_format("rgba8")]] RWTexture2D<unorm float4> outimg : register(u2);
 [[vk::binding(3, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> luma0 : register(u3);
 [[vk::binding(4, 0)]] [[vk::image_format("r32f")]] RWTexture2D<float> luma1 : register(u4);
-[[vk::binding(5, 0)]] [[vk::image_format("rgba32i")]] RWTexture2D<int4> coarse : register(u5);     // 20 x 14 block vectors (half grid px): x, y
+[[vk::binding(5, 0)]] [[vk::image_format("rgba32i")]] RWTexture2D<int4> coarse : register(u5);     // 20 x 14 block vectors (half grid px): x, y; row 14 = cs_fade's result
 [[vk::binding(6, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> fine : register(u6);     // 40 x 28: x, y, cost, -
 [[vk::binding(7, 0)]] [[vk::image_format("rgba32f")]] RWTexture2D<float4> fineMed : register(u7);  // filtered
 
@@ -52,6 +54,51 @@ void cs_luma(uint3 id : SV_DispatchThreadID)
     luma1[int2(id.xy)] = sum / (float)((x1 - x0) * (y1 - y0));
 }
 
+// A fade changes every pixel's brightness between the two pictures, so a window's best match by brightness lies somewhere else and
+// the flow is false all over a still picture (GitHub issue 45). F1's cell means are fitted as gain * F0's + offset (fades to and
+// from any grey); cells of 32 x 32 grid px hardly feel motion. Used only where it explains the change; the scale keeps a dark
+// picture that brightens from being matched on its amplified 8 bit steps. x: 1 = a fade, y z w: gain, offset, scale (float bits).
+static const int kCell = 32;     // cs_fade: 10 x 7 cells of the grid
+groupshared float2 g_cell[70];
+
+[numthreads(10, 7, 1)]
+void cs_fade(uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    float2 sum = float2(0.0f, 0.0f);
+    for (int y = 0; y < kCell; y += 2)
+        for (int x = 0; x < kCell; x += 2)
+        {
+            const int2 a = int2(tid.xy) * kCell + int2(x, y);
+            sum += float2(luma0[a], luma1[a]);
+        }
+    g_cell[gi] = sum / (float)(kCell * kCell / 4);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi != 0)
+        return;
+    int i;
+    float2 mean = float2(0.0f, 0.0f);
+    for (i = 0; i < 70; ++i)
+        mean += g_cell[i] / 70.0f;
+    float var = 0.0f, cov = 0.0f;
+    for (i = 0; i < 70; ++i)
+    {
+        const float2 c = g_cell[i] - mean;
+        var += c.x * c.x;
+        cov += c.x * c.y;
+    }
+    const float gain = var > 70.0f ? clamp(cov / var, 0.0f, 16.0f) : 1.0f;
+    const float offset = mean.y - gain * mean.x;
+    const float scale = 1.0f / max(gain, 1.0f);
+    float before = 0.0f, after = 0.0f;
+    for (i = 0; i < 70; ++i)
+    {
+        before += abs(g_cell[i].y - g_cell[i].x) / 70.0f;
+        after += abs(g_cell[i].y - (gain * g_cell[i].x + offset)) / 70.0f;
+    }
+    const bool fade = abs(mean.y - mean.x) > 1.0f && after < 0.5f * before;
+    coarse[int2(0, 14)] = fade ? int4(1, asint(gain), asint(offset), asint(scale)) : int4(0, asint(1.0f), asint(0.0f), asint(1.0f));
+}
+
 // Coarse level: luma0 / luma1 sampled at every 2nd grid pixel. Block (bx, by) is centred on half grid pixel (4 + 8 bx, 4 + 8 by).
 groupshared float g_cost[17 * 17];
 
@@ -61,13 +108,14 @@ void cs_flow1(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV
     const int hw = pc.size.z / 2, hh = pc.size.w / 2;
     const int2 centre = int2(kBlock / 2 + (int)gid.x * kBlock, kBlock / 2 + (int)gid.y * kBlock);
     const int2 d = int2((int)tid.x - kRad1, (int)tid.y - kRad1); // dy outer, dx inner in the scan order below
+    const float3 fade = asfloat(coarse[int2(0, 14)].yzw);
     float cost = 0.0f;
     for (int y = -kWin; y <= kWin; ++y)
         for (int x = -kWin; x <= kWin; ++x)
         {
             const int2 a = clamp(centre + int2(x, y), int2(0, 0), int2(hw - 1, hh - 1));
             const int2 b = clamp(centre + int2(x, y) + d, int2(0, 0), int2(hw - 1, hh - 1));
-            cost += abs(luma1[a * 2] - luma0[b * 2]);
+            cost += abs(luma1[a * 2] - (luma0[b * 2] * fade.x + fade.y)) * fade.z;
         }
     g_cost[gi] = cost / 49.0f;
     GroupMemoryBarrierWithGroupSync();
@@ -89,7 +137,7 @@ void cs_flow1(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV
     }
 }
 
-float lumaSad(int2 centre, int2 d, int gw, int gh)
+float lumaSad(int2 centre, int2 d, int gw, int gh, float3 fade)
 {
     float cost = 0.0f;
     for (int y = -kWin; y <= kWin; ++y)
@@ -97,7 +145,7 @@ float lumaSad(int2 centre, int2 d, int gw, int gh)
         {
             const int2 a = clamp(centre + int2(x, y), int2(0, 0), int2(gw - 1, gh - 1));
             const int2 b = clamp(centre + int2(x, y) + d, int2(0, 0), int2(gw - 1, gh - 1));
-            cost += abs(luma1[a] - luma0[b]);
+            cost += abs(luma1[a] - (luma0[b] * fade.x + fade.y)) * fade.z;
         }
     return cost / 49.0f;
 }
@@ -121,7 +169,9 @@ void cs_flow2(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV
     const float2 vc = lerp(lerp(v00, v10, fr.x), lerp(v01, v11, fr.x), fr.y);
     const int2 init = int2(round(vc)) * 2;
     const int2 d = init + int2((int)tid.x - kRad2, (int)tid.y - kRad2);
-    g_cost2[gi] = lumaSad(centre, d, gw, gh);
+    const int4 fc = coarse[int2(0, 14)];
+    const float3 fade = asfloat(fc.yzw);
+    g_cost2[gi] = lumaSad(centre, d, gw, gh, fade);
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0)
     {
@@ -137,7 +187,9 @@ void cs_flow2(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV
                     bd = init + int2(dx, dy);
                 }
             }
-        const float zero = lumaSad(centre, int2(0, 0), gw, gh);
+        float zero = lumaSad(centre, int2(0, 0), gw, gh, fade);
+        if (fc.x != 0) // text and signs drawn over the fade keep their brightness: still by the plain match
+            zero = min(zero, lumaSad(centre, int2(0, 0), gw, gh, float3(1.0f, 0.0f, 1.0f)));
         if (zero <= pc.p.y)
         {
             bd = int2(0, 0);

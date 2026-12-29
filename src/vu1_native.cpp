@@ -283,12 +283,23 @@ namespace
         return mode;
     }
 
+    bool skinReuse()
+    {
+        static const bool reuse = []
+        {
+            const char *value = std::getenv("PS2X_VU1_SKIN_REUSE");
+            return !value || *value != '0';
+        }();
+        return reuse;
+    }
+
     // PS2X_VU1_NATIVE_LOG: what the skinning loop's AVX2 path took and why it stopped.
     struct SkinAvx2Counters
     {
         std::atomic<uint64_t> calls{0u};
         std::atomic<uint64_t> avxVertices{0u};
         std::atomic<uint64_t> sseVertices{0u};
+        std::atomic<uint64_t> reusedVertices{0u};
         std::atomic<uint64_t> unsafeStops{0u};
         std::atomic<uint64_t> aliasStops{0u};
         std::atomic<uint64_t> verifyDiffs{0u};
@@ -7012,6 +7023,7 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
             return fmacF<FK::Mul>(vu, ctx, cyc, dest, s, t, _mm_setzero_ps(), unused, flags);
         }
     };
+    bool safeBlend = false;
     const auto madd = [&](uint32_t dest, __m128 s, __m128 t) TOA_INLINE_LAMBDA
     {
         if constexpr (kLean)
@@ -7019,6 +7031,7 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
             __m128 value;
             if (vu1_lean::productSum<false>(s, t, n[ACC], kRev4[dest], value))
                 return value;
+            safeBlend = false;
         }
         __m128 unused;
         FmacFlags flags;
@@ -7045,22 +7058,49 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
     commitFlags(vu, ctx, std::numeric_limits<uint64_t>::max() / 2u);
     const int32_t total = (vi[10] - vi[8]) / 4; // whole vertices up to vi10 (checked above): 1 to 256
     uint32_t vertices = 0u;
+    const bool reuse = kLean && skinReuse();
+    const auto sameWeights = [](__m128 a, __m128 b) TOA_INLINE_LAMBDA
+    {
+        const __m128i equal = _mm_cmpeq_epi32(_mm_castps_si128(a), _mm_castps_si128(b));
+        return _mm_movemask_ps(_mm_castsi128_ps(equal)) == 15;
+    };
+    constexpr uint32_t kRing = kFastMemSize / 16u - 1u; // qword addresses wrap as qaddr's
+    const auto disjoint = [](uint32_t a, uint32_t aCount, uint32_t b, uint32_t bCount) TOA_INLINE_LAMBDA
+    { return ((b - a) & kRing) >= aCount && ((a - b) & kRing) >= bCount; };
+    uint32_t reused = 0u;
+    const Avx2Mode avx2Mode = kLean ? nativeAvx2() : Avx2Mode::Off;
+    const bool scalarReuse = reuse && avx2Mode == Avx2Mode::Off;
+    bool scalarHit = false;
     const auto scalarVertex = [&]() TOA_INLINE_LAMBDA
     {
-        blendRow(20u, 696); // 0x0268-0x0280 | the rows 696 of the next blend
-        load(27, vi[7], 696);
-        blendRow(21u, 697); // 0x0288-0x02A0
-        load(27, vi[7], 697);
-        blendRow(22u, 698); // 0x02A8-0x02C0
-        load(27, vi[7], 698);
-        set(ACC, 0xFu, mul(0xFu, n[24], bcast<0u>(n[18]))); // 0x02C8 MULAx ACC, vf24, vf18x | LQI vf04, (vi03++)
-        lqi(4, vi[3]);
-        set(ACC, 0xFu, madd(0xFu, n[25], bcast<1u>(n[18]))); // 0x02D0 MADDAy | LQI vf05
-        lqi(5, vi[3]);
-        set(ACC, 0xFu, madd(0xFu, n[26], bcast<2u>(n[18]))); // 0x02D8 MADDAz | LQI vf06
-        lqi(6, vi[3]);
-        set(23, 0xFu, madd(0xFu, n[27], bcast<3u>(n[18]))); // 0x02E0 MADDw vf23 | LQI vf27
-        lqi(27, vi[3]);
+        const __m128 rawWeights = r[18];
+        safeBlend = true;
+        if (scalarHit)
+        {
+            ++reused;
+            lqi(4, vi[3]);
+            lqi(5, vi[3]);
+            lqi(6, vi[3]);
+            lqi(27, vi[3]);
+        }
+        else
+        {
+            blendRow(20u, 696); // 0x0268-0x0280 | the rows 696 of the next blend
+            load(27, vi[7], 696);
+            blendRow(21u, 697); // 0x0288-0x02A0
+            load(27, vi[7], 697);
+            blendRow(22u, 698); // 0x02A8-0x02C0
+            load(27, vi[7], 698);
+            set(ACC, 0xFu, mul(0xFu, n[24], bcast<0u>(n[18]))); // 0x02C8 MULAx ACC, vf24, vf18x | LQI vf04, (vi03++)
+            lqi(4, vi[3]);
+            set(ACC, 0xFu, madd(0xFu, n[25], bcast<1u>(n[18]))); // 0x02D0 MADDAy | LQI vf05
+            lqi(5, vi[3]);
+            set(ACC, 0xFu, madd(0xFu, n[26], bcast<2u>(n[18]))); // 0x02D8 MADDAz | LQI vf06
+            lqi(6, vi[3]);
+            set(23, 0xFu, madd(0xFu, n[27], bcast<3u>(n[18]))); // 0x02E0 MADDw vf23 | LQI vf27
+            lqi(27, vi[3]);
+        }
+        const bool keep = scalarReuse && vertices != 0u && safeBlend;
         set(ACC, 0xFu, mul(0xFu, n[20], bcast<3u>(vf0))); // 0x02E8 MULAw ACC, vf20, vf00w | ILW.x vi05, 0(vi03)
         vi[5] = ilw(0u);
         set(ACC, 0xFu, madd(0xFu, n[21], bcast<0u>(n[13]))); // 0x02F0 MADDAx ACC, vf21, vf13x | ILW.y vi09
@@ -7075,6 +7115,15 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
         load(24, vi[5], 699);
         set(16, 0xFu, madd(0xFu, n[23], bcast<2u>(n[16]))); // 0x0318 MADDz vf16, vf23, vf16z | LQ vf25, 699(vi09)
         load(25, vi[9], 699);
+        // The entry rows may be stale. Later, rows 699 start loading before the preceding stores,
+        // so exclude both those stores and this pass's stores from the whole palette span of each bone.
+        scalarHit = keep && sameWeights(rawWeights, r[18]);
+        if (scalarHit)
+        {
+            for (uint32_t reg : {5u, 9u, 6u, 7u})
+                if (!disjoint(static_cast<uint32_t>(vi[8] - 4), 8u, static_cast<uint32_t>(vi[reg] + 696), 4u))
+                    scalarHit = false;
+        }
         sqi(13, vi[8]); // 0x0320
         sqi(14, vi[8]); // 0x0328
         const __m128 converted = itof<0u>(r[27]); // 0x0330 ITOF0 vf27, vf27 | SQI vf15, (vi08++)
@@ -7108,15 +7157,13 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
         float value[4];
     };
     enum class SkinStop { Count, Unsafe, Alias };
+    bool nextMatches = false;
     SkinStop skinStop = SkinStop::Count;
     // Takes up to maxPairs pairs; with log the stores go there and not to memory (one pair only: verify).
     const auto avx2Pairs = [&](SkinStore *log, uint32_t maxPairs) TOA_TARGET_AVX2 -> uint32_t
     {
-        constexpr uint32_t kRing = kFastMemSize / 16u - 1u; // qword addresses wrap as qaddr's
         const auto at = [&](uint32_t qword) TOA_INLINE_LAMBDA TOA_TARGET_AVX2
         { return reinterpret_cast<const float *>(mem + ((qword & kRing) << 4)); };
-        const auto disjoint = [](uint32_t a, uint32_t aCount, uint32_t b, uint32_t bCount) TOA_INLINE_LAMBDA
-        { return ((b - a) & kRing) >= aCount && ((a - b) & kRing) >= bCount; };
         const auto pair = [](__m128 low, __m128 high) TOA_INLINE_LAMBDA TOA_TARGET_AVX2
         { return _mm256_insertf128_ps(_mm256_castps128_ps256(low), high, 1); };
         const auto load2 = [&](uint32_t low, uint32_t high) TOA_INLINE_LAMBDA TOA_TARGET_AVX2
@@ -7164,7 +7211,10 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
         __m128 rowLo[4] = {n[24], n[25], n[26], n[27]}; // its rows 699
         uint32_t boneLo[4] = {static_cast<uint32_t>(vi[5]), static_cast<uint32_t>(vi[9]), static_cast<uint32_t>(vi[6]),
                               static_cast<uint32_t>(vi[7])};
-        __m128 rawStream[4] = {}, rawRow[4] = {}, matrix[4] = {}; // for the registers at the end
+        __m128 rawStream[4] = {}, rawRow[4] = {}; // for the registers at the end
+        // Verify enters once per pair. Carry the preceding pair's matrix and the prefetched key through r.
+        __m128 matrix[4] = {r[20], r[21], r[22], r[23]};
+        rawStream[3] = r[18];
         __m128 accLast = _mm_setzero_ps();
         uint32_t in = static_cast<uint32_t>(vi[3]), out = static_cast<uint32_t>(vi[8]);
         uint64_t c = cyc;
@@ -7204,23 +7254,32 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
             }
 
             // The pair: rows 699, 696, 697, 698 of the four bones make vf20-vf23.
-            const __m256 w = pair(weightsLo, lower(weights));
             const __m256 p = pair(positionLo, lower(position));
             const __m256 nv = pair(normalLo, lower(normal));
-            const __m256 wx = _mm256_permute_ps(w, 0x00), wy = _mm256_permute_ps(w, 0x55), wz = _mm256_permute_ps(w, 0xAA),
-                         ww = _mm256_permute_ps(w, 0xFF);
             safe = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
             __m256 m[4];
-            for (uint32_t row = 0; row < 4u; ++row)
+            const bool hit = nextMatches && sameWeights(rawStream[3], lower(q4));
+            if (hit)
             {
-                __m256 rows[4];
                 for (uint32_t j = 0; j < 4u; ++j)
-                    rows[j] = row == 0u ? pair(rowLo[j], lower(row699[j]))
-                                        : norm8(load2(boneLo[j] + 695u + row, static_cast<uint32_t>(bone[j]) + 695u + row));
-                __m256 acc = _mm256_mul_ps(rows[0], wx);
-                acc = madd8(rows[1], wy, acc);
-                acc = madd8(rows[2], wz, acc);
-                m[row] = madd8(rows[3], ww, acc);
+                    m[j] = pair(matrix[j], matrix[j]);
+            }
+            else
+            {
+                const __m256 w = pair(weightsLo, lower(weights));
+                const __m256 wx = _mm256_permute_ps(w, 0x00), wy = _mm256_permute_ps(w, 0x55), wz = _mm256_permute_ps(w, 0xAA),
+                             ww = _mm256_permute_ps(w, 0xFF);
+                for (uint32_t row = 0; row < 4u; ++row)
+                {
+                    __m256 rows[4];
+                    for (uint32_t j = 0; j < 4u; ++j)
+                        rows[j] = row == 0u ? pair(rowLo[j], lower(row699[j]))
+                                            : norm8(load2(boneLo[j] + 695u + row, static_cast<uint32_t>(bone[j]) + 695u + row));
+                    __m256 acc = _mm256_mul_ps(rows[0], wx);
+                    acc = madd8(rows[1], wy, acc);
+                    acc = madd8(rows[2], wz, acc);
+                    m[row] = madd8(rows[3], ww, acc);
+                }
             }
             __m256 acc = _mm256_mul_ps(m[0], one);                         // 0x02E8 MULAw ACC, vf20, vf00w
             acc = madd8(m[1], _mm256_permute_ps(p, 0x00), acc);            // 0x02F0
@@ -7256,6 +7315,10 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
             put(c + kVertexCycles, out + 6u, lower(vf15));
             put(c + kVertexCycles, out + 7u, upper(outNormal));
 
+            // Only the second vertex came entirely from memory. The alias check above protects all
+            // four rows of each of its bones from both passes' stores, including the early reads of 699.
+            nextMatches = reuse && sameWeights(lower(q4), upper(q4));
+            reused += hit ? 2u : 0u;
             weightsLo = upper(weights);
             positionLo = upper(position);
             normalLo = upper(normal);
@@ -7312,7 +7375,6 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
         return taken;
     };
 
-    const Avx2Mode avx2Mode = kLean ? nativeAvx2() : Avx2Mode::Off;
     uint32_t avx2Misses = 0u; // tries in a row that took no pair: after two the rest of the call stays on the SSE loop
     uint32_t avx2Vertices = 0u;
     for (;;)
@@ -7363,7 +7425,11 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
                 ++(skinStop == SkinStop::Unsafe ? skinAvx2Counters().unsafeStops : skinAvx2Counters().aliasStops);
             if (static_cast<int32_t>(vertices) == total || cyc + kVertexCycles > ctx.budget)
                 break;
+            // Verify consecutive pairs too, without inserting a scalar pass between them.
+            if (reuse && avx2Mode == Avx2Mode::Verify && taken != 0u)
+                continue;
         }
+        nextMatches = false;
         scalarVertex();
         if (i16(vi[8]) == i16(vi[10]) || vertices > 0x100u || cyc + kVertexCycles > ctx.budget)
             break;
@@ -7371,15 +7437,17 @@ VU1InterpreterAccess::StepResult VU1InterpreterAccess::fastBlock<kSkinKey, 0u>(V
     if (nativeLog())
     {
         SkinAvx2Counters &counters = skinAvx2Counters();
+        counters.reusedVertices += reused;
         counters.avxVertices += avx2Vertices;
         counters.sseVertices += vertices - avx2Vertices;
         if (++counters.calls % 20000u == 0u)
             std::fprintf(stderr,
                          "[vu1-native] skinning: %llu calls, %llu vertices by AVX2 and %llu by SSE, AVX2 stopped %llu times on an "
-                         "unsafe operation and %llu on overlapping stores, %llu verify differences\n",
+                         "unsafe operation and %llu on overlapping stores, %llu vertices reused the matrix, %llu verify differences\n",
                          static_cast<unsigned long long>(counters.calls.load()), static_cast<unsigned long long>(counters.avxVertices.load()),
                          static_cast<unsigned long long>(counters.sseVertices.load()), static_cast<unsigned long long>(counters.unsafeStops.load()),
-                         static_cast<unsigned long long>(counters.aliasStops.load()), static_cast<unsigned long long>(counters.verifyDiffs.load()));
+                         static_cast<unsigned long long>(counters.aliasStops.load()), static_cast<unsigned long long>(counters.reusedVertices.load()),
+                         static_cast<unsigned long long>(counters.verifyDiffs.load()));
     }
     if (i16(vi[8]) != i16(vi[10]))
     {

@@ -1,5 +1,6 @@
 // PS2X_NATIVE_TEX_UPSCALE (gs_tex_upscale.h): the worker, the content cache and the 2x scalers.
 
+#include "gs_tex_share.h"
 #include "gs_tex_upscale.h"
 #include "gs_tex_cache.h"
 #include "gs_tex_disc.h"
@@ -678,11 +679,16 @@ namespace toa::render
                 m_waitLeft = std::max(m_waitLeft, std::chrono::duration<double>(now - j.asked).count());
         }
         m_wake.notify_all();
+        m_helpWake.notify_all();
         m_aiWake.notify_all();
         m_urgentDone.notify_all();
         m_bakeRoom.notify_all();
         if (m_thread.joinable())
             m_thread.join();
+        for (std::thread &t : m_helpers)
+            t.join();
+        if (!m_helpers.empty())
+            std::fprintf(stderr, "[tex-entry] helper threads: %llu jobs\n", static_cast<unsigned long long>(m_helped));
         if (m_bakeThread.joinable())
             m_bakeThread.join();
         if (m_aiThread.joinable())
@@ -754,7 +760,29 @@ namespace toa::render
             m_queueBytesMax = std::max(m_queueBytesMax, m_jobBytes);
         }
         m_wake.notify_one();
+        if (!m_helpers.empty())
+            m_helpWake.notify_one();
         return true;
+    }
+
+    void TexUpscaler::setBurst(bool on)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_burst = on;
+        }
+        if (!on)
+            return;
+        try
+        {
+            while (m_helpers.size() < 2u)
+                m_helpers.emplace_back([this] { run(true); });
+        }
+        catch (const std::exception &)
+        {
+            // no more threads: the worker alone, as without them
+        }
+        m_helpWake.notify_all();
     }
 
     void TexUpscaler::cancel(uint64_t tag)
@@ -877,7 +905,7 @@ namespace toa::render
     void TexUpscaler::waitIdle()
     {
         std::unique_lock<std::mutex> lock(m_mutex);
-        m_idle.wait(lock, [this] { return m_stop || (m_jobs.empty() && !m_busy && m_aiJobs.empty() && !m_aiBusy); });
+        m_idle.wait(lock, [this] { return m_stop || (m_jobs.empty() && m_busy == 0u && m_aiJobs.empty() && !m_aiBusy); });
     }
 
     TexUpscaleStats TexUpscaler::stats()
@@ -1418,7 +1446,11 @@ namespace toa::render
     {
         // Network thread: the 4x picture (the network, or the stand-in), then the store's scale.
         const auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint32_t> x4;
+        std::vector<uint32_t> x4, filled;
+        const uint32_t *const own = texels;
+        const bool soft = border && worldSoftFill(own, width, height, filled); // its colours alone, its alpha at the end
+        if (soft)
+            texels = filled.data();
         bool ok = false;
         float readyMs = 0.0f; // net(): the network's creation on the first call
         const char *how = "stand-in";
@@ -1478,6 +1510,8 @@ namespace toa::render
             worldMapCopy(x4.data(), texels, width, height, border->wrap, m_aiScale, out, strong);
         else
             texDownscaleArea(x4.data(), width, height, m_aiScale, out);
+        if (soft)
+            worldSoftAlpha(own, width, height, m_aiScale, out);
         ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (m_netMs.size() < 65536u)
             m_netMs.push_back(ms);
@@ -1641,8 +1675,9 @@ namespace toa::render
                 float ms = 0;
                 try
                 {
-                    const EsrganBorder border{job.to.front().wrap};
-                    fresh = aiScaled(job.texels.data(), job.width, job.height, *scaled, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && !titleLogo(texContentHash(job.texels))));
+                    const uint64_t content = job.title ? texContentHash(job.texels) : 0u;
+                    const EsrganBorder border{job.title ? titleWrap(content, job.to.front().wrap) : job.to.front().wrap};
+                    fresh = aiScaled(job.texels.data(), job.width, job.height, *scaled, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && titleLibrary(content)));
                 }
                 catch (const std::exception &)
                 {
@@ -1667,7 +1702,7 @@ namespace toa::render
             {
                 ++(job.title ? m_titleMade : job.world ? m_worldNet : m_esrNet);
                 result.known = job.title ? 2u : 0u;
-                result.library = job.title && !titleLogo(texContentHash(job.texels));
+                result.library = job.title && titleLibrary(texContentHash(job.texels));
                 const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - job.asked).count();
                 m_waitSum += waited;
                 m_waitMax = std::max(m_waitMax, waited);
@@ -1739,8 +1774,9 @@ namespace toa::render
         m_inBake = true;
         try
         {
-            const EsrganBorder border{kWorldMapDiscWrap};
-            ok = aiScaled(job.texels.data(), job.width, job.height, out, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && !titleLogo(texContentHash(job.texels))));
+            const uint64_t content = job.title ? texContentHash(job.texels) : 0u;
+            const EsrganBorder border{job.title ? titleWrap(content, kWorldMapDiscWrap) : kWorldMapDiscWrap};
+            ok = aiScaled(job.texels.data(), job.width, job.height, out, ms, job.world || job.title ? &border : nullptr, job.world || (job.title && titleLibrary(content)));
         }
         catch (const std::exception &)
         {
@@ -1787,10 +1823,13 @@ namespace toa::render
         // The world map's ground first (step 0, its archive for these textures alone; nothing to look for once all are on disk), then the tiers without it.
         const auto titleThere = [&](const WorldMapTexture &t) { return d->has(titleKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale); };
         const auto *const library = std::begin(kTitleTextures) + kTitleLogos;
-        const bool titleLeft = m_title && (std::none_of(std::begin(kTitleTextures), library, titleThere) || !std::all_of(library, std::end(kTitleTextures), titleThere));
-        const bool worldLeft = titleLeft || (m_world && std::any_of(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), [&](const WorldMapTexture &t) {
-            return !d->has(worldMapKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale);
-        }));
+        const auto enemyThere = [&](uint64_t hash) { return d->has(titleKey(hash, kWorldMapDiscWrap), kEnemySide, kEnemySide, m_aiScale); };
+        const bool titleLeft = m_title && (std::none_of(std::begin(kTitleTextures), library, titleThere) || !std::all_of(library, titleEnd(), titleThere) ||
+                                          (portraitsOn() && !std::all_of(std::begin(kEnemyPictures), std::end(kEnemyPictures), enemyThere)) ||
+                                          (mapCornerOn() && !std::all_of(std::begin(kMapLand), std::end(kMapLand), titleThere)));
+        const auto groundLeft = [&](const auto &t) { return !d->has(worldMapKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale); };
+        const bool worldLeft = titleLeft || (m_world && (std::any_of(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), groundLeft) ||
+                                                        (worldSoftOn() && std::any_of(std::begin(kWorldSoftTextures), std::end(kWorldSoftTextures), groundLeft))));
         for (int step = worldLeft ? 0 : 1; step <= 2; ++step)
         {
             const int tier = std::max(step, 1);
@@ -1903,9 +1942,10 @@ namespace toa::render
                 aiHash = hash;
                 if (job.known)
                 {
-                    title = m_title && titleTexture(hash, job.width, job.height);
+                    const MapCorner corner = mapCornerOn() ? mapCorner(hash, job.width, job.height) : MapCorner::None;
+                    title = m_title && corner == MapCorner::None && titleTexture(hash, job.width, job.height);
                     result.known = title ? 3u : 1u;
-                    result.library = title && !titleLogo(hash);
+                    result.library = title && titleLibrary(hash);
                     if (title)
                     {
                         aiHash = titleKey(hash, job.wrap);
@@ -1920,6 +1960,24 @@ namespace toa::render
                             result.ai = true;
                             std::lock_guard<std::mutex> lock(m_mutex);
                             ++m_titleCache;
+                        }
+                    }
+                    else if (corner != MapCorner::None) // drawn, not enlarged
+                    {
+                        result.known = 2u;
+                        const uint32_t scale = mapCornerScale(job.width, job.height, m_aiScale);
+                        result.scale = static_cast<uint8_t>(scale);
+                        const CacheKey key{hash, job.width, job.height, 0x08u};
+                        result.texels = cached(key);
+                        hit = result.texels != nullptr;
+                        if (!hit)
+                        {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            auto drawn = std::make_shared<std::vector<uint32_t>>();
+                            mapCornerPaint(corner, decoded.data(), job.width, job.height, scale, *drawn);
+                            ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                            result.texels = drawn;
+                            keep(key, result.texels);
                         }
                     }
                 }
@@ -2049,7 +2107,11 @@ namespace toa::render
                     ai.height = job.height;
                     ai.texels = decoded;
                     ai.asked = std::chrono::steady_clock::now();
-                    m_aiJobs.push_back(std::move(ai));
+                    // The land of the small map and the ground under a town (hdworld-1227) are few and in view all the time: before the rest, a picture takes seconds.
+                    if ((title && mapLand(hash)) || (world && worldSoftOn() && worldSoftTexture(hash, job.width, job.height)))
+                        m_aiJobs.push_front(std::move(ai));
+                    else
+                        m_aiJobs.push_back(std::move(ai));
                     texPaceRuntimeJobs(m_aiJobs.size());
                     m_aiBytes += bytes;
                     m_esrQueueMax = std::max(m_esrQueueMax, m_aiJobs.size());
@@ -2076,9 +2138,18 @@ namespace toa::render
             }
     }
 
-    void TexUpscaler::run()
+    void TexUpscaler::run(bool helper)
     {
         lowerThisThread();
+        if (!helper && m_mode == TexUpscaleMode::Esrgan && (texEntry() & kTexEntryWorkers))
+            try
+            {
+                if (TexDiskCache *d = disk()) // opened now: its first read held every texture of the first area up
+                    d->has(0u, 1u, 1u, m_aiScale);
+            }
+            catch (const std::exception &)
+            {
+            }
         std::unique_ptr<GSMemory> memory;
         try
         {
@@ -2094,13 +2165,17 @@ namespace toa::render
             TexUpscaleJob job;
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
-                m_wake.wait(lock, [this] { return m_stop || !m_jobs.empty(); });
+                // A helper leaves the item picture (it waits for the network) and the title's (their order) to the worker.
+                const auto helps = [this] { return std::find_if(m_jobs.begin(), m_jobs.end(), [](const TexUpscaleJob &j) { return !j.ai && !j.known; }); };
+                (helper ? m_helpWake : m_wake).wait(lock, [&] { return m_stop || (helper ? m_burst && helps() != m_jobs.end() : !m_jobs.empty()); });
                 if (m_stop)
                     break;
-                job = std::move(m_jobs.front());
-                m_jobs.pop_front();
+                const auto next = helper ? helps() : m_jobs.begin();
+                job = std::move(*next);
+                m_jobs.erase(next);
                 m_jobBytes -= job.bytes.size();
-                m_busy = true;
+                m_helped += helper ? 1u : 0u;
+                ++m_busy;
             }
             try
             {
@@ -2118,7 +2193,7 @@ namespace toa::render
             }
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                m_busy = false;
+                --m_busy;
             }
             m_idle.notify_all();
         }

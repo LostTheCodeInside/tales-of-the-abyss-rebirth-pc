@@ -42,6 +42,7 @@
 #include <cmath>
 #include <cstdint>
 #include "whole_call.h"
+#include "wide_rooms.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -218,6 +219,73 @@ namespace detail
     inline uint32_t mainCamera(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         return READ32(ADD32(READ32(kSys), 0x74u));
+    }
+
+    // Luke's window (CAP_I06_05, f531): two adjacent pictures at the same depth.
+    // The first one covers the old view. Zoom both about the optical axis so the
+    // gap and the second picture stay outside it, without a depth tie.
+    constexpr uint32_t kAtomicDraw = TOA_A(0x167428u), kRoomDrawRa = TOA_A(0x209F70u), kMatrixMul = TOA_A(0x18BAF0u);
+    inline PS2Runtime::RecompiledFunction g_atomicDraw = nullptr, g_matrixMul = nullptr;
+    inline Whole<uint32_t> g_windowSky; // the part's world matrix, only during its render callback
+
+    inline bool windowPlane(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t atomic)
+    {
+        const uint32_t game = READ32(kGamePtr), vars = READ32(TOA_A(0x5F4FC0u));
+        if (!game || (READ32(game + 0x3ACu) & 0xFFFu) != 6u || !vars || READ32(vars + 0x88u * 8u + 4u) != 0u)
+            return false;
+        // The clip slides along X looking down -Z. The same parts are submitted
+        // throughout the room scene, even on the reverse angles.
+        const uint32_t cam = READ32(kCurCamera);
+        if (!cam || cam != mainCamera(rdram, ctx, runtime) ||
+            !(std::fabs(asFloat(READ32(cam + 0x48u)) + 1.0f) < 0.00001f && std::fabs(asFloat(READ32(cam + 0x6Cu)) - 0.27f) < 0.00001f))
+            return false;
+        const uint32_t geom = READ32(atomic + 0x18u);
+        if (!geom || READ32(geom + 0x14u) != 4u)
+            return false;
+        const uint32_t list = READ32(geom + 0x20u), count = READ32(geom + 0x24u);
+        for (uint32_t i = 0; list && i < count && i < 64u; ++i)
+        {
+            const uint32_t mat = READ32(list + 4u * i), tex = mat ? READ32(mat) & 0x1FFFFFFFu : 0u;
+            if (tex && tex <= PS2_RAM_SIZE - 0x30u)
+            {
+                const uint8_t *name = rdram + tex + 0x10u;
+                if (!std::memcmp(name, "I_cap_i06_05_p11", sizeof("I_cap_i06_05_p11")) ||
+                    !std::memcmp(name, "I_cap_i06_05_p13", sizeof("I_cap_i06_05_p13")))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    inline void atomicDraw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kAtomicDraw)
+        {
+            g_windowSky.open = false;
+            const uint32_t atomic = GPR_U32(ctx, 4);
+            if (GPR_U32(ctx, 31) == kRoomDrawRa && READ32(TOA_A(0x5D7AE0u)) == 103u && atomic && windowPlane(rdram, ctx, runtime, atomic))
+                g_windowSky.begin(ctx, READ32(atomic + 4u) + 0x50u); // RwFrameGetLTM
+        }
+        g_atomicDraw(rdram, ctx, runtime);
+        (void)g_windowSky.ended(ctx);
+    }
+
+    // RwMatrixMultiply is a leaf. Change only its draw result, never the frame
+    // or camera, even if the pipeline yields. Screen centre is (Z/2, Z/2).
+    inline void skyMultiply(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (!g_windowSky.open || GPR_U32(ctx, 5) != g_windowSky.keep || !g_windowSky.live())
+            return g_matrixMul(rdram, ctx, runtime);
+        const uint32_t out = GPR_U32(ctx, 4), view = GPR_U32(ctx, 6);
+        const bool adjust = view == mainCamera(rdram, ctx, runtime) + 0x20u && out != view && out != g_windowSky.keep;
+        g_matrixMul(rdram, ctx, runtime);
+        if (adjust)
+            for (uint32_t row = out; row < out + 0x40u; row += 0x10u)
+            {
+                const float c = 0.5f * asFloat(READ32(row + 8u));
+                WRITE32(row, asBits(c + (asFloat(READ32(row)) - c) * g_kNow));
+                WRITE32(row + 4u, asBits(c + (asFloat(READ32(row + 4u)) - c) * g_kNow));
+            }
     }
 
     // S2 2D squeeze, at the source: RW's Im2D primitive handlers (tables 0x508230 / 0x508248: line list, polyline,
@@ -812,6 +880,26 @@ namespace detail
         return true;
     }
 
+    // The air shimmering in the heat (0x2D76D0, the desert oasis; the map's script turns it on) copies the frame strip by
+    // strip, 32 wide, into a small texture and draws it back swaying. The strips are the wide picture itself, so none of
+    // them is squeezed (GitHub issue 48). Its work: strips +0x30; vertices of a strip and first strip, copy +0xB4, +0xB8,
+    // draw back +0xC4, +0xC8. Bit 1 of the screen flags (g_Sys +0xFB) says it runs, so the pointers are good.
+    constexpr uint32_t kHaze = TOA_A(0x5E5880u);
+    inline bool heatHaze(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t verts)
+    {
+        const uint32_t sys = READ32(kSys);
+        if (!sys || !(READ8(ADD32(sys, 0xFBu)) & 2u))
+            return false;
+        const uint32_t strips = READ32(kHaze + 0x30u);
+        for (const uint32_t at : {0xB4u, 0xC4u})
+        {
+            const uint32_t first = READ32(kHaze + at + 4u);
+            if (first && verts >= first && verts - first < strips * READ32(kHaze + at) * 0x40u)
+                return true;
+        }
+        return false;
+    }
+
     // Im2D primitive handler wrapper: (a0 pipe, a1 0, a2 vertices, a3 count) or, indexed, (a2 vertices, a3 indices
     // u16, t0 index count).
     template <uint32_t kEntry, void (*kOrig)(uint8_t *, R5900Context *, PS2Runtime *), bool kIndexed>
@@ -873,7 +961,7 @@ namespace detail
         const float c = 0.5f * static_cast<float>(w);
         // A call wholly outside the 4:3 frame is something the game keeps out of sight (labels parked off the screen):
         // squeezed, it would land in the wide side bands. It is drawn where the game put it, and the frame cuts it off.
-        const bool wide = battleChange(rdram, ctx, runtime, verts, n) || hi - lo >= 0.95f * static_cast<float>(w) || hi <= 0.0f || lo >= static_cast<float>(w);
+        const bool wide = battleChange(rdram, ctx, runtime, verts, n) || heatHaze(rdram, ctx, runtime, verts) || hi - lo >= 0.95f * static_cast<float>(w) || hi <= 0.0f || lo >= static_cast<float>(w);
         const uint32_t gen = rec->gen;
         if (wide)
             rec->used = false;
@@ -995,7 +1083,10 @@ namespace detail
     {
         g_rdram = rdram;
         if (ctx->pc == kFrameEnd)
+        {
             trace("FE%u ", 0u);
+            toa::wide_rooms::frameEnd();
+        }
         sub_0032DEF0_0x32def0(rdram, ctx, runtime);
         if (g_k > 1.0f)
         {
@@ -1289,6 +1380,18 @@ inline void install(PS2Runtime &runtime)
                 len += std::snprintf(slotText + len, sizeof(slotText) - len, "%s%u", h ? "/" : " ", n);
         }
         bound = slotsOk && bound;
+    }
+    if (g_k != 1.0f)
+    {
+        bound = toa::wide_rooms::install(runtime, g_k) && bound;
+        const char *sky = std::getenv("PS2X_WINDOW_SKY");
+        if (!sky || (std::strcmp(sky, "0") && std::strcmp(sky, "off")))
+        {
+            g_atomicDraw = runtime.lookupFunction(kAtomicDraw);
+            g_matrixMul = runtime.lookupFunction(kMatrixMul);
+            if (!g_atomicDraw || !g_matrixMul || !bindEntries(runtime, kAtomicDraw, &atomicDraw) || !runtime.replaceFunction(kMatrixMul, &skyMultiply))
+                std::fprintf(stderr, "[widescreen] window sky not bound\n");
+        }
     }
     const char *tr = std::getenv("PS2X_WIDESCREEN_TRACE");
     g_trace = g_probe && tr && *tr == '1';
