@@ -52,7 +52,11 @@ struct DrawConstants
 [[vk::push_constant]] ConstantBuffer<DrawConstants> pc : register(b0);
 [[vk::binding(0, 0)]] Texture2D<float4> tex : register(t0);
 #ifdef GS_ANISO
+#ifdef PLANTS
+[[vk::binding(1, 0)]] SamplerState copySampler[5] : register(s0); // the four below and 4: bilinear, clamped, not anisotropic
+#else
 [[vk::binding(1, 0)]] SamplerState copySampler[4] : register(s0); // afsamp-1222: S, T: 0 repeat, 1 clamp S, 2 clamp T, 3 both (immutable: trilinear, anisotropic)
+#endif
 #endif
 [[vk::binding(0, 1)]] TARGET_COHERENT RasterizerOrderedTexture2D<uint> frameColor : register(u1);
 #ifdef ADD_BLEND
@@ -86,6 +90,7 @@ static const uint kXPabe = 1u << 1;
 static const uint kXColClamp = 1u << 2;
 static const uint kXZmsk = 1u << 3;
 static const uint kXCt24 = 1u << 4;
+static const uint kXPlantHard = 1u << 21; // ExactFlag::PlantHard (PS2X_NATIVE_SOFT_PLANTS; the PLANTS shaders only)
 #ifdef ADD_BLEND
 static const uint kXEarly = 1u << 5;  // ExactFlag::Early (ps_add only, PS2X_NATIVE_ADD_EARLY)
 static const uint kXWeak = 1u << 6;   // ExactFlag::Weak
@@ -369,9 +374,8 @@ static const float kAnisoMinRatio = 1.0625;
 // that reaches past the edge. Q without a change on the screen is a 2D triangle (text, HUD, a screen copy): one tap.
 // The taps are a texel (or the short axis) apart; the outermost pair is weighted, so the length is the ratio and the
 // result has no step where a tap is added. The alpha is the centre tap's: alpha test, blending and coverage stay.
-float4 sampleAniso(float3 stq, float2 uv, int2 size, uint wms, uint wmt, uint limit)
+float4 sampleAniso(float3 stq, float2 uv, int2 size, uint wms, uint wmt, uint limit, float3 dx, float3 dy)
 {
-    const float3 dx = ddx(stq), dy = ddy(stq);
     float4 centre = bilinear1x(uv, size, wms, wmt);
     const float q = abs(stq.z) > 1.0e-8 ? stq.z : 1.0;
     if (!(abs(dx.z) + abs(dy.z) > 1.0e-5 * abs(q)))
@@ -645,6 +649,154 @@ float4 sampleCubic(float2 uv, int2 size, uint wms, uint wmt)
 }
 #endif
 
+#ifdef PLANTS // with GS_ANISO, shaders of their own: compiled into the shared ones it made every other draw dearer
+// PS2X_NATIVE_SOFT_PLANTS: a cut-out picture (leaves, grass, stones: alpha 0 or opaque) the game draws without a filter. The contour is where the
+// filtered alpha passes half: Catmull-Rom, and where the edge has a direction a filter long along it and narrow across it, so stalks are straight
+// and keep their width. The colour is the mean of the opaque texels only. Partly transparent texels keep their filtered alpha.
+float4 samplePlant(float2 uv, int2 size, uint wms, uint wmt)
+{
+    const float d = max(length(ddx(uv)), length(ddy(uv))); // texels per output pixel
+    const int2 at = int2(wrapCoord(int(floor(uv.x)), size.x, wms, pc.clampU), wrapCoord(int(floor(uv.y)), size.y, wmt, pc.clampV));
+    [branch] if (d >= 1.0)
+        return texel(at.x, at.y);
+    const float2 i0 = floor(uv - 0.5);
+    const float2 f = uv - 0.5 - i0;
+    const int2 tile = int2(floor(uv / float2(size))) * size; // never past the picture's own border: no texel of its other end
+    // The 6x6 texels round the point. Most lie in one piece in the texture: their alpha comes four at a time. x, y: -2..3 from i0.
+    int us[6], vs[6];
+    [unroll] for (int k = 0; k < 6; ++k)
+    {
+        us[k] = wrapCoord(clamp(int(i0.x) + k - 2, tile.x, tile.x + size.x - 1), size.x, wms, pc.clampU);
+        vs[k] = wrapCoord(clamp(int(i0.y) + k - 2, tile.y, tile.y + size.y - 1), size.y, wmt, pc.clampV);
+    }
+    const bool whole = us[5] - us[0] == 5 && vs[5] - vs[0] == 5 && wms != 3u && wmt != 3u; // REGION_REPEAT can skip inside
+    float2 inv;
+    tex.GetDimensions(inv.x, inv.y);
+    inv = 1.0 / inv;
+    const float2 base = float2(us[0], vs[0]) + 1.0; // the corner between the first four texels
+    float A[36];
+#define PLANT_FOUR(X, Y) { const float4 q = round(tex.GatherAlpha(copySampler[4], (base + float2(X, Y)) * inv) * 255.0); \
+        A[(Y) * 6 + (X)] = q.w; A[(Y) * 6 + (X) + 1] = q.z; A[(Y) * 6 + (X) + 6] = q.x; A[(Y) * 6 + (X) + 7] = q.y; }
+    [branch] if (whole)
+    {
+        PLANT_FOUR(1, 1) PLANT_FOUR(3, 1) PLANT_FOUR(1, 3) PLANT_FOUR(3, 3)
+    }
+    else
+    {
+        [unroll] for (int y = 1; y < 5; ++y)
+            [unroll] for (int x = 1; x < 5; ++x)
+                A[y * 6 + x] = texel(us[x], vs[y]).a;
+    }
+    float lo = A[7], hi = A[7];
+    [unroll] for (int m = 1; m < 16; ++m)
+    {
+        lo = min(lo, A[7 + (m >> 2) * 6 + (m & 3)]);
+        hi = max(hi, A[7 + (m >> 2) * 6 + (m & 3)]);
+    }
+    [branch] if (hi == 0.0) // clear all round: a third of the pixels
+        return float4(texel(at.x, at.y).rgb, 0.0);
+    const float4 wx = catmullRom(f.x), wy = catmullRom(f.y);
+    const float4 bx = float4(0.0, 1.0 - f.x, f.x, 0.0), by = float4(0.0, 1.0 - f.y, f.y, 0.0);
+    const float full = hi > 140.0 ? hi : 128.0; // opaque
+    float a = 0.0, partly = 0.0, weight = 0.0;
+    [unroll] for (int y0 = 0; y0 < 4; ++y0)
+        [unroll] for (int x0 = 0; x0 < 4; ++x0)
+        {
+            const float w = wx[x0] * wy[y0], c = A[y0 * 6 + x0 + 7];
+            a += c * w;
+            partly += c > 0.5 && c < 116.0 ? abs(w) : 0.0;
+        }
+    float cut = a;
+    float3 rgb = 0.0;
+    [branch] if (lo == hi && whole) // one alpha all round, mostly opaque: another third. The sum of the 16 below from 4 reads and 4 filtered ones
+    {
+        [unroll] for (int k0 = 0; k0 < 4; ++k0)
+        {
+            const int kx = k0 & 1, ky = k0 >> 1;
+            rgb += texel(us[2 + kx], vs[2 + ky]).rgb * (bx[1 + kx] * by[1 + ky]);
+            rgb += tex.SampleLevel(copySampler[4], (base + float2(1 + 2 * kx, 1 + 2 * ky)) * inv, 0.0).rgb * (255.0 * 4.0 * 0.002);
+        }
+        weight = 1.0 + 16.0 * 0.002;
+    }
+    else
+    {
+        [unroll] for (int y = 0; y < 4; ++y)
+            [unroll] for (int x = 0; x < 4; ++x)
+            {
+                const float b = (bx[x] * by[y] + 0.002) * A[y * 6 + x + 7];
+                rgb += texel(us[x + 1], vs[y + 1]).rgb * b;
+                weight += b;
+            }
+    }
+    [branch] if (lo != hi)
+    {
+        [branch] if (whole)
+        {
+            PLANT_FOUR(0, 0) PLANT_FOUR(2, 0) PLANT_FOUR(4, 0) PLANT_FOUR(0, 2) PLANT_FOUR(4, 2) PLANT_FOUR(0, 4) PLANT_FOUR(2, 4) PLANT_FOUR(4, 4)
+        }
+        else
+        {
+            [unroll] for (int y = 0; y < 6; ++y)
+                [unroll] for (int x = 0; x < 6; ++x)
+                    if (x == 0 || x == 5 || y == 0 || y == 5)
+                        A[y * 6 + x] = texel(us[x], vs[y]).a;
+        }
+        float ex[6], ey[6], gx1[6], gy1[6]; // both round weights are products of a column's and a row's
+        [unroll] for (int k1 = 0; k1 < 6; ++k1)
+        {
+            const float2 o = float(k1 - 2) - f, oo = o * o;
+            ex[k1] = exp(-0.4 * oo.x); ey[k1] = exp(-0.4 * oo.y);
+            gx1[k1] = exp(-0.35 * oo.x); gy1[k1] = exp(-0.35 * oo.y);
+        }
+        float3 J = 0.0; // the edge's direction: the structure of the alpha round the point
+        [unroll] for (int y1 = 1; y1 < 5; ++y1)
+            [unroll] for (int x1 = 1; x1 < 5; ++x1)
+            {
+                const float gx = (A[y1 * 6 + x1 + 1] - A[y1 * 6 + x1 - 1]) / full, gy = (A[y1 * 6 + 6 + x1] - A[y1 * 6 - 6 + x1]) / full;
+                J += (ex[x1] * ey[y1]) * float3(gx * gx, gx * gy, gy * gy);
+            }
+        const float2 dj = float2(J.x - J.z, 2.0 * J.y);
+        const float len = length(dj), along = len / max(J.x + J.z, 1.0e-3); // 1: one direction, 0: none
+        [branch] if (along > 0.25)
+        {
+            const float2 cs = len > 1.0e-4 ? dj / len : float2(1.0, 0.0);          // twice the angle of the normal
+            const float2 n = normalize(float2(1.0 + cs.x, cs.y) + float2(1.0e-4, cs.x < -0.999 ? 1.0 : 0.0));
+            float da = 0.0, dw = 0.0, near = 0.0, nw = 0.0;
+            // exp(-across^2 / 0.3 - down^2 / 4.5) = exp(-(p x^2 + 2 q x y + r y^2)): a product of a column's, a row's and (x y)'s part
+            const float p = n.x * n.x / 0.3 + n.y * n.y / 4.5, r = n.y * n.y / 0.3 + n.x * n.x / 4.5, q = n.x * n.y * (1.0 / 0.3 - 1.0 / 4.5);
+            [unroll] for (int y2 = 0; y2 < 6; ++y2)
+                [unroll] for (int x2 = 0; x2 < 6; ++x2)
+                {
+                    const float2 o = float2(x2 - 2, y2 - 2) - f;
+                    const float w = exp(-(p * o.x * o.x + 2.0 * q * o.x * o.y + r * o.y * o.y)), g = gx1[x2] * gy1[y2];
+                    da += A[y2 * 6 + x2] * w;
+                    dw += w;
+                    near += A[y2 * 6 + x2] * g;
+                    nw += g;
+                }
+            // A stalk one texel wide on a slant fills less than half of the filter: it passes earlier, so it does not break up.
+            const float thin = 1.0 - smoothstep(0.24, 0.46, near / (nw * full));
+            cut = lerp(a, da / dw + 0.156 * full * thin, smoothstep(0.25, 0.6, along));
+        }
+    }
+    // A draw that writes Z hides what comes later behind a half covered pixel (a dark rim): whole pixels only there.
+    const float edge = (cut - 0.5 * full) / (max(d, 0.02) * full); // the alpha rises over about one texel
+    const float far = saturate((d - 0.75) * 4.0), part = saturate(partly * 4.0); // far: back to the plain texel where the picture gets smaller
+    float4 plain = 0.0;
+    [branch] if (far > 0.0)
+        plain = texel(at.x, at.y);
+    float shape = lerp(saturate(edge + 0.5) * full, plain.a, far);
+    if ((pc.exactFlags & kXPlantHard) != 0u)
+        shape = lerp(edge >= 0.0 ? 1.0 : 0.0, plain.a >= 0.5 * full ? 1.0 : 0.0, far) >= 0.5 ? full : 0.0;
+    float4 r;
+    r.a = floor(lerp(shape, lerp(clamp(a, lo, hi), plain.a, far), part) + 0.5);
+    r.rgb = rgb / weight;
+    r.rgb = floor(lerp(r.rgb, plain.a > 0.0 ? plain.rgb : r.rgb, far) + 0.5); // a clear texel's colour (black) stays out
+    return r;
+}
+#undef PLANT_FOUR
+#endif
+
 // RGBA 0-255 of the texture at the pixel's S/T/Q (or U/V), as the port's GS samples it.
 float4 sampleTexture(float3 stq)
 {
@@ -663,6 +815,9 @@ float4 sampleTexture(float3 stq)
         const float q = abs(stq.z) > 1.0e-8 ? stq.z : 1.0;
         uv = stq.xy * (1.0 / q) * float2(size);
     }
+#ifdef PLANTS // the device takes this shader for the draws with ExactFlag::Plant only
+    return samplePlant(uv, size, wms, wmt);
+#else
     if (pc.texScale > 1u)
     {
 #ifdef GS_ANISO
@@ -679,6 +834,14 @@ float4 sampleTexture(float3 stq)
         return sampleScaled(uv, size, wms, wmt, int(pc.texScale));
     }
 #ifdef GS_ANISO
+    const uint limit = (pc.flags >> 24) & 31u; // DrawFlag::AnisoShift: 0 on a draw that is not filtered
+    // sampleAniso's gradients: taken here, before the magnified pixels of a 2x2 block leave through the cubic filter below.
+    float3 stqDx = 0.0, stqDy = 0.0;
+    if (limit > 1u)
+    {
+        stqDx = ddx(stq);
+        stqDy = ddy(stq);
+    }
     if (pc.flags & (kHdText | kMagCubic)) // per draw: the derivatives below are taken in uniform control flow
     {
         const float2 dx = ddx(uv), dy = ddy(uv);
@@ -695,9 +858,8 @@ float4 sampleTexture(float3 stq)
     if ((pc.flags & kLinear) == 0u)
         return texel(wrapCoord(int(uv.x), size.x, wms, pc.clampU), wrapCoord(int(uv.y), size.y, wmt, pc.clampV));
 #ifdef GS_ANISO
-    const uint limit = (pc.flags >> 24) & 31u; // DrawFlag::AnisoShift: 0 on a draw that is not filtered
     if (limit > 1u)
-        return sampleAniso(stq, uv, size, wms, wmt, limit);
+        return sampleAniso(stq, uv, size, wms, wmt, limit, stqDx, stqDy);
 #endif
     uv -= 0.5;
     const float2 i0 = floor(uv);
@@ -717,6 +879,7 @@ float4 sampleTexture(float3 stq)
     const float4 bottom = c01 + (c11 - c01) * f.x;
     return floor(top + (bottom - top) * f.y + 0.5);
 #endif
+#endif // PLANTS
 }
 
 bool alphaPasses(float a)

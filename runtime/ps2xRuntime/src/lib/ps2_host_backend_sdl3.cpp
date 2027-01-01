@@ -78,8 +78,7 @@ namespace
 #endif
     // The window's pixel size and minimized flag for other threads (the native renderer's present on the GS thread,
     // n3 S4): stored by the pump on the main thread, which owns the SDL window.
-    std::atomic<int> g_areaWidth{0};
-    std::atomic<int> g_areaHeight{0};
+    std::atomic<uint64_t> g_areaPixels{0}; // publish both dimensions together across a dock change
     std::atomic<bool> g_areaMinimized{false};
     std::atomic<float> g_areaRefresh{0.0f}; // the window's display, Hz (0 = unknown); hostDisplayRefreshHz
     uint64_t g_refreshAt = 0u;              // SDL_GetTicksNS of the last display query (0 = none; main thread)
@@ -108,13 +107,11 @@ namespace
             }
         }
         g_areaRefresh.store(refresh, std::memory_order_relaxed);
-        g_areaWidth.store(width, std::memory_order_relaxed);
-        g_areaHeight.store(height, std::memory_order_relaxed);
+        g_areaPixels.store((uint64_t(width) << 32) | uint32_t(height), std::memory_order_relaxed);
         g_areaMinimized.store(minimized, std::memory_order_release);
     }
     std::atomic<bool> g_ready{false};
     bool g_shouldClose = false;
-    bool g_borderless = false; // the state asked for (SDL applies it asynchronously on X11)
 
     // Written by the pump (main thread); keyDown is also read on the EE thread. Relaxed: single values, no ordering.
     std::array<std::atomic<uint8_t>, kKeyCount> g_keyDown{};
@@ -192,6 +189,8 @@ namespace
             return false;
         }
         SDL_WindowFlags flags = 0u;
+        if (config.startBorderless)
+            flags |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
         if (config.resizable)
             flags |= SDL_WINDOW_RESIZABLE;
 #if defined(__APPLE__)
@@ -207,7 +206,8 @@ namespace
         // config.alwaysRun: nothing pauses this pump while minimized. config.vsync: PCSX2's child owns its swap chain.
         clearInput();
         g_shouldClose = false;
-        g_borderless = false;
+        if (config.startBorderless)
+            SDL_SyncWindow(g_window); // finish the X11 transition before the first swapchain
         g_lastPump = SDL_GetTicksNS();
         g_frameTime = 0.0f;
         ps2_host_gamepads::setExternalPump(true);
@@ -333,6 +333,13 @@ namespace
                 g_wheel.y += sign * event.wheel.y;
                 break;
             }
+            case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
+                // The same display can change size in place when docking. Refresh the desktop
+                // target, then let storePresentArea follow the drawable, including late resizes.
+                if (event.display.displayID == SDL_GetDisplayForWindow(g_window) &&
+                    (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) && !SDL_GetWindowFullscreenMode(g_window))
+                    SDL_SetWindowFullscreenMode(g_window, nullptr);
+                break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 // As GLFW: every held key and button is released once (no stuck key after Alt+Tab). Keys posted to
                 // the unfocused window later (the test tools' F-keys) still arrive; fast-forward checks the focus.
@@ -370,13 +377,13 @@ namespace
             SDL_MaximizeWindow(g_window);
     }
 
-    bool sdlWindowBorderless() { return g_window && g_borderless; }
+    bool sdlWindowBorderless() { return hasFlag(SDL_WINDOW_FULLSCREEN); }
 
     void sdlWindowToggleBorderless()
     {
         if (!g_window)
             return;
-        const bool on = !g_borderless;
+        const bool on = !sdlWindowBorderless();
         // NULL mode: desktop full screen (borderless, the desktop's resolution) on the window's display.
         if (on && !SDL_SetWindowFullscreenMode(g_window, nullptr))
             std::cerr << "[host-window] sdl3: SDL_SetWindowFullscreenMode failed: " << SDL_GetError() << std::endl;
@@ -386,7 +393,8 @@ namespace
                       << std::endl;
             return;
         }
-        g_borderless = on;
+        SDL_SyncWindow(g_window);
+        storePresentArea();
     }
 
     int sdlWindowWidth()
@@ -641,8 +649,9 @@ HostPresentArea hostWindowPresentArea()
 {
     HostPresentArea area;
     area.minimized = g_areaMinimized.load(std::memory_order_acquire);
-    area.width = g_areaWidth.load(std::memory_order_relaxed);
-    area.height = g_areaHeight.load(std::memory_order_relaxed);
+    const uint64_t pixels = g_areaPixels.load(std::memory_order_relaxed);
+    area.width = int(pixels >> 32);
+    area.height = int(uint32_t(pixels));
     return area;
 }
 

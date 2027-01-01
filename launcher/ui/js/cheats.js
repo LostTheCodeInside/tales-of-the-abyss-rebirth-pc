@@ -43,8 +43,7 @@ const MULTIPLIERS = [
   ['ArteUsageMultiplier', 'Arte usage', 'Each use of an arte in battle counts this many times.'],
 ];
 const factor = (k) => state.settings[key(k)] ?? '1';
-const encountersOff = () => state.settings[key('NoEncounters')] === '1'; // src/mult_cheats.h too
-const ownKeysOn = () => MULTIPLIERS.filter(([k]) => factor(k) !== '1').length + Number(encountersOff());
+const ownKeysOn = () => MULTIPLIERS.filter(([k]) => factor(k) !== '1').length;
 
 // How many cheats toa.exe will turn on (the Play page's chip). With the list read: known ids, one per choice (the first
 // named, as src/cheats_list.h chosen()), and files still in the folder; before that the toa.ini lists as they are.
@@ -127,17 +126,6 @@ function multipliersCard(on) {
     MULTIPLIERS.map((entry) => multiplierRow(entry, entry[0] === 'ExpMultiplier' ? held : null)));
 }
 
-function encountersCard() {
-  const label = `label-${key('NoEncounters')}`;
-  return card('encounters', 'Encounters', null, [
-    row(label, 'No encounters', 'Enemies in towns and dungeons start no battle when they touch you. Story and boss battles still start.',
-      cheatSwitch('NoEncounters', encountersOff(), (checked) => {
-        setSetting(key('NoEncounters'), checked ? '1' : '0');
-        rerender('cheats');
-      }, label)),
-  ]);
-}
-
 function card(id, title, line, rows) {
   return [
     h('header', { class: 'card-header', id: `cheats-${id}` },
@@ -182,7 +170,6 @@ export function renderCheats(section) {
         h('div', {}, `The launcher could not list the cheats (${data.error}).`)));
     }
     body.push(...multipliersCard(on));
-    body.push(...encountersCard());
     for (const [group, title, line] of GROUPS) {
       const entries = data.builtin.filter((entry) => entry.group === group);
       if (entries.length) body.push(...card(group.toLowerCase(), title, line, entries.map((entry) => builtinRow(entry, on))));

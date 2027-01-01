@@ -41,8 +41,9 @@ namespace toa::render
             Title,   // 256x32 or 512x32: one word of the title's menu or a line below it, a cell each
             Deco,    // 128x64, 8x64 or 64x128: the leaf ends and the line round a place's name, the menu's "New"
             Menu,    // any small one: rules, strips, digits, cursor of the menus; the texture is one picture, which may repeat
+            Print,   // 256x256, the battle menu's cards: the lines of small print, a cell each (the USA disc's)
         };
-        static constexpr uint32_t rows(Sheet s) { return s == Deco ? 128u : s >= Panel ? 32u : s == Letters ? 280u : 256u; }
+        static constexpr uint32_t rows(Sheet s) { return s == Deco ? 128u : s == Print ? 256u : s >= Panel ? 32u : s == Letters ? 280u : 256u; }
         static constexpr uint32_t height(const GSTex0Reg &tex0) { return 1u << (tex0.th & 15u); }
         static constexpr uint32_t width(const GSTex0Reg &tex0) { return 1u << (tex0.tw & 15u); }
         static constexpr std::array<uint8_t, 4> kScales{2u, 3u, 4u, 6u};       // texels of the picture per texel of the game's
@@ -109,7 +110,7 @@ namespace toa::render
         void keep(uint32_t targetScale);
         // The pages of GS memory find() reads: their CPU copy must be current.
         static std::bitset<512> pages(const GSTex0Reg &tex0);
-        static uint32_t kind(const Face &face, uint32_t want); // what a draw shows, for the log: its sheet, 7 "New", 8 a status icon
+        static uint32_t kind(const Face &face, uint32_t want); // what a draw shows, for the log: its sheet, 8 "New", 9 a status icon
         static bool dialogue(const Face &face); // letters of the dialogue font
         // Which of `want` (wanted()) the face has: its scale, or 0.
         static uint32_t has(const Face &face, uint32_t want);
@@ -127,6 +128,8 @@ namespace toa::render
 
         // One picture (its width * scale x rows(sheet) * scale texels, rows top down) of the cells in `have`; the worker's part, also for the unit test.
         static std::vector<uint32_t> paint(Sheet sheet, const Cells &have, const uint32_t (&palette)[16], uint32_t scale, uint32_t width = kWidth);
+        // The two lines of small print on the sheet with the camp menu's large words (`area`: where, in its texels): how much of each texel they cover.
+        static std::vector<float> smallLines(uint32_t scale, std::array<uint32_t, 4> &area);
         static uint32_t cellCount(); // the letters', then the box's
 
     private:

@@ -8,14 +8,19 @@
 #include "../../launcher/config.h"
 #include "../autosave.h"
 #include "../autosave_card.h"
+#include "../battle_retry.h"
 #include "../battle_subs.h"
 #include "../cutscene_skip.h"
 #include "../l2_switch.h"
+#include "../load_tips.h"
 #include "../title_menu.h"
 #include "../achievements_card.h"
 #include "../recomp_launcher.h"
+#include "../area_map.h"
+#include "../option_rows.h"
 #include "../side_quests.h"
 #include "../sq_map_marks.h"
+#include "area_ring.h"
 #include "../render/live_knobs.h"
 #include "../render/native_present.h"
 #include "../render/render_device.h"
@@ -25,18 +30,23 @@
 #include "runtime/gs/gs_threaded_backend.h"
 #include "runtime/ps2_button_icons.h"
 #include "runtime/ps2_hold.h"
+#include "runtime/ps2_display_options.h"
+#include "runtime/ps2_widescreen.h"
 #include "runtime/ps2_input_options.h"
 #include "ps2x/iop/audio_volume.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace toa::overlay
@@ -62,8 +72,12 @@ namespace toa::overlay
         constexpr auto kNoticeUnseenGiveUp = std::chrono::seconds(10);
         constexpr uint64_t kWhiteId = (uint64_t(1) << 63) | 0x50414E01u; // far above the host's ids, not the FPS line's
         constexpr uint64_t kPanelId = (uint64_t(1) << 63) | 0x50414E02u;
+        constexpr uint64_t kNoticeIconId = (uint64_t(1) << 63) | 0x50414E05u;
         constexpr uint64_t kSkipId = (uint64_t(1) << 63) | 0x50414E03u;   // the cutscene skip's pill
         constexpr uint64_t kQuestId = (uint64_t(1) << 63) | 0x50414E04u;  // the side-quest card (sq-markers-070)
+        constexpr uint64_t kTipId = (uint64_t(1) << 63) | 0x50414E06u;    // the card while a save loads (load_tips.h)
+        constexpr uint64_t kPlanId = (uint64_t(1) << 63) | 0x50414E07u;   // the small map's plan and signs (area_ring.h)
+        constexpr uint64_t kSignsId = (uint64_t(1) << 63) | 0x50414E08u;
         constexpr uint32_t kCoverColor = 0xFF000000u; // the screen while a cutscene skip runs: black (alpha top byte)
         constexpr uint32_t kDimColor = 0x73000000u; // black at 45 % (alpha in the top byte)
         constexpr auto kBindWait = std::chrono::seconds(8);          // the Controls tab: an awaited press that does not come
@@ -71,18 +85,28 @@ namespace toa::overlay
         enum Row : int
         {
             RowFrameRate,
-            RowTexUpscale,
-            RowSharp,
             RowFps,
-            RowScale,
+            RowMode,
+            RowSharp,
             RowWidescreen,
+            RowAspect,
+            RowField60,
+            RowVsync,
+            RowTexUpscale,
+            RowFilter,
+            RowHdText,
+            RowFxaa,
+            RowAniso,
+            RowPack,
+            RowScale,
             RowRenderer,
             RowCount
         };
 
         enum Tab
         {
-            TabDisplay = 0,
+            TabScreen = 0,
+            TabGraphics,
             TabAudio,
             TabGame,
             TabQuests, // only with g.questTab
@@ -92,6 +116,14 @@ namespace toa::overlay
         struct Choice
         {
             std::string label, value; // what the pill says, what toa.ini gets
+        };
+
+        struct Setting
+        {
+            Row id;
+            const char *key, *label, *hint;
+            bool toggle, forced;
+            const char *section() const { return id == RowField60 ? "Game" : "Display"; }
         };
 
         struct State
@@ -111,6 +143,8 @@ namespace toa::overlay
             bool storyOn = true, storyLoaded = true; // the Story row: the main quest's star on the world map
             int questView = 0; // the List row: Open / Waiting / Done, Open each time the panel opens
             int questScroll = 0; // the Side quests tab: the first list entry shown (selected questHead().. = the list's entries)
+            // The Controls tab's first two rows: the mouse on the world map, live, saved on close (as at open: loaded).
+            std::pair<bool, int> mouse{true, ps2_host_input::kMouseSpeedDefault}, mouseLoaded = mouse;
             // The Controls tab (controls-panel-1226): player 1's bindings, live and in toa.ini at each change.
             struct Binds
             {
@@ -133,8 +167,11 @@ namespace toa::overlay
                 Clock::time_point until{};
                 int seconds = 0;
             } binds;
-            // the ini's values as the panel shows them (loaded at open), and what the file had then
+            // The rows for the running renderer, their pending edits and the values at open.
             config::Sections ini;
+            std::vector<Setting> screen, graphics;
+            bool borderless = false; // actual host state, including unsaved F11 changes
+            int modeRequest = -1;    // only a confirmed panel request changes value[RowMode]
             std::vector<Choice> choices[RowCount];
             int value[RowCount] = {};
             int loaded[RowCount] = {};
@@ -166,6 +203,9 @@ namespace toa::overlay
             Clock::time_point iconClock{};
             PanelImage noticeCard; // drawn once per area; only the icon moves
             NoticeIcon noticeIcon{};
+            NoticeFrame noticeFrame;
+            NoticeGlyph noticeGlyph{};
+            uint64_t noticeVersion = 0;
             uint32_t cardW = 0, cardH = 0;
             bool panelOff = false; // PS2X_PORT_PANEL=0: only the cutscene skip's pill
             // the cutscene skip's pill (cutscene-skip-1214), shown while the panel is closed
@@ -177,12 +217,38 @@ namespace toa::overlay
                 uint32_t w = 0, h = 0;
                 SkipGlyph glyph{}; // the button drawn in the ring
             } skip;
-            // the side-quest card (toast / area note), shown while the panel is closed and no skip pill is up
+            // Shared slot for quest, achievement and victory cards, behind the panel and skip pill.
+            struct Tip
+            {
+                bool on = false; // the overlay is the card's while a save loads
+                int tip = -1;    // drawn in `plate`
+                uint8_t opacity = 0;
+                uint32_t w = 0, h = 0;
+                PanelImage plate;
+                uint64_t plateVersion = 0;
+                NoticeIcon icon; // the stone that turns on it
+                Clock::time_point turnedAt{};
+            } tip;
+            struct SmallMap
+            {
+                bool on = false, shown = false;
+                uint32_t w = 0, h = 0;
+                SignSheet sheet;
+                uint64_t sheetVersion = 0;
+            } small;
+            struct Lost
+            {
+                bool on = false; // the overlay is the lost fight's card's
+                int selected = -1;
+                uint32_t w = 0, h = 0;
+            } lost;
             struct Quest
             {
                 bool on = false;     // native: panelSet(true) by the card
                 uint32_t serial = 0; // the message drawn (0: none)
                 uint32_t w = 0, h = 0;
+                battle_subs::VictoryStrip strip;
+                PanelImage plate; // full opacity, reused for the short fades
             } quest;
             achievements::Cards earned; // what was earned, waiting for its card
             Clock::time_point earnedAt{};
@@ -245,47 +311,93 @@ namespace toa::overlay
             for (auto &c : g.choices)
                 c.clear();
 
-            const std::string autoLabel = g.start.autoFrameRate > 60u ? "Auto " + std::to_string(g.start.autoFrameRate) : "Auto";
-            g.choices[RowFrameRate] = {{autoLabel, "auto"}, {"60", "60"}, {"120", "120"}};
-            g.value[RowFrameRate] = pick(g.choices[RowFrameRate], valueOr(g.ini, "Display", "FrameRate", "auto"), "auto");
-
-            g.choices[RowTexUpscale] = {{"Off", "off"}, {"xBRZ", "xbrz2"}, {"Hybrid", "hybrid2"}};
-#if !defined(__APPLE__)
-            g.choices[RowTexUpscale].push_back({"AI", "esrgan"}); // the launcher's rule: not on macOS
-#endif
-            const int texIni = indexOf(g.choices[RowTexUpscale], valueOr(g.ini, "Display", "NativeTexUpscale", "off"));
-            g.value[RowTexUpscale] = texIni < 0 ? 0 : texIni;
-            if (g.texApplied < 0)
+            g.screen.clear();
+            g.graphics.clear();
+            g.modeRequest = -1;
+            const Start &start = g.start;
+            const auto add = [&](std::vector<Setting> &page, Row id, const char *key, const char *label, const char *hint,
+                                 std::vector<Choice> choices, const char *fallback, const std::string &forced = "")
             {
-                const int running = indexOf(g.choices[RowTexUpscale], g.start.texUpscale.empty() ? "off" : g.start.texUpscale);
-                g.texApplied = running < 0 ? 0 : running;
+                const bool toggle = choices.empty();
+                page.push_back({id, key, label, hint, toggle, !forced.empty()});
+                if (toggle)
+                    choices = {{"Off", "0"}, {"On", "1"}};
+                g.choices[id] = std::move(choices);
+                const std::string value = forced.empty() ? valueOr(g.ini, page.back().section(), key, fallback) : forced;
+                if (id == RowScale && value.size() == 1 && value[0] >= '5' && value[0] <= '8')
+                    g.value[id] = pick(g.choices[id], value, value + "×");
+                else if (id == RowMode && value == "exclusive")
+                    g.value[id] = 1;
+                else
+                    g.value[id] = std::max(0, indexOf(g.choices[id], value));
+            };
+
+            const std::string autoLabel = start.autoFrameRate > 60u ? "Auto " + std::to_string(start.autoFrameRate) : "Auto";
+            add(g.screen, RowFrameRate, "FrameRate", "Frame rate", "In-between frames on a fast monitor",
+                {{autoLabel, "auto"}, {"60", "60"}, {"120", "120"}}, "auto");
+            if (start.envFrameRate)
+            {
+                g.screen.back().forced = true;
+                const std::string rate = std::to_string(start.frameRate);
+                g.value[RowFrameRate] = pick(g.choices[RowFrameRate], rate, rate);
             }
-
-            g.choices[RowSharp] = {{"Off", "0"}, {"On", "1"}};
-            g.value[RowSharp] = std::strcmp(valueOr(g.ini, "Display", "NativePresentSharp", "1"), "0") == 0 ? 0 : 1;
-            if (const int live = render::live::presentSharp.load(std::memory_order_relaxed); live >= 0)
-                g.value[RowSharp] = live; // the panel's own switch this run
-
-            g.choices[RowFps] = {{"Off", "0"}, {"On", "1"}};
+            add(g.screen, RowFps, "FpsCounter", "Frame rate counter", "", {}, "0");
+            g.screen.back().forced = start.envFps;
             g.value[RowFps] = g.fps ? 1 : 0;
-
-            g.choices[RowScale] = {{"Auto", "auto"}, {"1\xC3\x97", "1"}, {"2\xC3\x97", "2"}, {"3\xC3\x97", "3"}, {"4\xC3\x97", "4"}};
-            const std::string scale = valueOr(g.ini, "Display", "Scale", "auto");
-            g.value[RowScale] = pick(g.choices[RowScale], scale, scale + "\xC3\x97");
-
-            const std::string ws = valueOr(g.ini, "Display", "Widescreen", "off");
-            g.choices[RowWidescreen] = {{"Off", "off"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"3440x1440", "43:18"}, {"32:9", "32:9"}};
-#if defined(TOA_REGION_JP) && TOA_REGION_JP
-            g.value[RowWidescreen] = std::max(0, indexOf(g.choices[RowWidescreen], ws));
+            add(g.screen, RowMode, "Mode", "Display mode", "F11 toggles full screen",
+                {{"Windowed", "windowed"}, {"Borderless", "borderless"}},
+                std::strcmp(valueOr(g.ini, "Display", "Fullscreen", "0"), "1") == 0 ? "borderless" : "windowed");
+            if (!g.pcsx2)
+            {
+                add(g.screen, RowSharp, "NativePresentSharp", "Sharp scaling", "", {}, "1",
+                    start.envSharp ? (start.sharp ? "1" : "0") : "");
+                if (const int live = render::live::presentSharp.load(std::memory_order_relaxed); live >= 0 && !start.envSharp)
+                    g.value[RowSharp] = live;
+            }
+            add(g.screen, RowWidescreen, "Widescreen", "Widescreen", "Wider view to the sides",
+                {{"Off", "off"}, {"16:10", "16:10"}, {"16:9", "16:9"}, {"21:9", "21:9"}, {"3440x1440", "43:18"}, {"32:9", "32:9"}},
+                "off", start.envWidescreen);
+            add(g.screen, RowAspect, "Aspect", "Aspect ratio", "16:9 and Fill window stretch the picture",
+                {{"4:3", "4:3"}, {"16:9", "16:9"}, {"Fill window", "stretch"}}, "4:3", start.envAspect);
+            add(g.screen, RowField60, "Field60", "60 FPS in towns and dungeons", "", {}, "1",
+                start.envField60 == "2" ? "1" : start.envField60);
+            if (g.pcsx2)
+            {
+#if defined(_WIN32) || defined(__APPLE__)
+                constexpr const char *defaultSync = "2";
 #else
-            g.value[RowWidescreen] = pick(g.choices[RowWidescreen], ws, ws);
+                constexpr const char *defaultSync = "0";
 #endif
+                add(g.screen, RowVsync, "Vsync", "Vertical sync", "", {{"Off", "0"}, {"On", "1"}, {"Fast", "2"}},
+                    defaultSync, start.envVsync);
+                add(g.graphics, RowFxaa, "FXAA", "Anti-aliasing (FXAA)", "Softens jagged edges", {}, "1", start.envFxaa);
+            }
+            else
+            {
+                std::vector<Choice> textures = {{"Off", "off"}, {"xBRZ", "xbrz2"}, {"Hybrid", "hybrid2"}};
+#if !defined(__APPLE__)
+                textures.push_back({"AI", "esrgan"});
+#endif
+                add(g.graphics, RowTexUpscale, "NativeTexUpscale", "Texture upscaling", "Applies on close. AI needs a restart.",
+                    std::move(textures), "off", start.envTexUpscale ? start.texUpscale : "");
+                g.graphics.back().forced = start.envTexUpscale;
+                if (g.texApplied < 0)
+                    g.texApplied = std::max(0, indexOf(g.choices[RowTexUpscale], start.texUpscale));
+                add(g.graphics, RowFilter, "NativeTexFilter", "Close-up textures", "",
+                    {{"Smooth", "off"}, {"Sharp", "cubic"}}, "off", start.envFilter);
+                add(g.graphics, RowHdText, "NativeHdText", "Sharp text", "", {}, "0", start.envHdText);
+            }
+            add(g.graphics, RowAniso, g.pcsx2 ? "Anisotropy" : "NativeAnisotropy", "Anisotropic filtering",
+                "Keeps distant surfaces sharp", {{"Off", "0"}, {"2×", "2"}, {"4×", "4"}, {"8×", "8"}, {"16×", "16"}},
+                "0", g.pcsx2 ? start.envPcsxAniso : start.envNativeAniso);
+            add(g.graphics, RowPack, "TexturePack", "Use the texture pack", "Install packs in the launcher", {}, "1",
+                g.pcsx2 ? start.envPcsxPack : start.envNativePack);
+            add(g.graphics, RowScale, "Scale", "Internal resolution", "",
+                {{"Auto", "auto"}, {"1×", "1"}, {"2×", "2"}, {"3×", "3"}, {"4×", "4"}}, "auto", start.envScale);
 
-#if defined(__APPLE__)
-            g.choices[RowRenderer] = {{"Native Vulkan", "native-vk"}};
-#else
-            g.choices[RowRenderer] = {{"Native Vulkan", "native-vk"}, {"PCSX2 GS", "pcsx2"}};
-#endif
+#if !defined(__APPLE__)
+            add(g.graphics, RowRenderer, "Renderer", "Renderer", "", {{"Native Vulkan", "native-vk"}, {"PCSX2 GS", "pcsx2"}}, "native-vk");
+            g.graphics.back().forced = start.envRenderer;
             // The renderer this run uses, not toa.ini's key: the environment (PS2X_GS_RENDERER) or a fall-back can differ
             // from it. A new pick still goes to toa.ini for the next start.
             std::string active = g.start.renderer == "nativo" ? "builtin" : g.start.renderer;
@@ -301,13 +413,13 @@ namespace toa::overlay
                              valueOr(g.ini, "Display", "Renderer", "none"));
                 told = true;
             }
-
+#endif
             std::copy(std::begin(g.value), std::end(g.value), std::begin(g.loaded));
         }
 
-        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH);
+        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH, uint64_t version = 0, const PanelImage &tile = {});
 
-        PanelModel settingsModel();
+        PanelModel settingsModel(Tab tab);
         std::vector<std::string> tabNames();
 
         // The Side quests tab (the approved mockup): the Markers switch, the main quest's star on the world map (a switch of its
@@ -430,13 +542,13 @@ namespace toa::overlay
 
         std::vector<std::string> tabNames()
         {
-            std::vector<std::string> t = {"Display", "Audio", "Game"};
+            std::vector<std::string> t = {"Screen", "Graphics", "Audio", "Game"};
             if (g.questTab)
                 t.push_back("Side quests");
             t.push_back("Controls");
             return t;
         }
-        int tabCount() { return g.questTab ? 5 : 4; }
+        int tabCount() { return TabControls + (g.questTab ? 1 : 0); }
         int tabIndex(int tab) { return tab == TabControls ? tabCount() - 1 : tab; } // its place on the strip
         int tabAt(int index) { return index == tabCount() - 1 ? static_cast<int>(TabControls) : index; }
 
@@ -813,12 +925,33 @@ namespace toa::overlay
             return false;
         }
 
-        // Enter / A, left and right on the Controls tab's rows (0 = Undo and Reset to default, then the actions).
+        // The Controls tab's rows: the mouse camera, its speed, Undo and Reset to default, then the actions.
+        enum BindsRow : int
+        {
+            BindsMouse,
+            BindsSpeed,
+            BindsHead,
+            BindsFirst
+        };
+        // Enter / A, left and right there.
         bool bindsStep(const PanelInput &in, int delta, Clock::time_point now)
         {
             auto &b = g.binds;
             const bool accept = (in.pressed & hb::kAccept) != 0u;
-            int &at = g.selected == 0 ? b.chip : b.cell;
+            if (g.selected < BindsHead)
+            {
+                std::pair<bool, int> next = g.mouse;
+                if (g.selected == BindsMouse)
+                    next.first = delta ? delta > 0 : next.first != accept;
+                else if (delta)
+                    next.second = std::max(panel_live::volumeStep(next.second, delta), input::kMouseSpeedLeast);
+                if (next == g.mouse)
+                    return false;
+                g.mouse = next;
+                input::setMouseCamera(next.first, next.second);
+                return true;
+            }
+            int &at = g.selected == BindsHead ? b.chip : b.cell;
             const int before = at;
             at = std::clamp(at + delta, 0, 1);
             bool changed = at != before;
@@ -830,8 +963,8 @@ namespace toa::overlay
             if (!accept || g.start.envPad)
                 return changed;
             followFile(); // changed in the launcher while the panel is open: not written over
-            if (g.selected > 0)
-                startWait(static_cast<size_t>(g.selected - 1), now);
+            if (g.selected >= BindsFirst)
+                startWait(static_cast<size_t>(g.selected - BindsFirst), now);
             else if (b.chip == 0)
             {
                 if (b.undo.empty())
@@ -859,23 +992,47 @@ namespace toa::overlay
             PanelModel m;
             m.tabs = tabNames();
             m.tab = tabIndex(TabControls);
+            PanelRow mouse;
+            mouse.look = PanelRow::Look::Chips;
+            mouse.label = "Mouse camera on the world map";
+            mouse.hint = "Click on the world map, Esc lets go";
+            mouse.options = {"Off", "On"};
+            mouse.value = g.mouse.first;
+            m.rows.push_back(mouse);
+            PanelRow speed;
+            speed.look = PanelRow::Look::Slider;
+            speed.label = "Mouse speed";
+            speed.hint = "How fast the camera turns";
+            speed.value = g.mouse.second;
+            speed.stripe = true;
+            m.rows.push_back(speed);
             PanelRow head;
             head.look = PanelRow::Look::BindHead;
             head.options = {"Undo", "Reset to default"};
             head.value = b.chip;
             head.unset = g.start.envPad ? 3 : b.undo.empty() ? 1 : 0;
             m.rows.push_back(head);
-            m.info = g.start.envPad ? "Set by the environment for this run."
-                                    : "Enter or A, then press the new button. A change counts at once and shows in the launcher too.";
+            const auto buttons = input::fastForwardPadNames();
+            if (g.start.envPad)
+                m.info = "Set by the environment for this run.";
+            else
+                m.info = buttons.empty() ? "Enter or A, then press the new button. A change counts at once and shows in the launcher too."
+                                         : "Enter or A to change a control.";
+            if (!buttons.empty())
+            {
+                m.info += "   Fast-forward: " + pb::padLabel(buttons.front(), b.sony);
+                if (buttons.size() == 2)
+                    m.info += " + " + pb::padLabel(buttons.back(), b.sony);
+            }
             const int total = static_cast<int>(pb::kActions.size());
             const int shown = std::clamp(panelListRowsFit(m, bottom), 3, total);
-            const int sel = std::clamp(g.selected, -1, total), entry = sel - 1;
+            const int sel = std::clamp(g.selected, -1, BindsFirst + total - 1), entry = sel - BindsFirst;
             if (entry >= 0)
                 g.binds.scroll = std::clamp(b.scroll, entry + 1 - shown, entry);
             else
                 g.binds.scroll = 0;
             g.binds.scroll = std::clamp(b.scroll, 0, total - shown);
-            m.list.listFirst = 1;
+            m.list.listFirst = BindsFirst;
             m.list.offset = b.scroll;
             m.list.total = total;
             static const pb::Bindings standard = bindsDefault();
@@ -910,7 +1067,7 @@ namespace toa::overlay
                 m.noKeys = true;
                 m.alert = true;
                 m.info = !b.text.empty() ? b.text
-                                         : std::string("Press the ") + (b.cell == pb::Pad ? "gamepad button" : "key") + " for " +
+                                         : std::string("Press the ") + (b.cell == pb::Pad ? "gamepad button" : "key or mouse button") + " for " +
                                                pb::kActions[b.action].name + ". Esc or waiting changes nothing.";
             }
             else if (!b.text.empty())
@@ -997,8 +1154,9 @@ namespace toa::overlay
         PanelModel model()
         {
             // every tab at the tallest one's size, so switching tabs never moves the panel
-            PanelModel settings = settingsModel(), audio = audioModel(), game = gameModel();
-            float bottom = std::max({panelRowsBottom(settings), panelRowsBottom(audio), panelRowsBottom(game)});
+            PanelModel screen = settingsModel(TabScreen), graphics = settingsModel(TabGraphics);
+            PanelModel audio = audioModel(), game = gameModel();
+            float bottom = std::max({panelRowsBottom(screen), panelRowsBottom(graphics), panelRowsBottom(audio), panelRowsBottom(game)});
             PanelModel quests;
             if (g.questTab)
             {
@@ -1011,76 +1169,104 @@ namespace toa::overlay
                             : g.tab == TabGame                 ? game
                             : g.tab == TabQuests && g.questTab ? quests
                             : g.tab == TabControls             ? binds
-                                                               : settings;
+                            : g.tab == TabGraphics             ? graphics
+                                                               : screen;
             m.minRowsBottom = bottom;
             m.look = g.start.theme == "abyss" ? PanelLook::Abyss : g.start.theme == "score" ? PanelLook::Score : PanelLook::Plain;
             return std::move(m);
         }
 
-        PanelModel settingsModel()
+        const std::vector<Setting> &settingsRows(int tab)
+        {
+            return tab == TabGraphics ? g.graphics : g.screen;
+        }
+
+        // F3 and F11 change the running state independently of the edits to save.
+        int displayedValue(Row id)
+        {
+            if (id == RowMode)
+                return g.borderless;
+            if (id == RowFps)
+                return g.fps;
+            return g.value[id];
+        }
+
+        const char *disabledNote(const Setting &setting)
+        {
+            if (setting.forced)
+                return "Set by the environment for this run";
+            if (setting.id == RowAspect && g.value[RowWidescreen] != 0)
+                return "Set by Widescreen";
+            if (g.start.renderer == "native-dx12" && (setting.id == RowSharp || setting.id == RowTexUpscale))
+                return "Vulkan only";
+            return "";
+        }
+
+        PanelModel settingsModel(Tab tab)
         {
             PanelModel m;
             m.tabs = tabNames();
-            m.tab = TabDisplay;
-            m.rows.resize(RowCount);
-            const auto fill = [&](int r, const char *label, const char *hint, bool toggle)
+            m.tab = tab;
+            for (const Setting &setting : settingsRows(tab))
             {
-                PanelRow &row = m.rows[static_cast<size_t>(r)];
-                row.label = label;
-                row.hint = hint;
-                row.toggle = toggle;
-                row.value = g.value[r];
-                if (!toggle)
-                    for (const Choice &c : g.choices[r])
+                const Row id = setting.id;
+                if (id == RowWidescreen || id == RowScale)
+                    m.dividerBefore = static_cast<int>(m.rows.size());
+                PanelRow &row = m.rows.emplace_back();
+                row.label = setting.label;
+                row.hint = setting.hint;
+                row.toggle = setting.toggle;
+                row.value = displayedValue(id);
+                row.note = disabledNote(setting);
+                row.disabled = !row.note.empty();
+                if (!row.toggle)
+                    for (const Choice &c : g.choices[id])
                         row.options.push_back(c.label);
-            };
-            fill(RowFrameRate, "Frame rate", "In-between frames on a fast monitor", false);
-            fill(RowTexUpscale, "Texture upscaling", "Sharper textures, applied on close", false);
-            fill(RowSharp, "Sharp scaling", "", true);
-            fill(RowFps, "Frame rate counter", "", true);
-            fill(RowScale, "Internal resolution", "", false);
-            fill(RowWidescreen, "Widescreen", "Wider view to the sides", false);
-            fill(RowRenderer, "Renderer", "", false);
-            // Frame rate: live above 60; across 60 <-> above 60 the start-time group changes, so it waits for the next start.
-            const uint32_t picked = rateOf(g.choices[RowFrameRate][static_cast<size_t>(g.value[RowFrameRate])].value);
-            m.rows[RowFrameRate].nextStart = g.pcsx2 ? picked != g.start.frameRate : (picked > 60u) != (g.start.frameRate > 60u);
-            m.rows[RowTexUpscale].nextStart = g.value[RowTexUpscale] != g.texApplied && !texLive(g.value[RowTexUpscale]);
-            m.rows[RowScale].nextStart = true;
-            m.rows[RowWidescreen].nextStart = true;
-            m.rows[RowRenderer].nextStart = true;
-            if (g.pcsx2)
-            {
-                // PCSX2 GS: its own texture filtering and present pass (the launcher's PCSX2 options)
-                m.rows[RowTexUpscale].disabled = true;
-                m.rows[RowTexUpscale].note = "Native renderer only";
-                m.rows[RowSharp].disabled = true;
-                m.rows[RowSharp].note = "Native renderer only";
+                if (id == RowFrameRate)
+                {
+                    const uint32_t picked = rateOf(g.choices[id][static_cast<size_t>(row.value)].value);
+                    row.nextStart = !setting.forced && (g.pcsx2 ? picked != g.start.frameRate : (picked > 60u) != (g.start.frameRate > 60u));
+                }
+                else if (id == RowTexUpscale)
+                    row.nextStart = row.value != g.texApplied && !texLive(row.value);
+                else
+                    row.nextStart = id != RowMode && id != RowFps && id != RowSharp;
             }
-            if (g.start.renderer == "native-dx12")
-            {
-                m.rows[RowTexUpscale].disabled = true;
-                m.rows[RowTexUpscale].note = "Vulkan only";
-                m.rows[RowSharp].disabled = true;
-                m.rows[RowSharp].note = "Vulkan only";
-            }
-            const auto envNote = [&](int r, bool env)
-            {
-                if (env && m.rows[static_cast<size_t>(r)].note.empty())
-                    m.rows[static_cast<size_t>(r)].note = "Set by the environment for this run";
-            };
-            envNote(RowFrameRate, g.start.envFrameRate);
-            envNote(RowTexUpscale, g.start.envTexUpscale);
-            envNote(RowSharp, g.start.envSharp);
-            envNote(RowFps, g.start.envFps);
-            envNote(RowScale, g.start.envScale);
-            envNote(RowWidescreen, g.start.envWidescreen);
-            envNote(RowRenderer, g.start.envRenderer);
-            m.dividerBefore = RowScale;
             m.selected = g.selected;
             m.status = g.status;
             return m;
         }
 
+        float pictureAspect()
+        {
+            const char *value = std::getenv("PS2X_ASPECT");
+            const std::string_view mode = value ? value : "";
+            const float ratio = ps2_widescreen::ratio(mode);
+            return mode == "stretch" ? 0.f : ratio > 0.f ? ratio : ps2_host_display::aspect();
+        }
+
+        float cappedPictureAspect()
+        {
+            const float aspect = pictureAspect(), cap = ps2_host_display::aspectCap();
+            return cap > 0 && aspect > cap ? cap : aspect;
+        }
+
+        // PanelPad maps South to kAccept on both discs. The panel keyboard
+        // shortcuts are fixed, even if the game's Cross binding changes.
+        NoticeGlyph closeGlyph()
+        {
+            namespace bi = ps2x::btnicons;
+            const auto set = bi::wantedSet();
+            if (set == bi::Xbox)
+                return {NoticeGlyph::XboxA};
+            if (set == bi::Keyboard)
+            {
+                const auto key = bi::g_labelsReady.load(std::memory_order_acquire)
+                                     ? bi::g_keyLabels[bi::Cross].load(std::memory_order_relaxed) : 0u;
+                return {NoticeGlyph::Key, key ? key : uint32_t('E' | 'N' << 8 | 'T' << 16)};
+            }
+            return {};
+        }
 
         constexpr const char *kNoticeBody =
             "This game uses an autosave function. Please do not close the game while the save icon is displayed.";
@@ -1094,32 +1280,52 @@ namespace toa::overlay
         // over a limit: nothing shown)
         bool submit(uint32_t areaW, uint32_t areaH)
         {
-            if (g.notice)
+            if (!g.notice)
+                return show(renderPanel(model(), areaW, areaH), areaW, areaH);
+            try
             {
-                NoticeModel m;
-                if (g.start.autosaveSlotTaken)
-                    m.title = "Autosave is off";
-                m.body = g.start.autosaveSlotTaken ? kTakenBody : g.start.autosaveIcon ? kNoticeBody : kNoIconBody;
-                m.icon = !g.start.autosaveSlotTaken && g.start.autosaveIcon;
-                const double seconds = std::chrono::duration<double>(Clock::now() - g.iconClock).count();
-                if (areaW != g.cardW || areaH != g.cardH)
+                // Native quads scale from displayWidth/Height. Keep even a 32:9 strip in one texture.
+                if (!g.pcsx2 && areaW > render::kOverlayMaxTextureSide)
                 {
-                    g.noticeCard = renderNotice(m, areaW, areaH, g.noticeIcon);
+                    areaH = uint32_t(std::lround(double(areaH) * render::kOverlayMaxTextureSide / areaW));
+                    areaW = render::kOverlayMaxTextureSide;
+                }
+                const auto glyph = closeGlyph();
+                if (areaW != g.cardW || areaH != g.cardH || glyph != g.noticeGlyph)
+                {
+                    NoticeModel m;
+                    if (g.start.autosaveSlotTaken)
+                        m.title = "Autosave is off";
+                    m.body = g.start.autosaveSlotTaken ? kTakenBody : g.start.autosaveIcon ? kNoticeBody : kNoIconBody;
+                    m.icon = !g.start.autosaveSlotTaken && g.start.autosaveIcon;
+                    m.glyph = glyph;
+                    g.noticeFrame = {};
+                    g.noticeCard = renderNotice(m, areaW, areaH, g.noticeIcon); // the whole window, whatever the game's picture is
                     g.cardW = areaW;
                     g.cardH = areaH;
+                    g.noticeGlyph = glyph;
+                    g.noticeVersion = ++g.version;
                 }
-                return show(drawNoticeIcon(g.noticeCard, g.noticeIcon, seconds), areaW, areaH);
+                const double seconds = std::chrono::duration<double>(Clock::now() - g.iconClock).count();
+                if (g.pcsx2)
+                    return show(drawNoticeIcon(g.noticeCard, g.noticeIcon, seconds, &g.noticeFrame), areaW, areaH);
+                return show(g.noticeCard, areaW, areaH, g.noticeVersion, noticeIconTile(g.noticeCard, g.noticeIcon, seconds));
             }
-            return show(renderPanel(model(), areaW, areaH), areaW, areaH);
+            catch (...)
+            {
+                return show({}, areaW, areaH);
+            }
         }
 
-        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH)
+        bool show(const PanelImage &image, uint32_t areaW, uint32_t areaH, uint64_t version, const PanelImage &tile)
         {
+            // Plain black behind the notice: the boot logo's box would show its edges beside it.
+            const uint32_t behind = g.notice ? 0xFF000000u : kDimColor;
             if (g.pcsx2)
             {
                 if (image.width && image.rgba)
                     GSPcsx2Backend::PanelShow(image.rgba->data(), image.width, image.height, static_cast<int32_t>(image.x),
-                                              static_cast<int32_t>(image.y), kDimColor);
+                                              static_cast<int32_t>(image.y), behind);
                 else
                     GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
                 return image.width && image.rgba;
@@ -1135,7 +1341,7 @@ namespace toa::overlay
             if (!g.white)
                 g.white = std::make_shared<const std::vector<uint8_t>>(16u, uint8_t(255));
             list->textures.push_back({kWhiteId, 1u, 2u, 2u, g.white});
-            list->textures.push_back({kPanelId, ++g.version, image.width, image.height, image.rgba});
+            list->textures.push_back({kPanelId, version ? version : ++g.version, image.width, image.height, image.rgba});
             const auto quad = [&](uint64_t texture, float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
                                   uint32_t color)
             {
@@ -1156,10 +1362,16 @@ namespace toa::overlay
                     list->indices.push_back(i);
                 list->commands.push_back(command);
             };
-            quad(kWhiteId, 0.0f, 0.0f, static_cast<float>(areaW), static_cast<float>(areaH), 0.5f, 0.5f, 0.5f, 0.5f, kDimColor);
+            quad(kWhiteId, 0.0f, 0.0f, static_cast<float>(areaW), static_cast<float>(areaH), 0.5f, 0.5f, 0.5f, 0.5f, behind);
             const float x = static_cast<float>(image.x), y = static_cast<float>(image.y);
             quad(kPanelId, x, y, x + static_cast<float>(image.width), y + static_cast<float>(image.height), 0.0f, 0.0f, 1.0f, 1.0f,
                  0xFFFFFFFFu);
+            if (tile.rgba)
+            {
+                list->textures.push_back({kNoticeIconId, ++g.version, tile.width, tile.height, tile.rgba});
+                quad(kNoticeIconId, float(tile.x), float(tile.y), float(tile.x + tile.width), float(tile.y + tile.height),
+                     0.0f, 0.0f, 1.0f, 1.0f, 0xFFFFFFFFu);
+            }
             if (!render::overlayValid(*list))
             {
                 std::fprintf(stderr, "[panel] the panel's overlay is over a limit (%ux%u): not shown\n", image.width, image.height);
@@ -1212,18 +1424,21 @@ namespace toa::overlay
                 break;
             }
             default:
-                break; // texture upscaling at close; scale, widescreen and renderer at the next start
+                break; // texture upscaling at close, the rest at the next start
             }
         }
 
+        void smallMapHide();
         void openNotice()
         {
             g.open = true;
+            g.lost = {};
             g.notice = true;
             g.dirty = true;
+            g.tip = {};
             g.skip = {}; // the notice takes the overlay; the skip pill is drawn again after it closes
             questHide();
-            ps2_save_icon::setNativeClear(0, 0, 0, 0);
+            smallMapHide();
             g.drawnW = g.drawnH = 0;
             g.noticeDrawnAt = {};
             g.noticeShownBase = ~uint64_t(0);
@@ -1273,6 +1488,7 @@ namespace toa::overlay
             g.open = false;
             g.notice = false;
             g.noticeCard = {};
+            g.noticeFrame = {};
             g.cardW = g.cardH = 0;
         }
 
@@ -1292,6 +1508,7 @@ namespace toa::overlay
                                               : pl::gameChoice(i, valueOr(g.ini, "Game", pl::kGame[i].key, ""));
             }
             g.gameKnown = true;
+            g.mouse = g.mouseLoaded = input::mouseCameraSetting();
             std::copy(std::begin(g.game), std::end(g.game), std::begin(g.gameLoaded));
         }
 
@@ -1331,9 +1548,11 @@ namespace toa::overlay
 
         void openPanel(const char *by)
         {
+            g.tip = {};
             g.skip = {}; // the panel takes the overlay; the pill is drawn again after it closes
-            ps2_save_icon::setNativeClear(0, 0, 0, 0);
+            smallMapHide();
             questHide();
+            g.lost = {}; // drawn again after the panel closes
             g.open = true;
             g.selected = 0;
             g.tab = 0;
@@ -1364,11 +1583,10 @@ namespace toa::overlay
         void closePanel()
         {
             g.binds.waiting = false;
-            // texture upscaling: on the GS thread while the EE is still held (nothing of the game's runs meanwhile)
             // Texture upscaling: on the GS thread in front of the game's next GS work (the EE may not be parked yet when
             // the panel closes during "Pausing...", so nothing here waits for the GS thread).
             const int tex = g.value[RowTexUpscale];
-            if (tex != g.loaded[RowTexUpscale] && tex != g.texApplied && texLive(tex)) // changed here, and live
+            if (!g.pcsx2 && !g.start.envTexUpscale && tex != g.loaded[RowTexUpscale] && tex != g.texApplied && texLive(tex)) // changed here, and live
             {
                 const std::string mode = g.choices[RowTexUpscale][static_cast<size_t>(tex)].value;
                 const int code = mode == "xbrz2" ? 1 : mode == "hybrid2" ? 2 : 0;
@@ -1382,12 +1600,14 @@ namespace toa::overlay
                     g.texApplied = tex;
             }
             // toa.ini: only the keys the panel changed (the rest of the file, hand-written lines included, stays)
-            static const char *const kKeys[RowCount] = {"FrameRate", "NativeTexUpscale", "NativePresentSharp", "FpsCounter", "Scale",
-                                                        "Widescreen", "Renderer"};
             std::vector<config::Update> updates;
-            for (int r = 0; r < RowCount; ++r)
-                if (g.value[r] != g.loaded[r])
-                    updates.push_back({"Display", kKeys[r], g.choices[r][static_cast<size_t>(g.value[r])].value});
+            for (const auto *page : {&g.screen, &g.graphics})
+                for (const Setting &setting : *page)
+                {
+                    const Row r = setting.id;
+                    if (!setting.forced && g.value[r] != g.loaded[r])
+                        updates.push_back({setting.section(), setting.key, g.choices[r][static_cast<size_t>(g.value[r])].value});
+                }
             if (g.questTab && g.questMode != g.questLoaded)
                 updates.push_back({"Game", "SideQuestMarkers", side_quests::modeValue(static_cast<side_quests::Mode>(g.questMode))});
             if (g.questTab && storyRows() != 0 && g.storyOn != g.storyLoaded)
@@ -1398,6 +1618,10 @@ namespace toa::overlay
             for (int i = 0; i < panel_live::kGameCount; ++i)
                 if (g.game[i] != g.gameLoaded[i])
                     updates.push_back({"Game", panel_live::kGame[i].key, panel_live::gameValue(i, g.game[i])});
+            if (g.mouse.first != g.mouseLoaded.first)
+                updates.push_back({"Input", "MouseCamera", g.mouse.first ? "1" : "0"});
+            if (g.mouse.second != g.mouseLoaded.second)
+                updates.push_back({"Input", "MouseSpeed", std::to_string(g.mouse.second)});
             if (!updates.empty())
             {
                 std::string error;
@@ -1478,6 +1702,8 @@ namespace toa::overlay
                     closePanel();
                 return result;
             }
+            if (g.notice && closeGlyph() != g.noticeGlyph)
+                g.dirty = true;
             if (w && h && (g.dirty || w != g.drawnW || h != g.drawnH))
             {
                 const bool any = submit(w, h);
@@ -1522,7 +1748,6 @@ namespace toa::overlay
                 render::panelSubmit(nullptr);
                 render::panelSet(false);
             }
-            ps2_save_icon::setNativeClear(0, 0, 0, 0);
             g.skip = {};
         }
 
@@ -1559,7 +1784,7 @@ namespace toa::overlay
             g.skip.w = w;
             g.skip.h = h;
             const bool cover = ui.show == Show::Skipping;
-            const PanelImage image = renderSkipRing(static_cast<float>(step) / 100.0f, cover, w, h, glyph);
+            const PanelImage image = renderSkipRing(static_cast<float>(step) / 100.0f, cover, w, h, glyph, cappedPictureAspect());
             if (g.pcsx2)
             {
                 static const uint8_t kClear[4] = {0, 0, 0, 0}; // no pill (area too small): the cover alone
@@ -1572,11 +1797,6 @@ namespace toa::overlay
                     GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
                 return;
             }
-            // the save icon moves above the plate while both are up (ps2_save_icon.h; PCSX2 GS does this on its side)
-            if (image.width && image.rgba)
-                ps2_save_icon::setNativeClear(image.y, image.x + image.width, w, h);
-            else
-                ps2_save_icon::setNativeClear(0, 0, 0, 0);
             auto list = std::make_shared<render::OverlayList>();
             list->displayWidth = static_cast<float>(w);
             list->displayHeight = static_cast<float>(h);
@@ -1621,7 +1841,7 @@ namespace toa::overlay
 
         void questHide()
         {
-            if (!g.quest.on && g.quest.serial == 0u)
+            if (!g.quest.on && g.quest.serial == 0u && !g.quest.strip.text)
                 return;
             if (g.pcsx2)
                 GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
@@ -1630,18 +1850,60 @@ namespace toa::overlay
                 render::panelSubmit(nullptr);
                 render::panelSet(false);
             }
+            ps2_save_icon::setNativeClear(0, 0, 0, 0);
             g.quest = {};
         }
 
-        // The side-quest card, or the one of an achievement (main thread, panel closed, no skip pill): drawn again only when
-        // the message or the area changes; it shows only while the player walks freely, never in battle, cutscene or menu.
-        void questFrame()
+        // The speaker's face, keyed by character number (1-7), never by party slot; {} when the game's picture isn't there.
+        PanelImage victoryPortraitForCharacter(uint8_t character, const std::shared_ptr<const victory_faces::Block> &block)
+        {
+            static std::shared_ptr<const victory_faces::Block> from;
+            static std::array<victory_faces::Face, victory_faces::kCharacters> faces;
+            if (!block || character < 1 || character > faces.size())
+                return {};
+            if (block != from)
+            {
+                faces = victory_faces::decode(*block);
+                from = block;
+            }
+            PanelImage image;
+            image.rgba = faces[character - 1u];
+            image.width = image.height = image.rgba ? victory_faces::kSide : 0u;
+            return image;
+        }
+
+        // The card with the tile put into an empty place of it (PCSX2 GS shows one image).
+        PanelImage withTile(PanelImage card, const PanelImage &tile)
+        {
+            if (!card.rgba || !tile.rgba)
+                return card;
+            auto pixels = std::make_shared<std::vector<uint8_t>>(*card.rgba);
+            for (uint32_t y = 0; y < tile.height; ++y)
+                std::copy_n(tile.rgba->data() + size_t(y) * tile.width * 4u, size_t(tile.width) * 4u,
+                            pixels->data() + ((size_t(tile.y - card.y) + y) * card.width + (tile.x - card.x)) * 4u);
+            card.rgba = std::move(pixels);
+            return card;
+        }
+
+        PanelImage fadedPlate(PanelImage image, uint8_t opacity)
+        {
+            if (!image.rgba || opacity == 255)
+                return image;
+            auto pixels = std::make_shared<std::vector<uint8_t>>(*image.rgba);
+            for (size_t i = 3; i < pixels->size(); i += 4)
+                (*pixels)[i] = uint8_t(((*pixels)[i] * opacity + 127) / 255);
+            image.rgba = std::move(pixels);
+            return image;
+        }
+
+        void questFrame(const battle_subs::VictoryStrip &strip)
         {
             const bool quests = g.questTab && side_quests::mode() != side_quests::Mode::Off;
             if (quests)
                 side_quests::frame();
             if (g.skip.show != cutscene_skip::Show::None || g.skip.on)
             {
+                ps2_save_icon::setNativeClear(0, 0, 0, 0);
                 g.quest = {}; // the pill owns the overlay (it was cleared when the pill came up)
                 return;
             }
@@ -1652,7 +1914,7 @@ namespace toa::overlay
             bool seal = false;
             if (g.earned.waiting())
             {
-                g.earned.step(side_quests::walking(), msg.serial != 0u, seconds);
+                g.earned.step(side_quests::walking(), strip.text || msg.serial != 0u, seconds);
                 if (achievements::Cards::Card card = g.earned.card(); card.serial != 0u)
                 {
                     msg.title = std::move(card.title);
@@ -1661,7 +1923,7 @@ namespace toa::overlay
                     seal = true;
                 }
             }
-            if (msg.serial == 0u)
+            if (!strip.text && msg.serial == 0u)
             {
                 questHide();
                 return;
@@ -1676,15 +1938,34 @@ namespace toa::overlay
             uint32_t w = 0, h = 0;
             if (!(g.pcsx2 ? GSPcsx2Backend::PanelArea(w, h) : render::panelArea(w, h)) || !w || !h)
                 return;
-            if (msg.serial == g.quest.serial && w == g.quest.w && h == g.quest.h)
+            const bool samePlate = strip.text == g.quest.strip.text && strip.character == g.quest.strip.character &&
+                                   strip.faces == g.quest.strip.faces &&
+                                   w == g.quest.w && h == g.quest.h;
+            if (samePlate && (strip.text ? strip.opacity == g.quest.strip.opacity : msg.serial == g.quest.serial))
                 return;
-            if (seal && msg.serial != g.quest.serial)
-                std::fprintf(stderr, "[achievements] card: %s - %s\n", msg.title.c_str(), msg.body.c_str());
-            g.quest.serial = msg.serial;
+            PanelImage image;
+            if (strip.text)
+            {
+                if (!samePlate)
+                {
+                    const PanelImage face = victoryPortraitForCharacter(strip.character, strip.faces);
+                    g.quest.plate = renderVictoryStrip(*strip.text, face, w, h, pictureAspect());
+                }
+                // Native uses vertex alpha, so only PCSX2 needs a faded copy.
+                image = g.pcsx2 ? fadedPlate(g.quest.plate, strip.opacity) : g.quest.plate;
+            }
+            else
+            {
+                if (seal && msg.serial != g.quest.serial)
+                    std::fprintf(stderr, "[achievements] card: %s - %s\n", msg.title.c_str(), msg.body.c_str());
+                g.quest.plate = {};
+                image = renderQuestCard(seal ? QuestCard::Achievement : msg.note ? QuestCard::Note : msg.lastChance ? QuestCard::LastChance : QuestCard::Available,
+                                        msg.title, msg.body, w, h, cappedPictureAspect());
+            }
+            g.quest.serial = strip.text ? 0u : msg.serial;
+            g.quest.strip = strip;
             g.quest.w = w;
             g.quest.h = h;
-            const PanelImage image = renderQuestCard(seal ? QuestCard::Achievement : msg.note ? QuestCard::Note : msg.lastChance ? QuestCard::LastChance : QuestCard::Available,
-                                                     msg.title, msg.body, w, h);
             if (g.pcsx2)
             {
                 if (image.width && image.rgba)
@@ -1694,6 +1975,9 @@ namespace toa::overlay
                     GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
                 return;
             }
+            // the save icon moves under a card while both are up (ps2_save_icon.h; PCSX2 GS does this on its side)
+            const bool card = !strip.text && image.width && image.rgba;
+            ps2_save_icon::setNativeClear(card ? image.y + image.height : 0u, image.x, w, h);
             if (!image.width || !image.rgba)
             {
                 render::panelSubmit(nullptr);
@@ -1702,7 +1986,10 @@ namespace toa::overlay
             auto list = std::make_shared<render::OverlayList>();
             list->displayWidth = static_cast<float>(w);
             list->displayHeight = static_cast<float>(h);
-            list->textures.push_back({kQuestId, ++g.version, image.width, image.height, image.rgba});
+            if (!strip.text || !samePlate)
+                ++g.version;
+            const uint32_t tint = strip.text ? 0xFFFFFFFFu - (uint32_t(255 - strip.opacity) << 24) : 0xFFFFFFFFu;
+            list->textures.push_back({kQuestId, g.version, image.width, image.height, image.rgba});
             render::OverlayCommand command{};
             command.clip[2] = static_cast<float>(w);
             command.clip[3] = static_cast<float>(h);
@@ -1710,10 +1997,10 @@ namespace toa::overlay
             command.indexCount = 6u;
             const float x0 = static_cast<float>(image.x), y0 = static_cast<float>(image.y);
             const float x1 = x0 + static_cast<float>(image.width), y1 = y0 + static_cast<float>(image.height);
-            list->vertices.push_back({x0, y0, 0.0f, 0.0f, 0xFFFFFFFFu});
-            list->vertices.push_back({x1, y0, 1.0f, 0.0f, 0xFFFFFFFFu});
-            list->vertices.push_back({x1, y1, 1.0f, 1.0f, 0xFFFFFFFFu});
-            list->vertices.push_back({x0, y1, 0.0f, 1.0f, 0xFFFFFFFFu});
+            list->vertices.push_back({x0, y0, 0.0f, 0.0f, tint});
+            list->vertices.push_back({x1, y0, 1.0f, 0.0f, tint});
+            list->vertices.push_back({x1, y1, 1.0f, 1.0f, tint});
+            list->vertices.push_back({x0, y1, 0.0f, 1.0f, tint});
             for (const uint16_t i : {0, 1, 2, 0, 2, 3})
                 list->indices.push_back(i);
             list->commands.push_back(command);
@@ -1725,16 +2012,234 @@ namespace toa::overlay
             render::panelSubmit(std::move(list));
         }
 
-        // Panel closed: the skip pill first, then the side-quest or achievement card.
-        void closedFrame()
+        void tipHide()
+        {
+            if (!g.tip.on)
+                return;
+            if (g.pcsx2)
+                GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
+            else
+            {
+                render::panelSubmit(nullptr);
+                render::panelSet(false);
+            }
+            g.tip = {};
+        }
+
+        // The tip card while a save loads. True: the overlay is the card's.
+        bool tipFrame()
+        {
+            uint32_t w = 0, h = 0;
+            const bool ready = g.tip.on && (g.pcsx2 ? GSPcsx2Backend::PanelArea(w, h) : render::panelArea(w, h)) && w && h;
+            const load_tips::Ui ui = load_tips::frame(ready);
+            if (!ui.loading || g.skip.show != cutscene_skip::Show::None || g.skip.on || !(g.native || (g.pcsx2 && GSPcsx2Backend::PanelSupported())))
+            {
+                tipHide();
+                return false;
+            }
+            if (!g.tip.on)
+            {
+                questHide();
+                if (!g.pcsx2)
+                    render::panelSet(true); // the presents report the area from now on
+                g.tip.on = true;
+            }
+            if (!ready)
+            {
+                static Clock::time_point asked{};
+                if (const Clock::time_point now = Clock::now(); ui.still && now - asked > kRepresentEvery)
+                {
+                    asked = now;
+                    represent(now); // a present tells the size, and the game makes none now
+                }
+                return true;
+            }
+            const uint8_t opacity = ui.tip < 0 ? uint8_t(0) : static_cast<uint8_t>(std::lround(std::clamp(ui.opacity, 0.0f, 1.0f) * 255.0f));
+            const bool same = ui.tip == g.tip.tip && w == g.tip.w && h == g.tip.h;
+            const Clock::time_point now = Clock::now();
+            const bool turn = opacity && now - g.tip.turnedAt >= (ui.still ? kRepresentEvery : kNoticeIconEvery);
+            if (same && opacity == g.tip.opacity && !turn)
+                return true;
+            if (!same)
+            {
+                const auto *tip = ui.tip >= 0 ? &load_tips::tip(ui.tip) : nullptr;
+                g.tip.icon = {};
+                g.tip.plate = tip ? renderTip(tip->title, tip->body, w, h, g.tip.icon, cappedPictureAspect()) : PanelImage{};
+                g.tip.tip = ui.tip;
+                g.tip.w = w;
+                g.tip.h = h;
+                g.tip.plateVersion = ++g.version;
+            }
+            g.tip.opacity = opacity;
+            g.tip.turnedAt = now;
+            const PanelImage &plate = g.tip.plate;
+            const PanelImage tile = opacity ? noticeIconTile(plate, g.tip.icon, std::chrono::duration<double>(now - g.iconClock).count(), false)
+                                            : PanelImage{};
+            std::shared_ptr<render::OverlayList> list;
+            if (g.pcsx2)
+            {
+                const PanelImage image = opacity ? fadedPlate(withTile(plate, tile), opacity) : PanelImage{};
+                if (image.rgba)
+                    GSPcsx2Backend::PanelShow(image.rgba->data(), image.width, image.height, static_cast<int32_t>(image.x),
+                                              static_cast<int32_t>(image.y), 0u);
+                else
+                    GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
+            }
+            else if (opacity && plate.rgba)
+            {
+                list = std::make_shared<render::OverlayList>();
+                list->displayWidth = static_cast<float>(w);
+                list->displayHeight = static_cast<float>(h);
+                const uint32_t tint = 0x00FFFFFFu | uint32_t(opacity) << 24;
+                const auto quad = [&](uint64_t id, uint64_t version, const PanelImage &image)
+                {
+                    list->textures.push_back({id, version, image.width, image.height, image.rgba});
+                    render::OverlayCommand command{};
+                    command.clip[2] = static_cast<float>(w);
+                    command.clip[3] = static_cast<float>(h);
+                    command.texture = id;
+                    command.indexOffset = static_cast<uint32_t>(list->indices.size());
+                    command.vertexOffset = static_cast<uint32_t>(list->vertices.size());
+                    command.indexCount = 6u;
+                    const float x0 = static_cast<float>(image.x), y0 = static_cast<float>(image.y);
+                    const float x1 = x0 + static_cast<float>(image.width), y1 = y0 + static_cast<float>(image.height);
+                    list->vertices.push_back({x0, y0, 0.0f, 0.0f, tint});
+                    list->vertices.push_back({x1, y0, 1.0f, 0.0f, tint});
+                    list->vertices.push_back({x1, y1, 1.0f, 1.0f, tint});
+                    list->vertices.push_back({x0, y1, 0.0f, 1.0f, tint});
+                    for (const uint16_t i : {0, 1, 2, 0, 2, 3})
+                        list->indices.push_back(i);
+                    list->commands.push_back(command);
+                };
+                quad(kTipId, g.tip.plateVersion, plate);
+                if (tile.rgba)
+                    quad(kNoticeIconId, ++g.version, tile);
+                if (!render::overlayValid(*list))
+                    list.reset();
+            }
+            if (!g.pcsx2)
+                render::panelSubmit(std::move(list));
+            if (ui.still)
+                represent(now); // the map is read and the game draws nothing: its last picture again, with the card
+            return true;
+        }
+
+        void lostHide()
+        {
+            if (!g.lost.on)
+                return;
+            g.lost = {};
+            if (g.pcsx2)
+                GSPcsx2Backend::PanelShow(nullptr, 0u, 0u, 0, 0, 0u);
+            else
+            {
+                render::panelSubmit(nullptr);
+                render::panelSet(false);
+            }
+        }
+
+        // "Battle lost" over the scene of the lost fight. True: the overlay is the card's.
+        bool lostFrame()
+        {
+            const battle_retry::Ui ui = battle_retry::frame(g.native || (g.pcsx2 && GSPcsx2Backend::PanelSupported()));
+            if (!ui.open)
+            {
+                lostHide();
+                return false;
+            }
+            if (!g.lost.on)
+            {
+                if (g.skip.show != cutscene_skip::Show::None || g.skip.on)
+                    skipHide();
+                tipHide();
+                questHide();
+                if (!g.pcsx2)
+                    render::panelSet(true); // the presents report the area from now on
+                g.lost.on = true;
+            }
+            uint32_t w = 0, h = 0;
+            if (!(g.pcsx2 ? GSPcsx2Backend::PanelArea(w, h) : render::panelArea(w, h)) || !w || !h)
+                return true;
+            if (ui.selected == g.lost.selected && w == g.lost.w && h == g.lost.h)
+                return true;
+            g.lost.selected = ui.selected;
+            g.lost.w = w;
+            g.lost.h = h;
+            show(renderChoice({"Battle lost", {"Retry", "Load Game", "Title Screen"}, ui.selected}, w, h), w, h);
+            return true;
+        }
+
+        void smallMapHide()
+        {
+            if (!g.small.on)
+                return;
+            render::mapSet(false);
+            g.small.on = g.small.shown = false;
+        }
+
+        // The small map in the corner of towns and dungeons, under the cards. Native renderer only: PCSX2's GS takes one picture
+        // made on the CPU, too slow for a map that turns with the camera.
+        void smallMapFrame()
+        {
+            if (const bool on = options::on(options::SmallMap); g.native && on != area_map::on())
+                area_map::setLive(on); // the row in the game's Config
+            if (!g.native || !area_map::on())
+            {
+                smallMapHide();
+                return;
+            }
+            if (!g.small.on)
+            {
+                render::mapSet(true); // the presents report the area from now on
+                g.small.on = true;
+            }
+            uint32_t w = 0, h = 0;
+            const bool sized = render::mapArea(w, h);
+            const RingPlace place = sized ? ringPlace(w, h, cappedPictureAspect()) : RingPlace{};
+            const bool free = !place.empty() && !g.lost.on && !g.tip.on && !g.skip.on && g.skip.show == cutscene_skip::Show::None;
+            const area_map::View &view = area_map::frame(free, place.radius);
+            if (view.opacity <= 0.0f)
+            {
+                if (g.small.shown)
+                {
+                    render::mapSubmit(nullptr);
+                    g.small.shown = false;
+                }
+                return;
+            }
+            if (g.small.sheet.unit != place.unit)
+            {
+                g.small.sheet = makeSignSheet(place.unit);
+                ++g.small.sheetVersion;
+            }
+            if (!g.white)
+                g.white = std::make_shared<const std::vector<uint8_t>>(16u, uint8_t(255));
+            render::mapSubmit(ringList(view, place, g.small.sheet, {kPlanId, kSignsId, kWhiteId, g.small.sheetVersion, g.white}, w, h));
+            g.small.shown = true;
+        }
+
+        // Panel closed: the card of a lost fight, the skip pill, then the card of a save that loads, then a victory, side-quest or achievement card.
+        void cardFrame()
         {
             achievements::frame();
+            if (lostFrame())
+                return;
             const bool pillBefore = g.skip.show != cutscene_skip::Show::None || g.skip.on;
             if (!pillBefore && cutscene_skip::ui().show != cutscene_skip::Show::None)
                 questHide(); // the pill takes the overlay
             skipFrame();
-            if (g.questTab || achievements::enabled())
-                questFrame();
+            if (tipFrame())
+                return;
+            const auto strip = battle_subs::victoryStrip();
+            if (strip.text || g.quest.strip.text || g.questTab || achievements::enabled())
+                questFrame(strip);
+        }
+        void closedFrame()
+        {
+            cardFrame();
+            const auto start = std::chrono::steady_clock::now();
+            smallMapFrame();
+            area_map::took(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
         }
 
         PanelResult tick(const PanelInput &in, bool fpsVisible)
@@ -1747,7 +2252,23 @@ namespace toa::overlay
             }
             PanelResult result;
             const Clock::time_point now = Clock::now();
-            g.fps = fpsVisible;
+            if (g.fps != fpsVisible)
+            {
+                g.fps = fpsVisible;
+                g.dirty = true;
+            }
+            // Read back the host transition before processing even a close. F11 alone never edits the file.
+            if (g.modeRequest >= 0)
+            {
+                if (g.modeRequest == int(in.borderless))
+                    g.value[RowMode] = g.modeRequest;
+                g.modeRequest = -1;
+            }
+            if (g.borderless != in.borderless)
+            {
+                g.borderless = in.borderless;
+                g.dirty = true;
+            }
             followPads();
             if (!g.open)
                 g.questTab = side_quests::available(); // installed after the panel
@@ -1843,8 +2364,8 @@ namespace toa::overlay
                 const int rows = g.tab == TabAudio  ? panel_live::kAudioCount
                                  : g.tab == TabGame ? panel_live::kGameShownCount
                                  : g.tab == TabQuests ? questRows()
-                                 : g.tab == TabControls ? 1 + static_cast<int>(panel_binds::kActions.size())
-                                                      : RowCount;
+                                 : g.tab == TabControls ? BindsFirst + static_cast<int>(panel_binds::kActions.size())
+                                                      : static_cast<int>(settingsRows(g.tab).size());
                 const int first = -1, span = rows - first;
                 if (step(in, hb::kUp, now))
                 {
@@ -1866,7 +2387,7 @@ namespace toa::overlay
                     delta = -1;
                 if (step(in, hb::kRight, now))
                     delta = 1;
-                if (g.selected < 0 || g.tab != TabDisplay)
+                if (g.selected < 0 || (g.tab != TabScreen && g.tab != TabGraphics))
                 {
                     if (g.selected < 0)
                     {
@@ -1938,26 +2459,27 @@ namespace toa::overlay
                     g.dirty = g.dirty || changed;
                     return finishTick(result, now);
                 }
-                const int r = g.selected;
-                const bool rowDisabled = (g.pcsx2 || g.start.renderer == "native-dx12") && (r == RowTexUpscale || r == RowSharp);
+                const Setting &setting = settingsRows(g.tab)[static_cast<size_t>(g.selected)];
+                const Row r = setting.id;
                 const int count = static_cast<int>(g.choices[r].size());
-                if ((in.pressed & hb::kAccept) && !delta && count > 0)
-                    delta = r == RowSharp || r == RowFps ? 1 : 0; // x toggles a switch
-                if (delta && !rowDisabled && count > 0)
+                if ((in.pressed & hb::kAccept) && !delta && setting.toggle)
+                    delta = 1;
+                if (delta && !*disabledNote(setting))
                 {
-                    const bool toggle = r == RowSharp || r == RowFps;
-                    const int next = toggle ? (g.value[r] + 1) % 2 : std::clamp(g.value[r] + delta, 0, count - 1);
-                    if (next != g.value[r])
+                    const int current = displayedValue(r);
+                    const int next = setting.toggle ? 1 - current : std::clamp(current + delta, 0, count - 1);
+                    if (next != current)
                     {
-                        g.value[r] = next;
-                        applyLive(r, result);
+                        if (r == RowMode)
+                            result.borderless = g.modeRequest = next;
+                        else
+                        {
+                            g.value[r] = next;
+                            applyLive(r, result);
+                        }
                         changed = true;
                     }
                 }
-                if (r == RowFps || changed)
-                    g.value[RowFps] = g.fps ? 1 : 0;
-                if (result.fps >= 0)
-                    g.value[RowFps] = result.fps;
                 g.dirty = g.dirty || changed;
             }
 

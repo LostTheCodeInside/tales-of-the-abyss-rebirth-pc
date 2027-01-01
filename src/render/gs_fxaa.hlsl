@@ -116,7 +116,11 @@ void cs_fxaa(uint3 id : SV_DispatchThreadID)
     if (pc.size.z != 0)
     {
         const uint2 cell = uint2(p) * uint2(32u, 28u) / uint2(pc.size.xy);
-        if (((pc.ui[cell.y >> 2u][cell.y & 3u] >> cell.x) & 1u) != 0u)
+        // cell differs between the lanes of a group: the push constant array takes constant indices only, then a pick (as targetPixel).
+        const uint r = cell.y >> 2u, w = cell.y & 3u;
+        const uint4 row = select(r == 0u, pc.ui[0], select(r == 1u, pc.ui[1], select(r == 2u, pc.ui[2], select(r == 3u, pc.ui[3], select(r == 4u, pc.ui[4], select(r == 5u, pc.ui[5], pc.ui[6]))))));
+        const uint bits = select(w == 0u, row.x, select(w == 1u, row.y, select(w == 2u, row.z, row.w)));
+        if (((bits >> cell.x) & 1u) != 0u)
         {
             outimg[p] = whole;
             return;

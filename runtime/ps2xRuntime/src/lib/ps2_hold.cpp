@@ -332,6 +332,10 @@ namespace ps2x::hold
         input.down |= gatherPads(script, input.combo);
         input.pressed = input.down & ~g_lastDown;
         g_lastDown = input.down;
+#if !defined(PLATFORM_VITA)
+        if (g_wasOpen || (input.pressed & kKey) || input.combo)
+            input.borderless = hostWindowBorderless();
+#endif
         const PanelResult result = tick(input, fpsVisible);
         // Blocked while open; after a close, until what was down as it closed is let go (the key or button that closed it
         // included; after a change on the Controls tab also the game's keys, any key can be one). A press after the close counts.

@@ -7,6 +7,7 @@
 #include "gs_tex_prebake.h"
 #include "gs_tex_world.h"
 #include "gs_tex_title.h"
+#include "gs_hd_font.h"
 #include "tex_pace_rate.h"
 #include "native_frame_timing.h"
 #include "warp_show_link.h"
@@ -622,12 +623,113 @@ namespace toa::render
         }
     }
 
+    // The white frame of a Status page's picture (256 x 320) and the thin shadow at its right and bottom: no colour there that the texels around do not have (the network draws
+    // the shadow's edge much darker).
+    static void keepFrame(const uint32_t *t, uint32_t w, uint32_t s, std::vector<uint32_t> &copy)
+    {
+        constexpr int H = 320, kFrame = 7;
+        const int W = static_cast<int>(w), S = static_cast<int>(s);
+        for (int y = 0; y < H * S; ++y)
+            for (int x = 0; x < W * S; ++x)
+            {
+                const int tx = x / S, ty = y / S;
+                if (tx >= kFrame && tx < W - kFrame && ty >= kFrame && ty < H - kFrame)
+                {
+                    x = (W - kFrame) * S - 1;
+                    continue;
+                }
+                uint32_t &c = copy[static_cast<size_t>(y) * w * s + static_cast<size_t>(x)], out = c & 0xff000000u;
+                for (uint32_t shift = 0; shift < 24u; shift += 8u)
+                {
+                    uint32_t lo = 255u, hi = 0u;
+                    for (int ny = std::max(ty - 1, 0); ny <= std::min(ty + 1, H - 1); ++ny)
+                        for (int nx = std::max(tx - 1, 0); nx <= std::min(tx + 1, W - 1); ++nx)
+                        {
+                            const uint32_t v = (t[static_cast<size_t>(ny) * w + static_cast<size_t>(nx)] >> shift) & 0xffu;
+                            lo = std::min(lo, v);
+                            hi = std::max(hi, v);
+                        }
+                    out |= std::clamp((c >> shift) & 0xffu, lo, hi) << shift;
+                }
+                c = out;
+            }
+    }
+
+    // The camp menu's two lines of small print: letters of five texels, which run together in the network's picture. Drawn with curves, in the lines' own colour.
+    static void drawSmallLines(const uint32_t *t, uint32_t w, uint32_t s, std::vector<uint32_t> &copy)
+    {
+        std::array<uint32_t, 4> area{};
+        const std::vector<float> lines = HdFont::smallLines(s, area);
+        uint32_t ink = 0u;
+        for (uint32_t y = area[1]; y < area[1] + area[3]; ++y)
+            for (uint32_t x = area[0]; x < area[0] + area[2]; ++x)
+                ink = t[static_cast<size_t>(y) * w + x] >> 24u > ink >> 24u ? t[static_cast<size_t>(y) * w + x] : ink;
+        for (uint32_t y = 0; y < area[3] * s; ++y)
+            for (uint32_t x = 0; x < area[2] * s; ++x)
+                copy[(static_cast<size_t>(area[1]) * s + y) * w * s + area[0] * s + x] =
+                    (ink & 0xffffffu) | static_cast<uint32_t>(lines[static_cast<size_t>(y) * area[2] * s + x] * static_cast<float>(ink >> 24u) + 0.5f) << 24u;
+    }
+
+    // The ribbon behind a shop's name: thin lines, of which the network makes dark and light patches. Drawn as strokes in the lines' own colour. Its pieces lie side by
+    // side on the screen and apart on the sheet: each goes on a little past its end, so that no gap shows where two meet. The small step before the fold is the game's own.
+    static void drawShopRibbon(const uint32_t *t, uint32_t w, uint32_t s, uint32_t top, std::vector<uint32_t> &copy)
+    {
+        struct Point { float x, y; };
+        static constexpr Point kTop[] = {{-2.f, 6.2f}, {26.f, 6.2f}}, kBottom[] = {{-2.f, 34.95f}, {26.f, 34.95f}},
+            kFront[] = {{-2.f, 47.05f}, {0.f, 47.1f}, {5.f, 47.25f}, {10.f, 47.45f}, {16.f, 47.6f}, {23.f, 47.6f}, {30.9f, 47.5f}},
+            kEnd[] = {{14.6f, 42.8f}, {14.5f, 45.f}, {14.6f, 47.4f}},
+            kBack[] = {{14.6f, 42.8f}, {20.f, 42.6f}, {27.f, 42.6f}, {34.f, 42.55f}, {40.f, 42.3f}, {45.3f, 41.8f}, {45.35f, 44.f}, {44.95f, 46.f}, {44.5f, 48.f}, {44.1f, 50.f}, {43.85f, 53.f},
+                       {43.8f, 56.f}, {43.95f, 59.f}, {44.25f, 61.f}, {44.65f, 63.f}, {44.95f, 65.f}, {45.1f, 67.2f}, {43.f, 68.6f}, {40.f, 69.6f}, {36.f, 70.5f}, {31.9f, 71.5f}},
+            kFold[] = {{14.6f, 44.8f}, {17.f, 45.3f}, {22.f, 45.5f}, {30.4f, 45.4f}},
+            kSide[] = {{30.4f, 45.4f}, {30.9f, 47.5f}, {31.1f, 49.f}, {30.8f, 51.f}, {30.45f, 53.f}, {30.2f, 56.f}, {30.15f, 60.f}, {30.4f, 63.f}, {30.75f, 66.f}, {31.15f, 68.f}, {31.6f, 70.f},
+                       {31.85f, 71.5f}, {31.65f, 72.7f}, {30.8f, 73.8f}, {29.f, 74.6f}, {26.f, 75.1f}, {20.f, 75.4f}, {12.f, 75.35f}, {6.f, 75.15f}, {0.f, 74.95f}, {-2.f, 74.95f}};
+        struct Stroke { const Point *at; size_t count; };
+        static constexpr Stroke kStrokes[] = {{kTop, std::size(kTop)}, {kBottom, std::size(kBottom)}, {kFront, std::size(kFront)}, {kEnd, std::size(kEnd)}, {kBack, std::size(kBack)}, {kFold, std::size(kFold)}, {kSide, std::size(kSide)}};
+        constexpr uint32_t kX = 192u, kAcross = 48u, kRows = 80u, kPast = 2u, kLeftEnds[] = {88u, 184u};
+        constexpr float kHalf = 0.66f, kTone = 0.84f, kShade = 0.2f;
+        uint32_t ink = 0u;
+        for (uint32_t y = top; y < top + kRows; ++y)
+            for (uint32_t x = kX; x < kX + kAcross; ++x)
+                ink = t[static_cast<size_t>(y) * w + x] >> 24u > ink >> 24u ? t[static_cast<size_t>(y) * w + x] : ink;
+        const float scale = static_cast<float>(s);
+        for (uint32_t y = 0; y < kRows * s; ++y)
+        {
+            uint32_t *const row = copy.data() + (static_cast<size_t>(top) * s + y) * w * s;
+            for (const uint32_t end : kLeftEnds) // the piece with the drawing ends here
+                std::fill_n(row + end * s, kPast * s, row[end * s - 1u]);
+            for (uint32_t x = 0; x < (kAcross + 2u * kPast) * s; ++x)
+            {
+                const float px = (static_cast<float>(x) + 0.5f) / scale - static_cast<float>(kPast), py = (static_cast<float>(y) + 0.5f) / scale;
+                float nearest = 1e9f;
+                for (const Stroke &stroke : kStrokes)
+                    for (size_t i = 1; i < stroke.count; ++i)
+                    {
+                        const Point a = stroke.at[i - 1u], b = stroke.at[i];
+                        const float dx = b.x - a.x, dy = b.y - a.y, along = std::clamp(((px - a.x) * dx + (py - a.y) * dy) / (dx * dx + dy * dy), 0.f, 1.f);
+                        nearest = std::min(nearest, std::hypot(px - a.x - along * dx, py - a.y - along * dy));
+                    }
+                const float line = std::clamp((kHalf - nearest) * scale + 0.5f, 0.f, 1.f) * kTone, shade = px > 14.6f && px < 30.6f && py > 42.7f && py < 45.4f ? kShade : 0.f;
+                row[(kX - kPast) * s + x] = (ink & 0xffffffu) | static_cast<uint32_t>(std::max(line, shade) * static_cast<float>(ink >> 24u) + 0.5f) << 24u;
+            }
+        }
+    }
+
     void worldMapCopy(const uint32_t *x4, const uint32_t *texels, uint32_t width, uint32_t height, uint8_t wrap, uint32_t scale, std::vector<uint32_t> &copy, bool strong)
     {
         texDownscaleArea(x4, width, height, scale, copy);
         worldMapFinish(texels, width, height, wrap, scale, copy);
         if (strong)
             worldMapStrong(texels, width, height, wrap, scale, copy);
+        if (width == 256u && (height == 512u || height == 128u))
+        {
+            const uint64_t content = texContentHash(std::vector<uint32_t>(texels, texels + static_cast<size_t>(width) * height));
+            if (titleStatus(content))
+                keepFrame(texels, width, scale, copy);
+            else if (menuWords(content))
+                drawSmallLines(texels, width, scale, copy);
+            else if (const uint32_t top = shopRibbon(content); top != 0xffffffffu)
+                drawShopRibbon(texels, width, scale, top, copy);
+        }
     }
 
     TexUpscaler::TexUpscaler(TexUpscaleMode mode, size_t hostBudget, uint32_t aiScale)
@@ -1824,8 +1926,19 @@ namespace toa::render
         const auto titleThere = [&](const WorldMapTexture &t) { return d->has(titleKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale); };
         const auto *const library = std::begin(kTitleTextures) + kTitleLogos;
         const auto enemyThere = [&](uint64_t hash) { return d->has(titleKey(hash, kWorldMapDiscWrap), kEnemySide, kEnemySide, m_aiScale); };
-        const bool titleLeft = m_title && (std::none_of(std::begin(kTitleTextures), library, titleThere) || !std::all_of(library, titleEnd(), titleThere) ||
-                                          (portraitsOn() && !std::all_of(std::begin(kEnemyPictures), std::end(kEnemyPictures), enemyThere)) ||
+        const auto itemThere = [&](uint64_t hash) { return d->has(titleKey(hash, kWorldMapDiscWrap), kItemSide, kItemSide, m_aiScale); };
+        const auto placesThere = [&]() {
+            const auto all = [&](const auto &list, uint32_t w, uint32_t h) { return std::all_of(std::begin(list), std::end(list), [&](uint64_t hash) { return d->has(titleKey(hash, kWorldMapDiscWrap), w, h, m_aiScale); }); };
+            return all(kPlacePhotos, 128u, 128u) && all(kPlaceMaps, 512u, 512u) && all(kPlaceSheets, 256u, 512u);
+        };
+        // The disc has the USA's few or the Japanese ones, never both.
+        const auto ofUsa = [](uint64_t hash) { return std::find(std::begin(kTitleUsa), std::end(kTitleUsa), hash) != std::end(kTitleUsa); };
+        const auto commonThere = [&](const WorldMapTexture &t) { return ofUsa(t.hash) || titleThere(t); };
+        const bool oneDisc = std::all_of(library, titleEnd(), [&](const WorldMapTexture &t) { return !ofUsa(t.hash) || titleThere(t); }) ||
+                             std::all_of(std::begin(kTitleJapan), std::end(kTitleJapan), titleThere);
+        const bool titleLeft = m_title && (std::none_of(std::begin(kTitleTextures), library, titleThere) || !std::all_of(library, titleEnd(), commonThere) ||
+                                          (portraitsOn() && (!oneDisc || !std::all_of(std::begin(kEnemyPictures), std::end(kEnemyPictures), enemyThere) ||
+                                                             !std::all_of(std::begin(kItemPictures), std::end(kItemPictures), itemThere) || !placesThere())) ||
                                           (mapCornerOn() && !std::all_of(std::begin(kMapLand), std::end(kMapLand), titleThere)));
         const auto groundLeft = [&](const auto &t) { return !d->has(worldMapKey(t.hash, kWorldMapDiscWrap), t.width, t.height, m_aiScale); };
         const bool worldLeft = titleLeft || (m_world && (std::any_of(std::begin(kWorldMapTextures), std::end(kWorldMapTextures), groundLeft) ||

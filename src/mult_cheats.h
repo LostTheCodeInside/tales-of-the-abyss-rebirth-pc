@@ -14,8 +14,4 @@ namespace toa::cheats
     // nothing is installed. The Japanese release reads each key with a JP suffix.
     // true: at least one is on.
     bool installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::string> &section);
-
-    // NoEncounters = 0 | 1, default 0: the enemies walking in towns and dungeons start no battle when they touch the party.
-    // Story enemies with an event of their own and battles started by scripts stay. JP suffix in the Japanese release.
-    bool installNoEncounters(PS2Runtime &runtime, const std::map<std::string, std::string> &section);
 }

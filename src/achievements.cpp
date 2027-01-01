@@ -1,4 +1,5 @@
 #include "achievements.h"
+#include "battle_retry.h"
 
 #include "achievements_rules.h"
 #include "recomp_launcher.h"
@@ -19,6 +20,7 @@
 #include <mutex>
 #include <string_view>
 #include <system_error>
+#include <utility>
 
 namespace toa::achievements
 {
@@ -33,7 +35,7 @@ namespace
     constexpr uint32_t kSkitTable = TOA_A(0x53A390u), kBuild = TOA_A(0x2E2850u); // the save block's builder (object, ..)
     constexpr uint32_t kGameSize = 0x4E148u, kVarCount = 4096u, kProgressVar = 0x88u, kHardVar = 0x172u, kTitleMap = 648u;
     // The game block; the same in both releases.
-    constexpr uint32_t kDifficulty = 0xBu, kStory = 0x58u, kSkits = 0x258u, kPlayTime = 0x3B4u, kMemberAt = 0x690u, kMemberSize = 0x350u;
+    constexpr uint32_t kDifficulty = 0xBu, kStory = 0x58u, kSkits = 0x258u, kMode = 0x3ACu, kModeBattle = 8u, kPlayTime = 0x3B4u, kMemberAt = 0x690u, kMemberSize = 0x350u;
     constexpr uint32_t kRecords = 0x2144u, kItemBits = 0x3D204u;
     constexpr uint32_t kWonClock = 0x5C8u; // in the records: every won fight adds its clock here, nothing else does
     // The save block (built at [object + 4]): the records start here.
@@ -93,6 +95,7 @@ namespace
         bool on = false, given = false;
         uint32_t battle = 0u, clock = 0u, wonBefore = 0u;
         Won won;
+        uint8_t mystic = 0u; // bit c: character c has used a Mystic Arte in it
     } g_fight;
 
     std::vector<News> g_news;
@@ -180,12 +183,36 @@ namespace
                 g_dirty = true;
     }
 
+    // The fight is over and was not one that is tried again.
+    void giveMystic()
+    {
+        const uint32_t casters = std::exchange(g_fight.mystic, uint8_t(0));
+        bool added = false;
+        for (uint8_t who = 1u; who <= 6u; ++who)
+            added = ((casters >> who & 1u) != 0u && g_data.mystic.insert(who).second) || added;
+        if (!added)
+            return;
+        g_dirty = true;
+        News news;
+        earn(kMystic1, news);
+        if (g_data.mystic.size() >= kRows[kMystic6].target)
+            earn(kMystic6, news);
+        tell(std::move(news));
+    }
+
     // Every host frame: what only shows while a fight is on.
     void fightFrame(uint32_t game)
     {
+        if (battle_retry::takeRetried())
+        {
+            g_fight.mystic = 0u;
+            if (g_report)
+                recomp::casual(recomp::Reason::State);
+        }
         const uint32_t battle = rd32(kBattlePtr) & kRamMask;
         if (!inRam(battle, kBattleSize))
         {
+            giveMystic();
             g_fight = {};
             return;
         }
@@ -195,6 +222,7 @@ namespace
             const uint32_t clock = rd32(battle + kFightClock);
             if (!g_fight.on || g_fight.battle != battle || clock < g_fight.clock) // also the second of two fights in a row
             {
+                giveMystic();
                 g_fight = {};
                 g_fight.on = true;
                 g_fight.battle = battle;
@@ -218,20 +246,13 @@ namespace
             // A Mystic Arte runs: its caster, when that is one of ours.
             const uint32_t caster = rd32(battle + kMysticActor) & kRamMask, first = battle + kActors;
             if (caster >= first && caster < first + kFriends * kActorSize && (caster - first) % kActorSize == 0u && (rd8(caster + kActorSide) & 3u) == 0u)
-                if (const uint32_t who = rd8(caster + kActorWho); who >= 1u && who <= 6u && counts(kRows[kMystic6]) &&
-                                                                  g_data.mystic.insert(static_cast<uint8_t>(who)).second)
-                {
-                    g_dirty = true;
-                    News news;
-                    earn(kMystic1, news);
-                    if (g_data.mystic.size() >= kRows[kMystic6].target)
-                        earn(kMystic6, news);
-                    tell(std::move(news));
-                }
+                if (const uint32_t who = rd8(caster + kActorWho); who >= 1u && who <= 6u && counts(kRows[kMystic6]))
+                    g_fight.mystic |= static_cast<uint8_t>(1u << who);
         }
         if (g_fight.on && !g_fight.given && won > g_fight.wonBefore)
         {
             g_fight.given = true;
+            giveMystic();
             g_fight.won.clock = won - g_fight.wonBefore;
             const std::bitset<kCount> got = wins(g_fight.won);
             News news;
@@ -347,6 +368,9 @@ namespace
         }
         g_time = g_look.time;
         if (g_seen && g_seen->facts == g_look.facts)
+            return;
+        // A fight can still be lost and tried again: what it brings counts when it is over.
+        if (!g_fresh && (battle_retry::running() || (rd32(gameBlock() + kMode) & 0xFFFu) == kModeBattle))
             return;
         g_seen = g_look;
         work(g_look);

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <exception>
 #include <iterator>
+#include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -52,7 +53,7 @@ void sub_002A4680_0x2a4680(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 // The window is the one the battle scripts use for their captions: 0x67B5A0(slot, name, text, position, -1) opens it
 // next to the speaker, sub_002A62A0(manager, slot) closes it. The game types its captions letter by letter; a subtitle
 // has to be read in the time of the voice, so 0x2A4610 shows the whole line, called until the window says it is done.
-// A victory talk stands in the middle of the screen instead, the same place for every line: sub_002A53F0 with the flags
+// With PS2X_VICTORY_STRIP=0 a victory talk uses the old fixed window instead of the overlay: sub_002A53F0 with the flags
 // of the event scripts' windows at a fixed place (no tail), each line of the text centred. The manager keeps up to 12
 // windows by number; scripts and the emotion balloons use 0-7, the subtitles 10 and 11 in turn: a new line does not wait for the closing animation of
 // the line before. The game copies both strings.
@@ -290,6 +291,71 @@ namespace
         return 0u;
     }
 
+    // Victory cues run on the field clock, independently of the voice channel and the
+    // lifetime of a caption window. One lock also makes a rapid Off/On discard pending cues.
+    constexpr uint32_t kCurrentMap = TOA_A(0x5D7AE0u); // autosave.cpp
+    // The built-in GS has no host panel. Keep its battle windows.
+    bool useVictoryStrip()
+    {
+        const char *strip = std::getenv("PS2X_VICTORY_STRIP");
+        const char *renderer = std::getenv("PS2X_GS_RENDERER");
+        const std::string_view gs = renderer ? renderer : "";
+        return (!strip || std::strcmp(strip, "0") != 0) && (gs == "native-vk" || gs == "native-dx12" || gs == "pcsx2");
+    }
+    bool g_stripEnabled = false;
+    std::mutex g_stripMutex;
+    struct Talk
+    {
+        uint32_t battle = 0, map = 0, loads = 0, clock = 0;
+        uint32_t next = 0, last = 0, elapsed = 0;
+        uint8_t character = 0;
+        bool leaving = false, sawClear = false;
+        std::shared_ptr<const victory_faces::Block> faces;
+        VictoryStrip strip;
+    };
+    Talk g_talk;
+    std::shared_ptr<const victory_faces::Block> g_faces; // the last one, kept for the next line (g_stripMutex)
+    constexpr uint32_t kFaceOwner = TOA_A(0x5D780Cu);    // 0x22FC80's object
+
+    bool victoryVoice(const uint8_t *rdram, uint32_t battle, uint32_t actor, uint32_t clip, uint32_t first, uint32_t last)
+    {
+        if (!g_stripEnabled)
+            return false;
+        std::lock_guard<std::mutex> guard(g_stripMutex);
+        if (!victory(clip) || first == last || !battle || !inRam(battle, kActors) || !actor || !inRam(actor, kActorSize) ||
+            !wanted(g_mode.load(std::memory_order_relaxed), clip))
+        {
+            if (g_talk.battle)
+                g_talk.leaving = true;
+            return false;
+        }
+        if (load32(rdram, kMenuOpen))
+        {
+            g_talk = {};
+            return true;
+        }
+        const uint32_t loads = ps2x::savestate::loadCount(), map = load32(rdram, kCurrentMap);
+        const uint32_t clock = load32(rdram, battle + kFightSteps);
+        // Keep the old plate and opacity until the next speaker's first timed cue.
+        if (battle != g_talk.battle || loads != g_talk.loads || map != g_talk.map || clock < g_talk.clock)
+            g_talk = {};
+        g_talk.battle = battle;
+        g_talk.loads = loads;
+        g_talk.map = map;
+        g_talk.clock = clock;
+        g_talk.next = first;
+        g_talk.last = last;
+        g_talk.elapsed = 0;
+        g_talk.character = rdram[actor + kActorChar];
+        // Copied for every line: the game loads another file with a save or a story change.
+        const auto before = g_faces;
+        g_talk.faces = g_faces = victory_faces::take(rdram, PS2_RAM_SIZE, kFaceOwner, g_faces);
+        if (g_log && (!g_faces || g_faces != before))
+            std::fprintf(stderr, "[subs] victory faces: %s %u\n", g_faces ? "file" : "none", g_faces ? g_faces->file : 0u);
+        g_talk.leaving = false;
+        return true;
+    }
+
     void voice(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         if (ctx->pc == kVoice && GPR_U32(ctx, 31) == kVoiceReturn)
@@ -298,8 +364,13 @@ namespace
             uint32_t first = 0u, last = 0u;
             g_table.find(clip, first, last);
             const uint32_t battle = load32(rdram, kBattle) & 0x1FFFFFFFu;
+            if (victoryVoice(rdram, battle, actor, clip, first, last))
+            {
+                g_line = {};
+                leave(g_open);
+            }
             // A line that is not wanted counts as a voice without a text: it never takes the place of another speaker's line.
-            if (wanted(g_mode.load(std::memory_order_relaxed), clip) && first != last && battle != 0u && inRam(battle, kActors) && inRam(actor, kActorSize))
+            else if (wanted(g_mode.load(std::memory_order_relaxed), clip) && first != last && battle != 0u && inRam(battle, kActors) && inRam(actor, kActorSize))
             {
                 // One caption at a time: the higher rank stays; between equals the newer line wins.
                 if (!g_line.on || g_line.actor == actor || rank(clip) >= rank(g_line.clip))
@@ -1040,9 +1111,59 @@ namespace
     }
 }
 
+void fieldTick(const uint8_t *rdram)
+{
+    std::lock_guard<std::mutex> guard(g_stripMutex);
+    Talk &t = g_talk;
+    if (!t.battle)
+        return;
+    const uint32_t game = load32(rdram, kGame) & 0x1FFFFFFFu;
+    // Mode 8 (autosave.cpp), battle pointer, and the fight clock (achievements.cpp):
+    // a second fight can reuse the same work area without a map change.
+    if (t.loads != ps2x::savestate::loadCount() || !game || !inRam(game, 0x3B0u) ||
+        (load32(rdram, game + 0x3ACu) & 0xFFFu) != 8u || load32(rdram, kCurrentMap) != t.map ||
+        (load32(rdram, kBattle) & 0x1FFFFFFFu) != t.battle || load32(rdram, kMenuOpen) ||
+        load32(rdram, t.battle + kPhase) == kFighting || load32(rdram, t.battle + kFightSteps) < t.clock)
+    {
+        t = {};
+        return;
+    }
+    // Follow the screen fade (l2_switch.cpp, refused) only after a clear picture.
+    const bool fading = rdram[t.battle + 0x17FAu] || !(rdram[t.battle + 0x17F8u] & 0x10u);
+    if (!fading)
+        t.sawClear = true;
+    if (t.leaving || (t.sawClear && fading))
+    {
+        if (t.strip.opacity > 32)
+            t.strip.opacity -= 32;
+        else
+            t = {};
+        return;
+    }
+    while (t.next < t.last && uint64_t(t.elapsed) * 1000 >= uint64_t(g_table.cues[t.next].start) * 60)
+    {
+        const Cue &cue = g_table.cues[t.next++];
+        t.strip.text = &cue.text;
+        const uint8_t id = cue.member ? cue.member : cue.name.empty() ? t.character : 0;
+        t.strip.character = id >= 1 && id <= 7 ? id : 0;
+        t.strip.faces = t.faces;
+    }
+    if (t.next < t.last)
+        ++t.elapsed;
+    if (t.strip.text)
+        t.strip.opacity = uint8_t((std::min)(255, t.strip.opacity + 32));
+}
+
+VictoryStrip victoryStrip()
+{
+    std::lock_guard<std::mutex> guard(g_stripMutex);
+    return g_talk.loads == ps2x::savestate::loadCount() ? g_talk.strip : VictoryStrip{};
+}
+
 void install(PS2Runtime &runtime)
 {
     // Bound when switched off too: the panel can turn it on, and a state saved with a line on screen gets its window closed.
+    g_stripEnabled = useVictoryStrip();
     const int mode = modeOf(std::getenv("PS2X_BATTLE_SUBS"));
     g_mode.store(mode, std::memory_order_relaxed);
     const char *from = "";
@@ -1121,7 +1242,12 @@ void install(PS2Runtime &runtime)
 
 void setLive(int mode)
 {
-    g_mode.store(mode, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> guard(g_stripMutex);
+        if (mode == kOff)
+            g_talk = {};
+        g_mode.store(mode, std::memory_order_relaxed);
+    }
     std::fprintf(stderr, "[subs] live: %s%s\n", modeName(mode), available() ? "" : " (no text: no effect)");
 }
 

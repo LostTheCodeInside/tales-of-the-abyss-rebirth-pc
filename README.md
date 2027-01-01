@@ -47,11 +47,11 @@ you can still miss.
 | | PlayStation 2 | Rebirth PC |
 |:---:|---|---|
 | <img src="docs/images/tile-picture.svg" width="36" alt=""><br>**Picture** | 640×448 | Up to 8x that, or matched to your monitor, with HD text and menus and real character shadows |
-| <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | 4:3 | 16:9, 21:9, 3440×1440 and 32:9, showing more of the world (experimental) |
+| <img src="docs/images/tile-widescreen.svg" width="36" alt=""><br>**Widescreen** | 4:3 | 16:10, 16:9, 21:9, 3440×1440 and 32:9, showing more of the world (experimental) |
 | <img src="docs/images/tile-upscaling.svg" width="36" alt=""><br>**Textures** | As on the disc | Sharpened with xBRZ, with AI on Windows, or replaced by a texture pack in PCSX2's format |
 | <img src="docs/images/tile-framerate.svg" width="36" alt=""><br>**Frame&nbsp;rate** | 60 in battle, 30 in towns, dungeons and on the world map | 60 everywhere; a place that is too heavy for your PC goes back to 30. Up to 240 with in-between frames (experimental) |
 | <img src="docs/images/tile-sound.svg" width="36" alt=""><br>**Sound** | SPU2 at 48 kHz | HD audio, and a volume each for music, effects, voices and movies |
-| <img src="docs/images/tile-controllers.svg" width="36" alt=""><br>**Controller** | DualShock 2 | Xbox, DualSense, DualShock 4 and more, or the keyboard, with matching button icons |
+| <img src="docs/images/tile-controllers.svg" width="36" alt=""><br>**Controller** | DualShock 2 | Xbox, DualSense, DualShock 4 and more, or the keyboard and mouse, with matching button icons |
 | <img src="docs/images/tile-saves.svg" width="36" alt=""><br>**Saves** | 8 MB memory card | One file per save, save states (F5, F9), and your saves from PCSX2 |
 
 ## New in the game
@@ -62,6 +62,10 @@ you can still miss.
 <img src="docs/images/mark-open.svg" height="18" alt="a gold pin"> is an open quest,
 <img src="docs/images/mark-last.svg" height="18" alt="an orange pin"> your last chance, and
 <img src="docs/images/mark-story.svg" height="16" alt="a white star"> where the story goes next.</td></tr>
+<tr><td align="center"><img src="docs/images/tile-map.svg" width="36" alt=""><br><b>Small map</b></td>
+<td>A map in the corner of towns and dungeons shows doors, shops, save points, side quests and the next step of the story.</td></tr>
+<tr><td align="center"><img src="docs/images/tile-comfort.svg" width="36" alt=""><br><b>Comfort</b></td>
+<td>Dialogue goes on by itself, enemies can leave you alone, and a lost battle can be fought again at once. The first two have a switch in the game's Config.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-achievements.svg" width="36" alt=""><br><b>Achievements</b></td>
 <td>52 of them, for the story, bosses, battles, the party and collecting. Your old saves count for most of them.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-chaos.svg" width="36" alt=""><br><b>Chaos</b></td>
@@ -73,15 +77,15 @@ you can still miss.
 <tr><td align="center"><img src="docs/images/tile-autosave.svg" width="36" alt=""><br><b>Autosave</b></td>
 <td>The game saves by itself in new areas and before cutscenes and boss fights, in a slot of its own. Continue on the title menu picks it up.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-intro.svg" width="36" alt=""><br><b>Skip</b></td>
-<td>Hold Triangle for two seconds to skip a cutscene or a movie. Choices and battles still wait for you. Fast-forward goes on any key or gamepad button.</td></tr>
+<td>Hold Triangle for two seconds to skip a cutscene or a movie. Choices and battles still wait for you. Fast-forward goes on any key or gamepad button, or on two buttons pressed together.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-newgame.svg" width="36" alt=""><br><b>New Game+</b></td>
 <td>From the title menu, without finishing the game first: 10,000 Grade to spend and every difficulty open.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-battle.svg" width="36" alt=""><br><b>In battle</b></td>
 <td>A second page of artes on L1, and a character switch on L2: left and right, or one direction per character (once you have the Moon Selector). Both are off until you turn them on.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-extras.svg" width="36" alt=""><br><b>Extras</b></td>
-<td>In the camp menu's Library: replay the skits you have seen, listen to the music, and check your achievements.</td></tr>
+<td>In the camp menu's Library: replay the skits and watch the movies you have seen, listen to the music, and check your achievements.</td></tr>
 <tr><td align="center"><img src="docs/images/tile-cheats.svg" width="36" alt=""><br><b>Cheats</b></td>
-<td>Up to 16x EXP, Gald and arte usage, no encounters, a built-in list, and your own .pnach files.</td></tr>
+<td>Up to 16x EXP, Gald and arte usage, a built-in list, and your own .pnach files.</td></tr>
 </table>
 
 F1, or SELECT + START held for a second, changes picture, sound, controls and game options while you play. The launcher has
@@ -99,6 +103,9 @@ it has two themes of its own, The Abyss and Yulia's Score.
    write to (on Windows, not Program Files).
 2. Run the launcher and choose your disc image.
 3. Press **Play**.
+
+In RecompLauncher, choose your USA or Japanese ISO in Easy Setup. Play starts the game directly.
+The game uses the same settings and saves when you start it from the same folder on your own.
 
 | System | Download | Launcher | Needs | First start |
 |:---:|---|---|---|---|

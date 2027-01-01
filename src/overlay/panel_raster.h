@@ -68,38 +68,58 @@ struct PanelImage {
     std::shared_ptr<const std::vector<uint8_t>> rgba;
 };
 
+// Optional straight RGBA portrait. An empty or incomplete picture leaves the full width for text.
+PanelImage renderVictoryStrip(const std::string &text, const PanelImage &portrait, uint32_t areaWidth, uint32_t areaHeight, float aspect = 0);
+
 // The panel at the present area's pixel size: layout in 1080p units scaled by areaHeight/1080 (clamped so the panel
 // fits the area; width capped to the area; on ultra-wide the panel stays at its 1080p-relative size on the left like
 // the mockup). x,y = where it goes in the area. Empty image (width 0) when the area is too small (< 320x240) or on
 // failure; never throws.
 PanelImage renderPanel(const PanelModel &model, uint32_t areaWidth, uint32_t areaHeight);
 
-// The one-time notice at boot - a centred parchment card in the menus' gold-brown with a title, a body text wrapped
-// to the card and centred, a free place for the save icon above it and one button. x,y = where it goes (centred in the
-// area). Empty image when the area is too small or on failure.
+struct NoticeGlyph {
+    enum Kind { Cross, XboxA, Key } kind = Cross;
+    uint32_t keyLabel = 0;
+    bool operator==(const NoticeGlyph &) const = default;
+};
 struct NoticeModel {
-    std::string title = "Caution";
+    std::string title;
     std::string body;
-    std::string button = "OK";
-    std::string hint; // empty: no key hint beside the button
-    bool icon = true; // the save icon above the text
+    std::string button = "Close";
+    bool icon = true;
+    NoticeGlyph glyph{};
 };
 struct NoticeIcon { // its centre on the card and its size, pixels; size 0: none
     int cx = 0, cy = 0;
     float size = 0;
 };
-PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t areaHeight, NoticeIcon &icon);
+// Pass the window size and the centred picture's aspect (zero fills the window).
+PanelImage renderNotice(const NoticeModel &model, uint32_t areaWidth, uint32_t areaHeight, NoticeIcon &icon, float aspect = 0);
 
-// The card with the save icon as the game draws it (ps2_save_icon.h stone()) at this moment. Cheap: the card is not drawn again.
-PanelImage drawNoticeIcon(const PanelImage &card, const NoticeIcon &icon, double seconds);
+// The card while a save loads (load_tips.h): heading, title tab and a ruled box, in the notice's cream, on nothing behind it.
+// icon: the place of the save icon left of the heading; the caller draws it (noticeIconTile, no keyline), so that it turns.
+PanelImage renderTip(const std::string &title, const std::string &body, uint32_t areaWidth, uint32_t areaHeight, NoticeIcon &icon, float aspect = 0);
 
-// A side-quest toast or area-entry note (sq-markers-070), as mockup C: the boot notice's look (parchment, brown / gold
-// double frame, corner diamonds, Noto Serif) as a small card sized to its two lines (bold title, body), 1080p units scaled
-// by areaHeight/1080. Toast (Available / LastChance): top-left corner; last chance = rust title + a thin rust bar on the
-// left. Note: top centre. Achievement: top-left corner, a seal before the text. Lines too long are cut with an ellipsis to fit 90 % of the area's width. Same rules as
-// renderPanel.
+// Native overlays draw the small transparent tile over a versioned, immutable card.
+PanelImage noticeIconTile(const PanelImage &card, const NoticeIcon &icon, double seconds, bool keyline = true);
+// Single-image backends can reuse the last frame after PanelShow returns.
+struct NoticeFrame {
+    std::shared_ptr<const std::vector<uint8_t>> paper;
+    std::shared_ptr<std::vector<uint8_t>> pixels;
+};
+PanelImage drawNoticeIcon(const PanelImage &card, const NoticeIcon &icon, double seconds, NoticeFrame *frame = nullptr);
+
+struct ChoiceModel {
+    std::string title;
+    std::vector<std::string> entries; // one to four
+    int selected = 0; // zero-based
+};
+PanelImage renderChoice(const ChoiceModel &model, uint32_t areaWidth, uint32_t areaHeight);
+
+// Top-left notifications and centred town notes. Long lines shrink, then end in an ellipsis.
+// As with the notice, aspect excludes the window's black bars.
 enum class QuestCard : uint8_t { Available, LastChance, Note, Achievement };
-PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::string &body, uint32_t areaWidth, uint32_t areaHeight);
+PanelImage renderQuestCard(QuestCard kind, const std::string &title, const std::string &body, uint32_t areaWidth, uint32_t areaHeight, float aspect = 0);
 
 // How many side-quest list rows fit between the end of `head`'s rows (its info line included; its divider too when
 // dividerBefore == rows.size(), i.e. before the list) and `bottom` (1080p units).
@@ -112,16 +132,12 @@ float panelRowsBottom(const PanelModel &model);
 // also the characters of the Japanese side-quest names).
 bool panelCovers(const std::string &utf8);
 
-// The cutscene skip's plate (cutscene-skip-1214) at the area's bottom right, 1080p units scaled by areaHeight/1080, in
-// the notice card's look: a progress ring (0..1) around the button's glyph and "Hold to skip", or "Skipping..." once
-// the skip runs. Same rules
-// as renderPanel (straight alpha, empty image when the area is too small, never throws).
-// The glyph in the skip plate's ring: the button icon set in use (PlayStation Triangle, Xbox Y, or the key cap of the
-// key bound to Triangle; keyLabel packs up to 3 characters little endian, 1-4 = arrows, 0 = no key: Triangle).
+// Bottom-right cutscene prompt. The progress ring surrounds the bound button.
+// keyLabel packs up to 3 characters little endian, 1-4 = arrows, 0 = Triangle.
 struct SkipGlyph {
     enum Kind : uint8_t { Triangle, XboxY, Key } kind = Triangle;
     uint32_t keyLabel = 0;
 };
-PanelImage renderSkipRing(float progress, bool skipping, uint32_t areaWidth, uint32_t areaHeight, SkipGlyph glyph = {});
+PanelImage renderSkipRing(float progress, bool skipping, uint32_t areaWidth, uint32_t areaHeight, SkipGlyph glyph = {}, float aspect = 0);
 
 } // namespace toa::overlay

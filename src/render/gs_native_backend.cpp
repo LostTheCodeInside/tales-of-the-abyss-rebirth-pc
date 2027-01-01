@@ -400,6 +400,8 @@ namespace toa::render
                 const char *addEarly = environment("PS2X_NATIVE_ADD_EARLY"); // addearly-1225; 0 = as before
                 m_renderer->setAddEarly(!addEarly || *addEarly != '0');
                 std::fprintf(stderr, "[gs] native add early: %s (PS2X_NATIVE_ADD_EARLY)\n", addEarly && *addEarly == '0' ? "off" : "on");
+                const char *softLight = environment("PS2X_NATIVE_SOFT_LIGHT"); // hdrest-1231; 0 = as before
+                m_renderer->setSoftLight(!softLight || *softLight != '0');
                 const char *addBox = environment("PS2X_NATIVE_ADD_BOX"); // addbox-1225; 0 = as before
                 const bool boxed = !(addEarly && *addEarly == '0') && !(addBox && *addBox == '0');
                 m_renderer->setAddBox(boxed);
@@ -509,6 +511,7 @@ namespace toa::render
             }
 
             void setAnisotropy(uint32_t limit) { m_renderer->setAnisotropy(limit); } // PS2X_NATIVE_ANISOTROPY
+            void setSoftPlants(bool on) { m_renderer->setSoftPlants(on); } // PS2X_NATIVE_SOFT_PLANTS
             void setTextureFilters(bool hdText, bool cubic) { m_renderer->setTextureFilters(hdText, cubic); } // PS2X_NATIVE_HD_TEXT, _TEX_FILTER
             void setTexUpscale(TexUpscaleMode mode, bool sync) { m_renderer->setTexUpscale(mode, sync); } // PS2X_NATIVE_TEX_UPSCALE
             void setHdIcons(bool on) { m_renderer->setHdIcons(on); } // PS2X_NATIVE_HD_ICONS
@@ -3618,6 +3621,14 @@ namespace toa::render
             native->setTextureFilters(hdText, cubic);
             std::fprintf(stderr, "[gs] native texture filters: hd text %s, cubic %s (PS2X_NATIVE_HD_TEXT, PS2X_NATIVE_TEX_FILTER)\n", hdText ? "on" : "off", cubic ? "on" : "off");
         }
+        // PS2X_NATIVE_SOFT_PLANTS=1 (only with the GS_ANISO shaders; off by default: too heavy for a GTX 1650): leaves, grass and stones without square texels.
+#ifndef TOA_RENDER_NO_PLANTS_SPIRV
+        if (anisotropy || hdText || cubic)
+        {
+            const char *plants = environment("PS2X_NATIVE_SOFT_PLANTS");
+            native->setSoftPlants(plants && *plants != '0');
+        }
+#endif
         // PS2X_NATIVE_HD_ICONS=1 (Vulkan): the button icon textures drawn from the port's own art at a scale above 1 (gs_hd_icons.h).
         if (const char *icons = environment("PS2X_NATIVE_HD_ICONS"))
         {

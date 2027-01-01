@@ -97,6 +97,7 @@ namespace toa::render
         constexpr uint16_t kUpStandIn = 0x400u; // sharpentry-1226: CachedTexture::upStandIn (still to be asked for)
         constexpr size_t kEntryPages = 16u << 20u, kEntryUpload = 16u << 20u, kEntryIdle = 64u << 20u; // while the picture is black; copies no slot holds
         constexpr uint16_t kUpFlatAlpha = 0x200u; // afsamp-1222: TexUpscaleResult::flatAlpha
+        constexpr uint16_t kUpButton = 0x1000u; // with kUpHdIcon: a button or the direction pad of gs_hd_icons.h
         constexpr uint16_t kUpFont = 0x800u; // with kUpHdIcon: letters of gs_hd_font.h
         uint32_t afCopyMode(const char *v) // PS2X_NATIVE_AF_COPY
         {
@@ -364,6 +365,7 @@ namespace toa::render
             const char *sparks = std::getenv("PS2X_NATIVE_COVER_SPARKS");
             m_coverSparks = sparks && *sparks == '1';
             const char *wide = std::getenv("PS2X_WIDESCREEN");
+            m_wideView = m_scale > 1u && wide && ps2_widescreen::ratio(wide) > 0.0f;
             m_coverThin = m_spriteCover && wide && ps2_widescreen::ratio(wide) > 0.0f;
             m_ownLetters = m_spriteCover && wide && ps2_widescreen::ratio(wide) > ps2_widescreen::ratio("16:9");
             std::fprintf(stderr, "[gs] native sprite cover: %s at %ux (PS2X_NATIVE_SPRITE_COVER%s)\n", m_spriteCover ? "on" : "not used", m_scale,
@@ -464,10 +466,14 @@ namespace toa::render
         const uint32_t w = st.textureWidth, h = st.textureHeight, wms = static_cast<uint32_t>(st.context.clamp & 3u), wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3u);
         return m_knownOn && wms <= 1u && wmt <= 1u &&
                ((m_titleOn && t.psm == GS_PSM_T8 && titleSize(w, h)) ||
-                (m_titleOn && portraitsOn() && t.psm == GS_PSM_T8 && t.tbw == 2u && wms == 1u && wmt == 1u && titlePhoto(w, h, [&](uint32_t x, uint32_t y) { return m_memory.read(GS_PSM_T8, t.tbp0, t.tbw, x, y); })) ||
+                (m_titleOn && portraitsOn() && t.psm == GS_PSM_T8 && t.tbw == (w == 256u ? 4u : 2u) && wms == 1u && wmt == 1u && titlePhoto(w, h, [&](uint32_t x, uint32_t y) { return m_memory.read(GS_PSM_T8, t.tbp0, t.tbw, x, y); })) ||
+                (m_titleOn && portraitsOn() && t.psm == GS_PSM_T8 && t.tbw == (w == 256u ? 4u : 2u) && wms == 1u && wmt == 1u && placeCandidate(w, h, [&](uint32_t x, uint32_t y) { return m_memory.read(GS_PSM_T8, t.tbp0, t.tbw, x, y); })) ||
                 (m_titleOn && t.psm == GS_PSM_T4 && t.tbw == (w == 256u ? 4u : 2u) && titleMenu(w, h, [&](uint32_t x, uint32_t y) { return m_memory.read(GS_PSM_T4, t.tbp0, t.tbw, x, y); })) ||
                 // an enemy's picture: flat ones are fans, a model's small textures are strips
                 (m_titleOn && portraitsOn() && t.psm == GS_PSM_T4 && t.tbw == 2u && w == kEnemySide && h == kEnemySide && st.prim.type == GS_PRIM_TRIFAN) ||
+                // an item's: a flat strip that leaves the depth alone
+                (m_titleOn && portraitsOn() && t.psm == GS_PSM_T4 && t.tbw == 2u && w == kItemSide && h == kItemSide && st.prim.type == GS_PRIM_TRISTRIP && wms == 1u && wmt == 1u && st.prim.abe &&
+                 st.context.zbuf.zmask) ||
                 (mapCornerOn() && wms == 0u && wmt == 0u && mapCornerSize(t.psm == GS_PSM_T4, t.psm == GS_PSM_T8, w, h)));
     }
 
@@ -887,7 +893,7 @@ namespace toa::render
             bool gpu = false;
             for (uint32_t page = 0; page < 512u && !gpu; ++page)
                 gpu = pages[page] && m_memory.pageBy(page) == GSMemory::ByGpu;
-            if (m_scale < 2u || partCount || gpu || t.psm != GS_PSM_T4 || w != 64u || (h != 32u && h != 64u) || !table)
+            if (m_scale < 2u || partCount || gpu || t.psm != GS_PSM_T4 || !((w == 64u && (h == 32u || h == 64u)) || (w == 128u && h == 64u && t.tbw == 2u)) || !table)
                 slot.hdState = 1u;
             else if ((pages & m_cpuStale).any())
                 ++m_hdIconStale; // GS memory's CPU copy is older: checked at a later hit
@@ -895,6 +901,50 @@ namespace toa::render
             {
                 slot.hdState = 1u;
                 ++m_hdIconChecked;
+                if (w == 128u) // the menu's direction pad, the marks on the World Map page
+                {
+                    std::array<uint8_t, 128u * 64u> map;
+                    for (uint32_t y = 0; y < h; ++y)
+                        for (uint32_t x = 0; x < w; ++x)
+                            map[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(m_memory.read(GS_PSM_T4, t.tbp0, t.tbw, x, y) & 0xFu);
+                    const uint64_t hash = bi::hash(map.data(), static_cast<uint32_t>(map.size()));
+                    if (hash != kDpadHash && hash != kMapMarksHash)
+                        return;
+                    uint32_t palette[16];
+                    for (uint32_t i = 0; i < 16u; ++i)
+                        palette[i] = m_memory.clutEntry(st.texa, i, t);
+                    const uint32_t s = hash == kMapMarksHash ? 4u : std::min(m_scale, 8u);
+                    // Kept: the game takes the sheets out of GS memory with every page it opens, and painting one costs milliseconds of this thread.
+                    auto kept = std::find_if(m_hdSheets.begin(), m_hdSheets.end(), [&](const HdSheet &k) { return k.hash == hash && k.scale == s && std::equal(palette, palette + 16, k.palette.begin()); });
+                    if (kept == m_hdSheets.end())
+                    {
+                        if (m_hdSheets.size() >= 8u) // the pad and the marks' five palettes
+                            m_hdSheets.erase(m_hdSheets.begin());
+                        HdSheet sheet;
+                        sheet.hash = hash;
+                        sheet.scale = s;
+                        std::copy_n(palette, 16, sheet.palette.begin());
+                        if (hash == kMapMarksHash)
+                            paintMapMarks(map.data(), palette, sheet.texels);
+                        else
+                            paintHdDpad(s, palette, sheet.texels);
+                        m_hdSheets.push_back(std::move(sheet));
+                        kept = m_hdSheets.end() - 1;
+                    }
+                    const std::vector<uint32_t> &texels = kept->texels;
+                    if (auto texture = m_device.createTexture(w * s, h * s, texels.data(), false))
+                    {
+                        slot.hdIcon = std::move(texture);
+                        slot.hdScale = static_cast<uint8_t>(s);
+                        slot.hdState = 2u;
+                        ++m_hdIconMade[0];
+                        m_textureUp = slot.hdIcon.get();
+                        m_textureUpWrap = static_cast<uint16_t>(kUpHdIcon | kUpButton | (slot.hdScale << 2u));
+                    }
+                    else
+                        ++m_hdIconFailed;
+                    return;
+                }
                 std::array<uint32_t, 12> labels{};
                 if (bi::g_labelsReady.load(std::memory_order_acquire))
                     for (size_t b = 0; b < labels.size(); ++b)
@@ -956,7 +1006,7 @@ namespace toa::render
         if (slot.hdIcon)
         {
             m_textureUp = slot.hdIcon.get();
-            m_textureUpWrap = static_cast<uint8_t>(kUpHdIcon | (slot.hdScale << 2u));
+            m_textureUpWrap = static_cast<uint16_t>(kUpHdIcon | kUpButton | (slot.hdScale << 2u));
         }
     }
 
@@ -1047,18 +1097,72 @@ namespace toa::render
         return false;
     }
 
+    // The string of the paper tag (the camp menu's Items and World Map pages and others) runs off the left of the 4:3 picture. In the wide view that place lies inside the picture and
+    // the string ended there. Its two threads leave the tag's picture straight, so the picture's first column goes on to the screen's own edge.
+    bool GSRenderer::tagString(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[6][4]) const
+    {
+        const GSDrawState &st = batch.state;
+        const GSContext &c = st.context;
+        const GSTex0Reg &tex = c.tex0;
+        if (!m_wideView || !m_hdFont || m_scale < 2u || batch.vertexCount != 3 || !st.prim.tme || !st.prim.abe || !tex.tcc || tex.psm != GS_PSM_T4 || tex.tw != 6u || tex.th != 5u || tex.tbw != 2u ||
+            c.frame.fbw != 8u)
+            return false;
+        float x[3], y[3], s[3], t[3];
+        for (int i = 0; i < 3; ++i)
+        {
+            const GSVertex &v = batch.vertices[i];
+            if (!st.prim.fst && v.q != 1.0f && (v.q == 0.0f || v.q != batch.vertices[0].q))
+                return false;
+            x[i] = v.x - ox;
+            y[i] = v.y - oy;
+            s[i] = st.prim.fst ? static_cast<float>(v.u) : v.s;
+            t[i] = st.prim.fst ? static_cast<float>(v.v) : v.t;
+        }
+        const float x0 = std::min({x[0], x[1], x[2]});
+        int a = -1, b = -1; // the half with the picture's whole left side
+        for (int i = 0; i < 3; ++i)
+            if (x[i] == x0)
+                (a < 0 ? a : b) = i;
+        if (b < 0 || x0 <= 0.5f || x0 > 256.0f || s[a] != 0.0f || s[b] != 0.0f || y[a] == y[b] || x[3 - a - b] == x0)
+            return false;
+        if (y[a] > y[b])
+            std::swap(a, b);
+        // Its texels, read last: the two threads at the left side and nothing beside them, the hole's ring, the leather.
+        static constexpr uint8_t kTexels[][3] = {{0, 10, 0}, {0, 11, 15}, {0, 14, 15}, {0, 15, 0}, {0, 23, 0}, {0, 24, 15}, {0, 26, 15}, {0, 27, 0}, {11, 9, 0}, {13, 9, 15}, {24, 12, 10}, {27, 16, 6}, {16, 0, 3}, {39, 31, 2}, {63, 5, 0}};
+        for (const auto &e : kTexels)
+            if ((m_memory.read(GS_PSM_T4, tex.tbp0, tex.tbw, e[0], e[1]) & 15u) != e[2])
+                return false;
+        const double k = (static_cast<double>(t[b]) - t[a]) / (static_cast<double>(y[b]) - y[a]);
+        const auto whole = [&](float e) { return m_spriteCover ? std::ceil(static_cast<double>(e)) - 0.5 : static_cast<double>(e); }; // as the tag itself
+        const float right = static_cast<float>(whole(x0)), top = static_cast<float>(whole(y[a])), bottom = static_cast<float>(whole(y[b]));
+        const float half = st.prim.fst ? 8.0f : 0.5f / 64.0f * batch.vertices[0].q; // the middle of the first column
+        static constexpr uint8_t kCorner[6] = {0, 1, 2, 2, 1, 3};
+        for (int i = 0; i < 6; ++i)
+        {
+            const float at = kCorner[i] & 2u ? bottom : top;
+            corner[i][0] = kCorner[i] & 1u ? right : -1.0f;
+            corner[i][1] = half;
+            corner[i][2] = at;
+            corner[i][3] = static_cast<float>(t[a] + k * (at - y[a]));
+        }
+        return true;
+    }
+
     int GSRenderer::slantedPicture(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[15][4], bool (&clear)[15]) const
     {
         const GSDrawState &st = batch.state;
         const GSContext &c = st.context;
         const GSTex0Reg &tex = c.tex0;
         const bool photo = tex.psm == GS_PSM_T8 && tex.tw == 7u && tex.th == 7u, tape = tex.psm == GS_PSM_T4 && tex.tw == 4u && tex.th == 5u;
-        if (!m_hdFont || m_scale < 2u || m_lineQuad || !(photo || tape) || !st.prim.tme || st.prim.fst || !st.prim.abe || !tex.tcc || tex.tfx != 0u || tex.tbw != 2u || (c.clamp & 15u) != 5u ||
+        const bool large = tex.psm == GS_PSM_T8 && tex.tw == 8u && tex.th == 9u; // the Status page's
+        if (!m_hdFont || m_scale < 2u || m_lineQuad || !(photo || tape || large) || !st.prim.tme || st.prim.fst || !st.prim.abe || !tex.tcc || tex.tfx != 0u || tex.tbw != (large ? 4u : 2u) || (c.clamp & 15u) != 5u ||
             (c.alpha & 0xFFu) != 0x44u)
             return 0;
         const GSVertex(&v)[3] = {batch.vertices[0], batch.vertices[1], batch.vertices[2]};
         const auto colour = [&](int i) { return v[i].r == v[2].r && v[i].g == v[2].g && v[i].b == v[2].b && v[i].a == v[2].a; };
-        const float q = v[0].q, right = (photo ? 104.0f : 16.0f) / static_cast<float>(1u << tex.tw), bottom = (photo ? 80.0f : 24.0f) / static_cast<float>(1u << tex.th);
+        const float q = v[0].q;
+        const bool place = photo && q != 0.0f && std::max({v[0].s, v[1].s, v[2].s}) / q > 0.9f; // the World Map page's: the whole width, 96 rows
+        const float right = (large ? 256.0f : place ? 128.0f : photo ? 104.0f : 16.0f) / static_cast<float>(1u << tex.tw), bottom = (large ? 320.0f : place ? 96.0f : photo ? 80.0f : 24.0f) / static_cast<float>(1u << tex.th);
         if (q == 0.0f || v[1].q != q || v[2].q != q || (st.prim.iip && !(colour(0) && colour(1))))
             return 0;
         // Which corner of the picture each vertex is: bit 0 right, bit 1 bottom.
@@ -1079,11 +1183,11 @@ namespace toa::render
         const float half = 0.5f / static_cast<float>(m_scale), da = half * lb / std::max(area, 1.0e-6f), db = half * la / std::max(area, 1.0e-6f); // half a target pixel, as a part of each side
         if (!(da < 0.1f && db < 0.1f))
             return 0;
-        const float place[6][2] = {{da, db}, {1.0f - da, db}, {da, 1.0f - db}, {-da, -db}, {1.0f + da, -db}, {-da, 1.0f + db}}; // inside, then outside; along the first edge, along the second
+        const float spot[6][2] = {{da, db}, {1.0f - da, db}, {da, 1.0f - db}, {-da, -db}, {1.0f + da, -db}, {-da, 1.0f + db}}; // inside, then outside; along the first edge, along the second
         static constexpr uint8_t kOrder[15] = {0, 1, 2, 3, 4, 1, 3, 1, 0, 3, 5, 2, 3, 2, 0};
         for (int i = 0; i < 15; ++i)
         {
-            const float *p = place[kOrder[i]], s = std::clamp(p[0], 0.0f, 1.0f), t = std::clamp(p[1], 0.0f, 1.0f); // nothing is read past the picture
+            const float *p = spot[kOrder[i]], s = std::clamp(p[0], 0.0f, 1.0f), t = std::clamp(p[1], 0.0f, 1.0f); // nothing is read past the picture
             corner[i][0] = o.x - ox + p[0] * ax + p[1] * bx;
             corner[i][1] = o.s + s * (a.s - o.s) + t * (b.s - o.s);
             corner[i][2] = o.y - oy + p[0] * ay + p[1] * by;
@@ -1123,7 +1227,9 @@ namespace toa::render
         const uint32_t want = HdFont::wanted(sheet, x, y, u, v, batch.vertexCount, m_scale, HdFont::width(st.context.tex0));
         if (sheet != HdFont::Box)
             return HdFont::text(want, whole);
-        const uint32_t letter = HdFont::wanted(HdFont::Text, x, y, u, v, batch.vertexCount, m_scale);
+        uint32_t letter = HdFont::wanted(HdFont::Text, x, y, u, v, batch.vertexCount, m_scale);
+        if (!letter)
+            letter = HdFont::wanted(HdFont::Print, x, y, u, v, batch.vertexCount, m_scale);
         if (HdFont::part(want) == HdFont::StatusIcon && (m_battleField == 0u || m_battleField + 2u <= m_field))
             return HdFont::text(0u, letter); // no status icon: the battle display was not drawn in this field or the one before
         return HdFont::text(want, letter);
@@ -1891,6 +1997,10 @@ namespace toa::render
         close(EndOther);
         if (m_pack)
             packLine(true);
+        if (m_softPlantDraws)
+            std::fprintf(stderr, "[gs] native soft plants: %llu draws filtered (PS2X_NATIVE_SOFT_PLANTS)\n", static_cast<unsigned long long>(m_softPlantDraws));
+        if (m_softLightDraws)
+            std::fprintf(stderr, "[gs] native soft light: %llu draws filtered (PS2X_NATIVE_SOFT_LIGHT)\n", static_cast<unsigned long long>(m_softLightDraws));
         if (m_earlyDraws)
             std::fprintf(stderr, "[gs] native add early draws: %llu, with bounds %llu on the texture and %llu on its copy; bounds made for %llu textures and %llu copies, %.1f ms in all, at most %.2f ms\n",
                          static_cast<unsigned long long>(m_earlyDraws), static_cast<unsigned long long>(m_earlyBounds[0]), static_cast<unsigned long long>(m_earlyBounds[1]),
@@ -1998,11 +2108,11 @@ namespace toa::render
             const HdFont::Stats s = m_hdFont->stats();
             std::fprintf(stderr, "[gs] native hd font at %ux: %llu textures looked up (%llu read whole, %llu us), %llu palettes, %llu pictures made (%llu us on the worker), "
                                  "%llu failed, %llu dropped, %.1f MB at most; %llu draws, %llu before their picture was there, %llu waited for a GPU read-back; %llu of the dialogue font drawn with the game's letters; "
-                                 "by kind: numbers %llu, box %llu, text %llu, plates %llu, title words %llu, ornament %llu, New %llu, status icons %llu, menu %llu\n",
+                                 "by kind: numbers %llu, box %llu, text %llu, plates %llu, title words %llu, ornament %llu, New %llu, status icons %llu, menu %llu, small print %llu\n",
                          m_scale, u(s.looked), u(s.looks), u(s.lookUs), u(s.faces), u(s.made), u(s.workUs), u(s.failed), u(s.dropped), static_cast<double>(s.peak) / 1048576.0,
                          u(m_fontDraws), u(m_fontLater), u(m_fontStale), u(m_fontOld),
                          u(m_fontKinds[HdFont::Letters]), u(m_fontKinds[HdFont::Box]), u(m_fontKinds[HdFont::Text]), u(m_fontKinds[HdFont::Panel]), u(m_fontKinds[HdFont::Title]), u(m_fontKinds[HdFont::Deco]),
-                         u(m_fontKinds[7]), u(m_fontKinds[8]), u(m_fontKinds[HdFont::Menu]));
+                         u(m_fontKinds[8]), u(m_fontKinds[9]), u(m_fontKinds[HdFont::Menu]), u(m_fontKinds[HdFont::Print]));
         }
         if (m_spriteCover)
             std::fprintf(stderr, "[gs] native sprite cover: %llu sprites drawn over their 1x pixels at %ux, %llu of them cover none (drawn empty), "
@@ -4186,8 +4296,11 @@ namespace toa::render
         // an upright at the side or doubled it ("h" looked like "n"). Letters keep their own edges there. A letter: a piece of
         // at most 24 x 24 texels out of a sheet (T4 with alpha, clamped; the font's are 23 x 23, the numbers' 8 to 12 x 16).
         // The panels and frames of the menus are T4 too, but larger or repeating: they stay covered, or their seams would show.
+        // The buttons and the direction pad (gs_hd_icons.h) at any width: their outline is the first texel of their cell, and moved to the next whole GS pixel it was cut off.
         const auto letter = [&]()
         {
+            if (hdIconArt && (m_textureKeptUpWrap & kUpButton) != 0u)
+                return st.prim.abe != 0u && c.tex0.tcc != 0u;
             if (!m_ownLetters || !st.prim.tme || (hdIconArt && (m_textureKeptUpWrap & kUpFont) == 0u) || c.frame.fbw != 8u || !c.tex0.tcc || (c.clamp & 15u) != 5u ||
                 (c.tex0.psm != GS_PSM_T4 && c.tex0.psm != GS_PSM_T4HL && c.tex0.psm != GS_PSM_T4HH) ||
                 !(st.prim.abe || ((c.test & 1u) != 0u && ((c.test >> 1) & 7u) != 1u)))
@@ -4553,6 +4666,13 @@ namespace toa::render
                         }
                     }
                 }
+            }
+            if (float threads[6][4]; tagString(batch, ox, oy, threads))
+            {
+                for (const auto &at : threads)
+                    add(batch.vertices[2], batch.vertices[2], at);
+                m_box[0] = 0;
+                m_stats.triangles += 2u;
             }
             float slanted[15][4], ofBar[3][4];
             bool clear[15];
@@ -6568,6 +6688,18 @@ namespace toa::render
         if (st.prim.fge)
             flags |= DrawFlag::Fge;
         bool upDrawn = false;
+        // PS2X_NATIVE_SOFT_PLANTS: leaves, grass and stones cut out of a picture the game draws without a filter: every texel is a square above 1x.
+        // Triangles with perspective, alpha test "from this alpha up" or the normal blend, no other blend, no REGION wrap (sheet cells), a texture
+        // from GS memory. The xBRZ copy has the transparent texels' black in its rim, so they read the game's own texels; a texture pack's picture,
+        // our own art and the network's copy stay as they are.
+        const uint32_t cutTest = (c.test >> 1) & 7u; // ATST: 5 GEQUAL, 6 GREATER
+        const bool cutBlend = st.prim.abe && (c.alpha & 0xFFu) == 0x44u;
+        const bool softPlant = m_softPlants && m_scale > 1u && !own && st.prim.tme && !st.linearFilter && !st.prim.fst && perspective && !fromTarget && texScale <= 1u &&
+                               c.tex0.tcc && c.tex0.tfx == 0u && (c.clamp & 0xAu) == 0u && (((c.test & 1u) != 0u && (cutTest == 5u || cutTest == 6u)) || cutBlend) &&
+                               (!st.prim.abe || cutBlend) && !(up && (upWrap & (kUpAi | kUpHdIcon)) != 0u) &&
+                               (st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN);
+        const uint32_t plantFlags = !softPlant ? 0u : c.zbuf.zmask ? ExactFlag::Plant : ExactFlag::Plant | ExactFlag::PlantHard;
+        m_softPlantDraws += softPlant ? 1u : 0u;
         bool afCopyDraw = false; // PS2X_NATIVE_AF_COPY: the copy's levels take the anisotropic taps
         bool packLevels = false; // a pack replacement's own mips: the nearest level only (one set of taps)
         // The draws the HD text block below flags (before its target / scaled / REGION checks), for tex-upscale's 1x choice.
@@ -6617,7 +6749,7 @@ namespace toa::render
                     afCopyDraw = packLevels = true;
             }
         }
-        else if (st.prim.tme && up && texScale <= 1u)
+        else if (st.prim.tme && up && texScale <= 1u && !softPlant)
         {
             // tex-upscale: the 2x copy through the scaled sampler, unless the draw needs the 1x texture: REGION_CLAMP /
             // REGION_REPEAT (atlas cells; wrapScaled has no REGION_REPEAT), a wrap the copy was not padded for, or
@@ -6737,6 +6869,16 @@ namespace toa::render
                     ++m_anisoDraws;
                 }
             }
+            // PS2X_NATIVE_SOFT_LIGHT: a soft picture that a 3D draw only adds as light, without a filter (the shafts in the night forest: 64x64
+            // texels over most of the screen), shows its texels as squares above 1x: it is filtered like every other light.
+            const bool softLight = m_softLight && m_scale > 1u && !st.linearFilter && !fromTarget && !st.prim.fst && perspective && st.prim.abe && (c.alpha & 0xFFu) == 0x48u &&
+                                   c.tex0.tcc && c.tex0.tfx == 0u && c.tex0.tw <= 6u && c.tex0.th <= 6u && (c.clamp & 2u) == 0u && (c.clamp & 8u) == 0u &&
+                                   (st.prim.type == GS_PRIM_TRIANGLE || st.prim.type == GS_PRIM_TRISTRIP || st.prim.type == GS_PRIM_TRIFAN);
+            if (softLight)
+            {
+                flags |= DrawFlag::Linear;
+                ++m_softLightDraws;
+            }
             // HD text / cubic: a texture from GS memory at 1x, not REGION, at a scale above 1 (Scale 1: never flagged).
             if ((m_hdText || m_cubic) && m_scale > 1u)
             {
@@ -6757,7 +6899,7 @@ namespace toa::render
                     ++m_hdTextDraws;
                     m_hdTextNearest += st.linearFilter ? 0u : 1u;
                 }
-                else if (m_cubic && st.linearFilter)
+                else if (m_cubic && (st.linearFilter || softLight))
                 {
                     flags |= DrawFlag::MagCubic;
                     ++m_cubicDraws;
@@ -6798,7 +6940,7 @@ namespace toa::render
             k.fbmsk = c.frame.fbmsk;
             k.exactFlags = (own ? k.exactFlags & 0x300u : 0u) | (st.prim.abe ? ExactFlag::Abe : 0u) | (st.pabe ? ExactFlag::Pabe : 0u) |
                            ((st.colclamp & 1u) ? ExactFlag::ColClamp : 0u) | (c.zbuf.zmask ? ExactFlag::Zmsk : 0u) |
-                           (c.frame.psm == GS_PSM_CT24 ? ExactFlag::Ct24 : 0u);
+                           (c.frame.psm == GS_PSM_CT24 ? ExactFlag::Ct24 : 0u) | plantFlags;
             d.pipeline.add = !own && addsOnly(st);
             if (d.pipeline.add && m_addEarly)
             {
@@ -6839,6 +6981,7 @@ namespace toa::render
             return;
         }
 
+        k.exactFlags |= plantFlags; // the plain shaders read it too
         PipelineKey &p = d.pipeline;
         // Z: ZTE 0 means no test; ZTST never, always, greater-equal, greater.
         static const CompareOp tests[4] = {CompareOp::Never, CompareOp::Always, CompareOp::GreaterEqual, CompareOp::Greater};

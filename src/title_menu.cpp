@@ -1,6 +1,7 @@
 #include "title_menu.h"
 
 #include "autosave_card.h"
+#include "extras_page.h"
 #include "ng_plus.h"
 #include "title_labels.h"
 
@@ -33,12 +34,13 @@ void sub_0037D090_0x37d090(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 // +0x14 alpha, +0x18 / +0x1C never used by the game; sprites of 0x180 bytes at 0x4A0 + entry * 0x180. The retail frame
 // moves the cursor, draws the entry it names as selected and confirms it. The wrapper keeps its own row over more
 // entries and, before the retail frame runs, presets T+8 so that the retail step ends on the retail entry of that row,
-// or on a value that names none (the row is one of the two new entries, drawn with our own sprites).
+// or on a value that names none (the row is one of the new entries, drawn with our own sprites).
 //
-// Our block (guest heap, at T+0x18) holds the two sprites and the row, so save states carry it. It is released when the
+// Our block (guest heap, at T+0x18) holds our three sprites, page and row, so save states carry it. It is released when the
 // game releases the title.
 //
 // What a confirmed row does:
+//   Extras: switch pages here and consume the press, as for Cancel on that page.
 //   New Game, Config, records: retail. Load Game: the retail Continue (mode 2, the Load list).
 //   Continue: mode 2 with bit 0x4000: the wrapper starts the game's load of the autosave slot instead of the list, and
 //     then does what sub_00341500 does after a load from the list. A failed load opens the list.
@@ -88,16 +90,20 @@ namespace
     constexpr float kX = 320.0f, kLastY = 412.0f, kHiddenY = -200.0f;
 
     // Our block.
-    constexpr uint32_t kBlockMagic = 0x554E4D54u, kNone = 0x454E4F4Eu; // "TMNU"; "NONE": no menu of ours this time
+    constexpr uint32_t kOldMagic = 0x554E4D54u, kBlockMagic = 0x324E4D54u, kNone = 0x454E4F4Eu; // TMNU, TMN2, NONE
+    constexpr uint32_t kSpriteCount = title_labels::kPictureCount / 2u;
     constexpr uint32_t kBTitle = 4u, kBHandle = 8u, kBTex = 0xCu, kBRow = 0x10u, kBContinue = 0x14u, kBDrawn = 0x18u,
-                       kBChoice = 0x1Cu, kBRecords = 0x20u, kBSprites = 0x40u, kBlockSize = kBSprites + 2u * kSpriteSize;
+                       kBChoice = 0x1Cu, kBRecords = 0x20u, kBExtras = 0x24u, kBSprites = 0x40u,
+                       kBlockSize = kBSprites + kSpriteCount * kSpriteSize;
     enum Choice : uint32_t { kRetail = 0u, kContinueAutosave = 1u, kNewGamePlus = 2u };
 
     // The coroutine's frame.
     constexpr uint32_t kFrameMagic = 0x4F524F43u, kFrameSize = 0x80u;
     constexpr uint32_t kFKind = 4u, kFStep = 8u, kFRa = 0xCu, kFBlock = 0x10u, kFBuffer = 0x14u, kFHandle = 0x18u,
                        kFChoice = 0x1Cu, kFSource = 0x20u; // kFSource: the {data, size, 0, name} of the create call
-    enum Kind : uint32_t { kBuild = 1u, kDraw, kClean, kLoaded };
+    constexpr uint32_t kFSound = kFChoice; // draw only, survives a suspended sprite update
+    // Keep the first four values for states taken inside a guest call.
+    enum Kind : uint32_t { kOldBuild = 1u, kOldDraw, kOldClean, kLoaded, kBuild, kDraw, kClean, kReplace };
 
     bool g_enabled = true;                // in force (EE thread)
     std::atomic<bool> g_want{true};       // the panel's switch (sq-markers-070): taken at the start of a title screen
@@ -140,7 +146,7 @@ namespace
         return game != 0u && ((rdram[(game + kFlags + (flag >> 3)) & kRamMask] >> (flag & 7u)) & 1u) != 0u;
     }
 
-    // The pictures of the two new labels, made once per run.
+    // The pictures of our labels, made once per run.
     const std::vector<uint8_t> &labels()
     {
         static const std::vector<uint8_t> tim2 = [] {
@@ -151,7 +157,7 @@ namespace
                 built = title_labels::build(logo.data(), logo.size()), why = built.why;
             if (built.tim2.empty())
             {
-                std::fprintf(stderr, "[title-menu] New Game+ and Load Game use the port's own font: %s\n", why.c_str());
+                std::fprintf(stderr, "[title-menu] New Game+, Load Game and Extras use the port's own font: %s\n", why.c_str());
                 built = title_labels::buildPlain();
             }
             return built.tim2;
@@ -160,41 +166,45 @@ namespace
     }
 
     // --- the rows ---------------------------------------------------------------------------------------------------
-    enum class Entry { Continue, NewGame, NewGamePlus, LoadGame, Config, RecordA, RecordB };
+    enum class Entry { Continue, NewGame, NewGamePlus, LoadGame, Config, Extras, RecordA, RecordB };
+    constexpr Entry kOwn[kSpriteCount] = {Entry::NewGamePlus, Entry::LoadGame, Entry::Extras};
     struct Rows
     {
-        std::array<Entry, 7> at{};
+        std::array<Entry, 5> at{};
         uint32_t count = 0u;
+        bool extras = false;
     };
-    Rows rowsOf(bool hasContinue, bool records)
+    Rows rowsOf(bool hasContinue, bool records, bool extras)
     {
+        if (extras)
+            return {{Entry::NewGamePlus, Entry::RecordA, Entry::RecordB}, records ? 3u : 1u, true};
         Rows r;
-        const auto add = [&r](Entry e) { r.at[r.count++] = e; };
         if (hasContinue)
-            add(Entry::Continue);
-        add(Entry::NewGame);
-        add(Entry::NewGamePlus);
-        add(Entry::LoadGame);
-        add(Entry::Config);
-        if (records)
-        {
-            add(Entry::RecordA);
-            add(Entry::RecordB);
-        }
+            r.at[r.count++] = Entry::Continue;
+        r.at[r.count++] = Entry::NewGame;
+        r.at[r.count++] = Entry::LoadGame;
+        r.at[r.count++] = Entry::Config;
+        r.at[r.count++] = Entry::Extras;
         return r;
+    }
+    Rows currentRows(const uint8_t *rdram, uint32_t block)
+    {
+        return rowsOf(rd32(rdram, block + kBContinue) != 0u, rd32(rdram, block + kBRecords) != 0u,
+                      rd32(rdram, block + kBExtras) != 0u);
     }
     uint32_t rowOf(const Rows &r, Entry e)
     {
         for (uint32_t i = 0; i < r.count; ++i)
             if (r.at[i] == e)
                 return i;
-        return 0u;
+        return r.count;
     }
-    // The last row stays where the retail menu's last row is; more than 5 rows sit closer together.
-    float yOf(const Rows &r, uint32_t row)
+    float yOf(const Rows &r, Entry e)
     {
-        const float step = r.count <= 5u ? 28.0f : r.count == 6u ? 24.0f : 21.0f;
-        return kLastY - step * static_cast<float>(r.count - 1u - row);
+        const uint32_t row = rowOf(r, e);
+        if (row == r.count)
+            return kHiddenY;
+        return r.extras ? 328.0f + 28.0f * static_cast<float>(row) : kLastY - 28.0f * static_cast<float>(r.count - 1u - row);
     }
     int retailEntry(Entry e) // the retail entry drawn for a row; -1: ours
     {
@@ -210,12 +220,13 @@ namespace
     }
 
     uint32_t titleOf(const uint8_t *rdram) { return rd32(rdram, kTitlePtr); }
-    uint32_t blockOf(const uint8_t *rdram, uint32_t title)
+    uint32_t blockOf(const uint8_t *rdram, uint32_t title, uint32_t magic = kBlockMagic)
     {
         const uint32_t block = rd32(rdram, title + 0x18u);
-        if (block == 0u || (block & 3u) != 0u || block >= PS2_RAM_SIZE - kBlockSize)
+        const uint32_t bytes = magic == kOldMagic ? kBSprites + 2u * kSpriteSize : kBlockSize;
+        if (block == 0u || (block & 3u) != 0u || block > PS2_RAM_SIZE - bytes)
             return 0u;
-        return rd32(rdram, block) == kBlockMagic && rd32(rdram, block + kBTitle) == title ? block : 0u;
+        return rd32(rdram, block) == magic && rd32(rdram, block + kBTitle) == title ? block : 0u;
     }
     uint32_t spriteAt(uint32_t block, uint32_t k) { return block + kBSprites + k * kSpriteSize; }
     void place(uint8_t *rdram, uint32_t sprite, float y) // sub_00368080
@@ -229,13 +240,29 @@ namespace
         const float a = rdF(rdram, title + 0x14u);
         return a >= 255.0f ? 255u : a > 0.0f ? static_cast<uint32_t>(a) : 0u;
     }
-    // What our two sprites show: bit 0 / 1 = New Game+ / Load Game selected, the alpha above.
+    void layout(uint8_t *rdram, uint32_t title, uint32_t block, const Rows &rows)
+    {
+        for (Entry e : {Entry::NewGame, Entry::Continue, Entry::Config, Entry::RecordA, Entry::RecordB})
+        {
+            const auto index = static_cast<uint32_t>(retailEntry(e));
+            if (index < 3u || rd32(rdram, block + kBRecords) != 0u)
+                place(rdram, title + kRetailSprites + index * kSpriteSize, yOf(rows, e));
+        }
+        for (uint32_t k = 0; k < kSpriteCount; ++k)
+            place(rdram, spriteAt(block, k), yOf(rows, kOwn[k]));
+    }
+
+    // Low bits select pictures. Include the page even when no custom sprite is selected.
     uint32_t drawWanted(const uint8_t *rdram, uint32_t title, uint32_t block)
     {
-        const Rows rows = rowsOf(rd32(rdram, block + kBContinue) != 0u, rd32(rdram, block + kBRecords) != 0u);
+        const Rows rows = currentRows(rdram, block);
         const uint32_t row = rd32(rdram, block + kBRow);
         const Entry e = rows.at[row < rows.count ? row : 0u];
-        return (e == Entry::NewGamePlus ? 1u : 0u) | (e == Entry::LoadGame ? 2u : 0u) | alphaOf(rdram, title) << 8;
+        uint32_t wanted = (alphaOf(rdram, title) << 8) | (rows.extras ? 0x80u : 0u);
+        for (uint32_t k = 0; k < kSpriteCount; ++k)
+            if (e == kOwn[k])
+                wanted |= 1u << k;
+        return wanted;
     }
 
     // --- the coroutine ----------------------------------------------------------------------------------------------
@@ -285,6 +312,34 @@ namespace
             wr32(rdram, f + kFStep, kFail);
             return Next::Skip;
         };
+        // A pre-TMN2 build suspended in a guest call owns smaller allocations. Unwind it
+        // through the original failure steps, then retry with fresh sizes.
+        if (rd32(rdram, f + kFKind) == kOldBuild && step < kFail)
+        {
+            wr32(rdram, f + kFStep, kFail);
+            if (step == 1u)
+                wr32(rdram, f + kFBlock, v0);
+            if (step == 3u)
+                wr32(rdram, f + kFHandle, v0);
+            if (step == 2u || step == 3u)
+            {
+                const uint32_t buffer = step == 2u ? v0 : rd32(rdram, f + kFBuffer);
+                if (!buffer)
+                    return Next::Skip;
+                arg(ctx, 0, buffer);
+                target = kFree;
+                return Next::Call;
+            }
+            // The first constructor returned at 6, the second at 7. Unlink both if present.
+            if (step >= 7u && step <= 17u)
+            {
+                wr32(rdram, f + kFStep, 18u);
+                return callVirtual(rdram, ctx, spriteAt(block, 1u), 0xCu, target);
+            }
+            if (step == 6u || step == 18u)
+                return callVirtual(rdram, ctx, spriteAt(block, 0u), 0xCu, target);
+            return Next::Skip;
+        }
         switch (step)
         {
         case 0u:
@@ -333,40 +388,40 @@ namespace
         {
             const uint32_t count = v0 != 0u ? rd32(rdram, v0 + 8u) : 0u;         // sub_0011A760(object + 4, 0)
             const uint32_t tex = count != 0u ? rd32(rdram, rd32(rdram, v0 + 12u) + 4u) : 0u;
-            if (tex == 0u || rd32(rdram, tex + 4u) < 4u)
+            if (tex == 0u || rd32(rdram, tex + 4u) < title_labels::kPictureCount)
                 return fail("the label pictures were not taken");
             wr32(rdram, block + kBHandle, rd32(rdram, f + kFHandle));
             wr32(rdram, block + kBTex, tex);
-            arg(ctx, 0, spriteAt(block, 0u));
+            return Next::Skip;
+        }
+        default:
+            break;
+        }
+        constexpr uint32_t firstShow = 6u + kSpriteCount, finish = firstShow + 5u * kSpriteCount;
+        if (step >= 6u && step < firstShow)
+        {
+            arg(ctx, 0, spriteAt(block, step - 6u));
             target = kSpriteCtor;
             return Next::Call;
         }
-        case 6u:
+        if (step == firstShow)
         {
-            // The state of the menu, before the sprites are shown.
             const bool records = rd32(rdram, kRecordsShown) != 0u;
             const bool autosave = autosave_card::hasAutosave();
-            const Rows rows = rowsOf(autosave, records);
+            const Rows rows = rowsOf(autosave, records, false);
             wr32(rdram, block + kBTitle, title);
             wr32(rdram, block + kBContinue, autosave ? 1u : 0u);
             wr32(rdram, block + kBRecords, records ? 1u : 0u);
             wr32(rdram, block + kBRow,
                  rowOf(rows, autosave ? Entry::Continue : rd32(rdram, title + 8u) == 1u ? Entry::LoadGame : Entry::NewGame));
-            arg(ctx, 0, spriteAt(block, 1u));
-            target = kSpriteCtor;
-            return Next::Call;
+            layout(rdram, title, block, rows);
         }
-        default:
-            break;
-        }
-        // 7..16: each sprite: place + layer, picture, alpha, update, attach.
-        if (step >= 7u && step < 17u)
+        // Each sprite: layer, picture, alpha, update, attach.
+        if (step >= firstShow && step < finish)
         {
-            const uint32_t k = (step - 7u) / 5u, n = (step - 7u) % 5u, sprite = spriteAt(block, k);
+            const uint32_t k = (step - firstShow) / 5u, n = (step - firstShow) % 5u, sprite = spriteAt(block, k);
             if (n == 0u)
             {
-                const Rows rows = rowsOf(rd32(rdram, block + kBContinue) != 0u, rd32(rdram, block + kBRecords) != 0u);
-                place(rdram, sprite, yOf(rows, rowOf(rows, k == 0u ? Entry::NewGamePlus : Entry::LoadGame)));
                 arg(ctx, 0, sprite);
                 arg(ctx, 1, 0u);
                 target = kSpriteLayer;
@@ -376,22 +431,16 @@ namespace
                 return callVirtual(rdram, ctx, sprite, 0x18u, target);
             return spriteShow(rdram, ctx, block, k, n - 1u, drawWanted(rdram, title, block), target);
         }
-        if (step == 17u)
+        if (step == finish)
         {
-            // The retail entries move to their rows (the retail frame updates them every time).
-            const bool hasContinue = rd32(rdram, block + kBContinue) != 0u;
-            const Rows rows = rowsOf(hasContinue, rd32(rdram, block + kBRecords) != 0u);
-            for (uint32_t i = 0; i < rows.count; ++i)
-                if (const int entry = retailEntry(rows.at[i]); entry >= 0)
-                    place(rdram, title + kRetailSprites + static_cast<uint32_t>(entry) * kSpriteSize, yOf(rows, i));
-            if (!hasContinue)
-                place(rdram, title + kRetailSprites + kSpriteSize, kHiddenY);
+            const Rows rows = currentRows(rdram, block);
             const int shown = retailEntry(rows.at[rd32(rdram, block + kBRow)]);
             wr32(rdram, title + 8u, shown >= 0 ? static_cast<uint32_t>(shown) : 7u);
             wr32(rdram, block + kBDrawn, drawWanted(rdram, title, block));
             wr32(rdram, block, kBlockMagic);
             wr32(rdram, title + 0x18u, block);
-            std::fprintf(stderr, "[title-menu] %u entries%s\n", rows.count, hasContinue ? " (Continue: the autosave)" : "");
+            std::fprintf(stderr, "[title-menu] %u entries%s\n", rows.count,
+                         rd32(rdram, block + kBContinue) ? " (Continue: the autosave)" : "");
             return Next::End;
         }
         if (step == kFail)
@@ -419,30 +468,42 @@ namespace
     Next drawStep(uint8_t *rdram, R5900Context *ctx, uint32_t f, uint32_t step, uint32_t &target)
     {
         const uint32_t block = rd32(rdram, f + kFBlock), wanted = rd32(rdram, block + kBDrawn);
-        return step < 6u ? spriteShow(rdram, ctx, block, step / 3u, step % 3u, wanted, target) : Next::End;
+        const uint32_t calls = 3u * (rd32(rdram, f + kFKind) == kOldDraw ? 2u : kSpriteCount);
+        if (step < calls)
+            return spriteShow(rdram, ctx, block, step / 3u, step % 3u, wanted, target);
+        const uint32_t sound = rd32(rdram, f + kFSound);
+        if (step == calls && sound != 0u)
+        {
+            arg(ctx, 0, extras_menu::page::kPage);
+            arg(ctx, 1, sound);
+            target = extras_menu::page::kSound;
+            return Next::Call;
+        }
+        return Next::End;
     }
 
     Next cleanStep(uint8_t *rdram, R5900Context *ctx, uint32_t f, uint32_t step, uint32_t &target)
     {
-        const uint32_t block = rd32(rdram, f + kFBlock);
-        switch (step)
-        {
-        case 0u:
-        case 1u:
+        const uint32_t block = rd32(rdram, f + kFBlock), kind = rd32(rdram, f + kFKind);
+        const uint32_t count = kind == kClean ? kSpriteCount : 2u;
+        if (step < count)
             return callVirtual(rdram, ctx, spriteAt(block, step), 0xCu, target);
-        case 2u:
+        if (step == count)
+        {
             arg(ctx, 0, kResources);
             arg(ctx, 1, rd32(rdram, block + kBHandle));
             target = kRelease;
             return Next::Call;
-        case 3u:
+        }
+        if (step == count + 1u)
+        {
             wr32(rdram, block, 0u);
             arg(ctx, 0, block);
             target = kFree;
             return Next::Call;
-        default:
-            break;
         }
+        if (kind == kReplace)
+            return Next::End;
         // The retail confirm has set the mode by now; the two new entries go another way from here.
         const uint32_t game = rd32(rdram, kGamePtr), choice = rd32(rdram, f + kFChoice);
         const uint16_t mode = rd16(rdram, game + kMode) & kModeMask;
@@ -480,6 +541,8 @@ namespace
         return Next::End;
     }
 
+    void start(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, Kind kind, uint32_t block, uint32_t choice = kRetail);
+
     void runFrame(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t f = GPR_U32(ctx, 29);
@@ -492,8 +555,12 @@ namespace
             Next next = Next::End;
             switch (kind)
             {
+            case kOldBuild:
             case kBuild: next = buildStep(rdram, ctx, f, step, target); break;
+            case kOldDraw:
             case kDraw: next = drawStep(rdram, ctx, f, step, target); break;
+            case kReplace:
+            case kOldClean:
             case kClean: next = cleanStep(rdram, ctx, f, step, target); break;
             case kLoaded: next = loadedStep(rdram, ctx, step, target); break;
             default: break;
@@ -512,11 +579,18 @@ namespace
         SET_GPR_U32(ctx, 29, f + kFrameSize);
         switch (kind) // what the wrapped function was going to do
         {
+        case kOldBuild:
+        case kReplace:
+            wr32(rdram, titleOf(rdram) + 0x1Cu, 0u);
+            start(rdram, ctx, runtime, kBuild, 0u);
+            return;
+        case kOldDraw:
         case kBuild:
         case kDraw:
             ctx->pc = kTick;
             sub_002B1CA0_0x2b1ca0(rdram, ctx, runtime);
             return;
+        case kOldClean:
         case kClean:
             ctx->pc = kCleanup;
             sub_002B2A10_0x2b2a10(rdram, ctx, runtime);
@@ -527,7 +601,7 @@ namespace
         }
     }
 
-    void start(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, Kind kind, uint32_t block, uint32_t choice = kRetail)
+    void start(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, Kind kind, uint32_t block, uint32_t choice)
     {
         const uint32_t f = GPR_U32(ctx, 29) - kFrameSize;
         std::memset(rdram + (f & kRamMask), 0, kFrameSize);
@@ -554,10 +628,9 @@ namespace
     // --- the wrappers -----------------------------------------------------------------------------------------------
     // Moves our row by the pad, as the retail frame will (it only moves once the menu is revealed), and presets the retail
     // cursor so that its own step ends where the row wants it.
-    void steer(uint8_t *rdram, uint32_t title, uint32_t block)
+    uint32_t steer(uint8_t *rdram, uint32_t title, uint32_t block)
     {
-        const bool records = rd32(rdram, block + kBRecords) != 0u;
-        const Rows rows = rowsOf(rd32(rdram, block + kBContinue) != 0u, records);
+        const Rows rows = currentRows(rdram, block);
         const uint32_t pad = rd32(rdram, kPadPtr);
         uint32_t repeat = rd32(rdram, pad + 0x48u);
         const uint32_t trigger = rd32(rdram, pad + 0x40u);
@@ -575,7 +648,24 @@ namespace
         const Entry entry = rows.at[row];
         int cursor = retailEntry(entry);
         wr32(rdram, block + kBChoice, kRetail);
-        if ((trigger & kConfirm) != 0u && (rdF(rdram, title + 0x14u) > 64.0f || up || down))
+        const bool confirm = (trigger & kConfirm) != 0u && (rdF(rdram, title + 0x14u) > 64.0f || up || down);
+        const bool goBack = rows.extras && (trigger & kCancel) != 0u;
+        if (goBack || (entry == Entry::Extras && (trigger & kConfirm) != 0u))
+        {
+            // Consume Start too, including simultaneous cancel + accept. Neither page
+            // transition selects a retail row. Suppress a second move on the new page.
+            wr32(rdram, pad + 0x40u, trigger & ~(kConfirm | kCancel));
+            wr32(rdram, pad + 0x48u, repeat & ~(kConfirm | kCancel | kUp | kDown));
+            wr32(rdram, title + 8u, 7u);
+            if (!goBack && !confirm)
+                return 0u;
+            wr32(rdram, block + kBExtras, goBack ? 0u : 1u);
+            const Rows next = currentRows(rdram, block);
+            wr32(rdram, block + kBRow, goBack ? rowOf(next, Entry::Extras) : 0u);
+            layout(rdram, title, block, next);
+            return goBack ? extras_menu::page::kSoundCancel : extras_menu::page::kSoundOk;
+        }
+        if (confirm)
         {
             if (entry == Entry::Continue)
                 wr32(rdram, block + kBChoice, kContinueAutosave);
@@ -592,6 +682,7 @@ namespace
         else if (moves)
             preset = up ? 8 : -9;
         wr32(rdram, title + 8u, static_cast<uint32_t>(preset));
+        return 0u;
     }
 
     void tickHandler(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -612,13 +703,19 @@ namespace
         {
             if (const uint32_t block = blockOf(rdram, title))
             {
-                steer(rdram, title, block);
+                const uint32_t sound = steer(rdram, title, block);
                 if (const uint32_t wanted = drawWanted(rdram, title, block); wanted != rd32(rdram, block + kBDrawn))
                 {
                     wr32(rdram, block + kBDrawn, wanted);
-                    start(rdram, ctx, runtime, kDraw, block);
+                    start(rdram, ctx, runtime, kDraw, block, sound);
                     return;
                 }
+            }
+            else if (const uint32_t old = blockOf(rdram, title, kOldMagic))
+            {
+                wr32(rdram, title + 0x18u, 0u);
+                start(rdram, ctx, runtime, kReplace, old);
+                return;
             }
             else if (g_enabled && rd32(rdram, title + 0x1Cu) != kNone)
             {
@@ -635,7 +732,8 @@ namespace
         {
             g_tickTitle = 0u; // the title ends: the next one (even at the same address) takes the panel's switch
             std::fprintf(stderr, "[title-menu] title closed\n");
-            const uint32_t block = blockOf(rdram, title);
+            const uint32_t old = blockOf(rdram, title, kOldMagic);
+            const uint32_t block = old ? old : blockOf(rdram, title);
             if (block != 0u || rd32(rdram, title + 0x1Cu) == kNone)
             {
                 wr32(rdram, title + 0x18u, 0u);
@@ -643,7 +741,7 @@ namespace
             }
             if (block != 0u)
             {
-                start(rdram, ctx, runtime, kClean, block, rd32(rdram, block + kBChoice));
+                start(rdram, ctx, runtime, old ? kOldClean : kClean, block, rd32(rdram, block + kBChoice));
                 return;
             }
         }

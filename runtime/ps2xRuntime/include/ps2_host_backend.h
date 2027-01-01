@@ -69,6 +69,7 @@ struct HostWindowConfig
     bool resizable = false;
     bool alwaysRun = false; // keeps running while minimized or unfocused
     bool vsync = false;
+    bool startBorderless = false; // SDL can create the first drawable at desktop size
     bool bare = false; // the window alone, no flags and no exit-key change (PS Vita)
 };
 

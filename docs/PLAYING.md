@@ -29,7 +29,7 @@ Choose a disc image of the Japanese release (SLPS-25586) in the launcher: it sta
 texts and voices are those of your disc. Both discs can share one game folder:
 
 - Saves are separate (`savedata/SLPS-25586/`); a save from one disc does not load on the other.
-- 12 of the built-in cheats work, and so do the multipliers and "No encounters". Your own `.pnach` files must be made for this disc (AA5EC3A3).
+- 12 of the built-in cheats work, and so do the multipliers. Your own `.pnach` files must be made for this disc (AA5EC3A3).
 
 ## Linux (experimental)
 
@@ -54,8 +54,8 @@ It needs an x86-64 Linux with glibc 2.35 or newer, a Vulkan driver and these pac
 The game window is an X11 window; on Wayland it runs through XWayland. The renderer is Native (Vulkan); Renderer
 `pcsx2` and AI texture upscaling are Windows-only (xBRZ and Hybrid work). There is no built-in updater: download the
 new archive and copy `toa.ini`, `savedata/` and, once you have it, `achievements.json` into the new folder.
-So far Linux has been tested only in software rendering, not yet on Linux graphics cards or with sound: please
-report what you find.
+Players have it running on the Steam Deck with sound. Our own tests use software rendering only, so please report
+what you find.
 
 ## macOS
 
@@ -78,13 +78,15 @@ toa.ini, by hand.
 |---|---|---|
 | `[Game] SkipIntro` | Game > Skip intro | `0` (default); `1` skips the publisher logos, and the opening movie when a save exists |
 | `[Input] FastForwardMode` | Controls > Fast-forward | `hold` (default): fast while the key is down; `toggle`: press once for fast, again for normal speed |
-| `[Input] FastForwardKey`, `FastForwardPad` | Controls > Fast-forward | a key (`Backspace` by default, `None` for no key) and one gamepad button, such as `SDL-0/Guide` (none by default) |
+| `[Input] FastForwardKey`, `FastForwardPad` | Controls > Fast-forward | a key (`Backspace` by default, `None` for no key) and one gamepad button, such as `SDL-0/Guide`, or two pressed together (none by default) |
 | `[Game] StickZone` | Controls > Stick dead zone | `original` (default); `small`: characters react to a lighter push of the left stick |
+| `[Input] MouseCamera` | Controls > Mouse camera on the world map | `0` (default), `1` |
+| `[Input] MouseSpeed` | Controls > Mouse speed | `5` to `100`, default `50` |
 | `[Input] ButtonIcons` | Game > Button icons | `playstation` (default), `auto` (follows the device pressed last), `xbox`, `keyboard` (the bound keys) |
 | `[Audio] Interp`, `[Audio] AdxResample` | none | HD (default): `sinc16` and `sinc`; Original: `gauss` and `off`, the console's own sound sample for sample |
 | `[Audio] MusicVolume`, `EffectsVolume`, `VoiceVolume`, `MovieVolume` | Sound > Music, Sound effects, Voices, Movies | `0` to `100` in steps of 5; `100` (default) is the game's own level, `0` turns that sound off. Mute still turns all sound off. Takes effect the next time the game starts; the sliders in the F1 panel work at once |
 | `[Display] Renderer` | Graphics > Renderer | `native-vk` (default): the port's own Vulkan renderer, which also draws the in-between frames above 60 fps; `pcsx2`: PCSX2's GS renderer. Without a usable Vulkan device the game starts with PCSX2's GS |
-| `[Display] Widescreen` | Screen > Widescreen | `off` (default), `16:9`, `21:9` (2560x1080), `43:18` (3440x1440), `32:9`: shows more of the world to the sides, menus keep their size (experimental). It sets the picture's shape, so Aspect ratio waits while it is on |
+| `[Display] Widescreen` | Screen > Widescreen | `off` (default), `16:10` (Steam Deck), `16:9`, `21:9` (2560x1080), `43:18` (3440x1440), `32:9`: shows more of the world to the sides, menus keep their size (experimental). It sets the picture's shape, so Aspect ratio waits while it is on |
 | `[Game] Field60` | Screen > 60 FPS in towns and dungeons | `1` (default): towns, dungeons and the world map run at 60 frames a second, and a place that is too heavy for your PC goes back to 30; `0`: 30, as on the PS2 |
 | `[Game] BattleSubs` | Game > Battle subtitles | `1` (default): Mystic Artes and what is said after a won battle; `2`: all battle voices that have a text; `0`: none |
 | `[Game] L2Switch` | Game > Quick character switch | `0` (default): off; `1`: L2 + left or right for the previous or next character; `2`: L2 + up, right, down or left for the first to the fourth. You need the Moon Selector |

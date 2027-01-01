@@ -516,6 +516,8 @@ namespace toa::render
             files.assign(std::begin(kTitleFiles), std::end(kTitleFiles));
         if (worldOn || (titleOn && mapCornerOn())) // the land of its small map comes with the title's
             files.push_back(kWorldMapCvm);
+        if (titleOn && portraitsOn()) // the World Map page's come last: large, and seen late
+            files.insert(files.end(), std::begin(kPlaceFiles), std::end(kPlaceFiles));
         return files;
     }
 

@@ -85,7 +85,6 @@ void install(PS2Runtime &runtime, const Section *section, const fs::path &dataDi
     if (!section)
         return;
     g_anyOn = installMultipliers(runtime, *section); // not patches: on their own, also with both lists empty
-    g_anyOn = installNoEncounters(runtime, *section) || g_anyOn;
     const auto value = [section](const char *key)
     {
         const auto it = section->find(key);

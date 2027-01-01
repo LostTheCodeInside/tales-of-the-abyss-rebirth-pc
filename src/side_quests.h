@@ -8,6 +8,9 @@
 // toa.ini [Game] SideQuestMarkers = off | missable (default) | all; PS2X_SIDEQUEST_MARKERS wins. The Port panel (F1) has
 // the switch on its "Side quests" tab. Off: nothing here runs.
 // Main thread only (the Port panel's tick), except install().
+#include "area_goals.h"
+
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -83,6 +86,17 @@ namespace toa::side_quests
         bool lastChance = false;
     };
     uint32_t openPlaces(std::vector<Place> &out, uint32_t seen);
+
+    // How far the game is, and the parts of the quests list() shows that are open, for the marks on the small map
+    // (area_goals.h). In every mode (off: no parts); reads the flags live, main thread. False: no game loaded.
+    struct Steps
+    {
+        uint32_t progress = 0u;
+        std::array<uint8_t, 0x201> flags{}; // the story flags, then a bit for each character in the party (area_goals::kParty)
+        std::vector<area_goals::Part> parts;
+        bool operator==(const Steps &) const = default;
+    };
+    [[nodiscard]] bool steps(Steps &out);
 
     // Where the story goes next, for the star on the world map: a row of the game's place tables (towns 0..20, dungeons
     // 100 + row), also when the place was not found yet. In every mode; reads the progress counter live, so on the game

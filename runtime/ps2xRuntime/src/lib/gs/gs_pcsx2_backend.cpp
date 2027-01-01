@@ -115,7 +115,7 @@ namespace
 
     const Pcsx2GsApi *g_api = nullptr;
     void(PS2X_PCSX2GS_CALL *g_setAspect)(uint32_t) = nullptr; // pcsx2gs_set_aspect, when the library has it
-    void(PS2X_PCSX2GS_CALL *g_setCustomAspect)(float) = nullptr; // pcsx2gs_set_custom_aspect (wider than 16:9), when the library has it
+    void(PS2X_PCSX2GS_CALL *g_setCustomAspect)(float) = nullptr; // pcsx2gs_set_custom_aspect (ratios other than 4:3 and 16:9), when the library has it
     // pcsx2gs_set_crop / pcsx2gs_draws (a movie without the black bars in its frames), when the library has them
     void(PS2X_PCSX2GS_CALL *g_setCrop)(uint32_t, uint32_t) = nullptr;
     uint64_t(PS2X_PCSX2GS_CALL *g_draws)() = nullptr;

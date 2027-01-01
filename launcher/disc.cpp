@@ -581,10 +581,10 @@ namespace toa
         }
 
         // After an extraction (every digest checked) or a content check that matched: never on its own.
-        void writeStamp(const fs::path &image, const fs::path &outDir, const std::string &elfSha1)
+        void writeStamp(const fs::path &image, const fs::path &outDir, const std::string &elfSha1, const char *bootElf)
         {
             const FileInfo iso = fileInfo(image);
-            const FileInfo elf = fileInfo(outDir / kBootElf);
+            const FileInfo elf = fileInfo(outDir / bootElf);
             if (!iso.exists || !elf.exists || iso.modifiedMs < 0 || elf.modifiedMs < 0)
                 return;
             const std::string text = "iso=" + pathKey(image) + "\niso_size=" + std::to_string(iso.size) +
@@ -611,7 +611,7 @@ namespace toa
         }
 
         // The SHA-1 of the image's own SLUS_213.86 (root folder).
-        bool imageElfSha1(const fs::path &image, std::string &hex)
+        bool imageElfSha1(const fs::path &image, const char *bootElf, std::string &hex)
         {
             const Image disc(image);
             if (!disc.open())
@@ -621,7 +621,7 @@ namespace toa
             std::string error;
             if (!readVolume(disc, 0, imageSize, root, error))
                 return false;
-            const auto it = root.find(kBootElf);
+            const auto it = root.find(bootElf);
             if (it == root.end())
                 return false;
             const uint64_t start = it->second.base + uint64_t{it->second.sector} * kSector;
@@ -635,16 +635,20 @@ namespace toa
         }
     }
 
-    DiscFolderState discFolderState(const fs::path &image, const fs::path &outDir, const char **why)
+    DiscFolderState discFolderState(const fs::path &image, const fs::path &outDir, const char **why,
+                                    std::span<const DiscFile> files)
     {
         const char *unused = nullptr;
         const char *&reason = why ? *why : unused;
         reason = "unreadable";
+        if (files.empty())
+            return DiscFolderState::Unknown;
+        const char *bootElf = files.back().name;
         const FileInfo iso = fileInfo(image);
-        const FileInfo elf = fileInfo(outDir / kBootElf);
+        const FileInfo elf = fileInfo(outDir / bootElf);
         if (!iso.exists || iso.directory || !elf.exists || elf.directory)
             return DiscFolderState::Unknown;
-        for (const DiscFile &file : kRetailFiles) // a folder short of a file (an interrupted swap) is redone
+        for (const DiscFile &file : files) // a folder short of a file (an interrupted swap) is redone
             if (!fileInfo(outDir / file.name).exists)
             {
                 reason = "a file is missing";
@@ -675,16 +679,16 @@ namespace toa
         }
         std::string fromImage, inFolder;
         DiscFolderState state = DiscFolderState::Unknown;
-        if (imageElfSha1(image, fromImage) && fileSha1(outDir / kBootElf, inFolder))
+        if (imageElfSha1(image, bootElf, fromImage) && fileSha1(outDir / bootElf, inFolder))
         {
             // Same ELF and a known one: the folder fits this image (the other 10 files have one digest on every image
             // accepted). Anything else is extracted again, where every digest is checked.
-            state = fromImage == inFolder && discDigestKnown(kRetailFiles[std::size(kRetailFiles) - 1u], inFolder)
+            state = fromImage == inFolder && discDigestKnown(files.back(), inFolder)
                         ? DiscFolderState::Current
                         : DiscFolderState::Stale;
             reason = state == DiscFolderState::Current ? "content check, stamp written" : "another image's ELF";
             if (state == DiscFolderState::Current)
-                writeStamp(image, outDir, inFolder);
+                writeStamp(image, outDir, inFolder, bootElf);
         }
         std::lock_guard<std::mutex> lock(memoMutex);
         memoKey = state == DiscFolderState::Current ? std::string() : memo;
@@ -711,7 +715,13 @@ namespace toa
                                    ExtractProgress progress, void *context, bool replace)
     {
         ExtractResult result;
-        if (!replace && fileInfo(outDir / kBootElf).exists)
+        if (!files || count == 0)
+        {
+            result.error = "The list of disc files is empty.";
+            return result;
+        }
+        const char *bootElf = files[count - 1].name;
+        if (!replace && fileInfo(outDir / bootElf).exists)
         {
             result.ok = result.alreadyThere = true;
             return result;
@@ -826,7 +836,7 @@ namespace toa
                 what = std::string(file.name) + " cannot be written: " + systemMessage(lastSystemError()) + ".";
             }
             const std::string digest = ok ? sha.hex() : std::string();
-            if (ok && std::strcmp(file.name, kBootElf) == 0)
+            if (ok && std::strcmp(file.name, bootElf) == 0)
                 elfSha1 = digest;
             if (ok && !discDigestKnown(file, digest))
             {
@@ -886,7 +896,7 @@ namespace toa
             if (parked[i])
                 deleteFile(outDir / (std::string(files[i].name) + ".old"));
         if (!elfSha1.empty())
-            writeStamp(image, outDir, elfSha1);
+            writeStamp(image, outDir, elfSha1, bootElf);
         result.ok = true;
         return result;
     }

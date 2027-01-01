@@ -26,7 +26,7 @@
 #include "page_watch.h"
 #include "prebake.h"
 #include "release.h"
-#include "quiver.h"
+#include "managed_play.h"
 #include "save_import.h"
 #include "saves.h"
 #include "texpack.h"
@@ -106,9 +106,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "TOA_AUTOSAVE_ICON", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "TOA_AUTO_TEXT", "TOA_AUTOSAVE_ICON", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD",
+                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD", "PS2X_MOUSE_CAMERA", "PS2X_MOUSE_SPEED",
                                           "PS2X_BUTTON_ICONS", "PS2X_NATIVE_ANISOTROPY",
                                           "PS2X_NATIVE_HD_TEXT", "PS2X_NATIVE_TEX_FILTER",
                                           "PS2X_NATIVE_TEX_UPSCALE", "PS2X_NATIVE_HD_ICONS", "PS2X_PCSX2_TEXTURES",
@@ -162,6 +162,8 @@ namespace
         std::vector<HICON> discIconHandles;           // the icons made from them, destroyed when they are replaced
         fs::path exeDir;
         bool playOnly = false;
+        bool managedPlay = false;
+        int playStatus = 0;
         bool uiStarted = false;
         pagewatch::Watch watch;
         unsigned browserRun = 0;       // counts the browsers; what an older one still reports is dropped
@@ -744,8 +746,9 @@ namespace
 
         Value init = Value::object();
         init.set("version", kVersion).set("webview", narrow(version.get()));
-        init.set("updated", g.updated).set("installing", g.installing.load()).set("updatesReady", update::configured());
-        if (g.quiver)
+        if (!recomp::managed())
+            init.set("updated", g.updated).set("installing", g.installing.load()).set("updatesReady", update::configured());
+        if (g.quiver && !recomp::managed())
             init.set("updatesBy", std::string("quiver"));
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
@@ -1196,6 +1199,13 @@ namespace
         g.lastRun = run;
         if (!g.uiStarted)
         {
+            if (g.managedPlay && code != 0)
+            {
+                MessageBoxW(nullptr, widen(describeExit(code) + "\nSee logs/last_run.log.").c_str(), kTitle, MB_OK | MB_ICONERROR);
+                g.playStatus = 1;
+                DestroyWindow(g.window);
+                return;
+            }
             // --play: quiet when the game ended normally, the window with the report when it did not.
             if (code == 0 || g.game.stoppedByUser)
             {
@@ -2600,9 +2610,9 @@ namespace
     // The latest release on GitHub: {tag, version, newer, notes, current}; an error names why it couldn't be asked.
     void cmdUpdateCheck(double id, const Value &)
     {
-        if (g.quiver)
+        if (g.quiver || recomp::managed())
         {
-            fail(id, "Updates are managed by Quiver.");
+            fail(id, g.quiver ? "Updates are managed by Quiver." : "RecompLauncher manages updates.");
             return;
         }
         if (!update::configured())
@@ -2634,9 +2644,9 @@ namespace
     void cmdUpdateInstall(double id, const Value &args)
     {
         const std::string tag = args["tag"].string();
-        if (g.quiver)
+        if (g.quiver || recomp::managed())
         {
-            fail(id, "Updates are managed by Quiver.");
+            fail(id, g.quiver ? "Updates are managed by Quiver." : "RecompLauncher manages updates.");
             return;
         }
         if (!update::validTag(tag) || !update::newer(tag, kVersion))
@@ -2712,6 +2722,11 @@ namespace
     // The new launcher, with --updated (it removes what the install left behind); this one closes.
     void cmdUpdateRestart(double id, const Value &)
     {
+        if (recomp::managed())
+        {
+            fail(id, "RecompLauncher manages updates.");
+            return;
+        }
         if (g.installing)
         {
             fail(id, "The update is still being installed.");
@@ -3519,6 +3534,8 @@ namespace
         case WM_COPYDATA:
         {
             const auto *data = reinterpret_cast<const COPYDATASTRUCT *>(lParam);
+            if (g.managedPlay)
+                return FALSE;
             if (data->dwData != kCopyShow && data->dwData != kCopyPlay)
                 break;
             if (data->dwData == kCopyPlay && !gameRunning())
@@ -3654,13 +3671,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
             g.playOnly = true;
         else if (wcscmp(argv[i], L"--updated") == 0)
             g.updated = true;
+    g.managedPlay = recomp::managed() && g.playOnly;
+    fs::path image;
+    if (g.managedPlay && argc >= 3 && wcscmp(argv[1], L"--play") == 0)
+        image = fs::path(argv[2]).make_preferred();
     LocalFree(argv);
 
     // One launcher at a time (two would write toa.ini and the saves together): a second start hands over.
     HANDLE single = CreateMutexW(nullptr, FALSE, L"Local\\ToaLauncher.SLUS-21386");
     g.single = single;
+    if (!single && recomp::managed())
+    {
+        MessageBoxW(nullptr, L"Cannot lock the game folder. Close other copies and try again.", kTitle, MB_OK | MB_ICONERROR);
+        return 1;
+    }
     if (single && GetLastError() == ERROR_ALREADY_EXISTS)
     {
+        // A running launcher has a different environment (in particular RL_SESSION).
+        if (recomp::managed())
+        {
+            MessageBoxW(nullptr, L"Close the other launcher first.", kTitle, MB_OK | MB_ICONERROR);
+            return 1;
+        }
         if (HWND other = FindWindowW(kWindowClass, nullptr))
         {
             COPYDATASTRUCT data{g.playOnly ? kCopyPlay : kCopyShow, 0, nullptr};
@@ -3672,12 +3704,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     }
 
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)))
+    {
+        if (g.managedPlay)
+            MessageBoxW(nullptr, L"Windows could not start the launcher.", kTitle, MB_OK | MB_ICONERROR);
         return 1;
+    }
     g.instance = instance;
     g.exeDir = exeDirectory();
     g.quiver = toa::quiver::manages(g.exeDir);
-    startUpdateCleanup();
-    startTexImportRecover();
+    if (!recomp::managed())
+        startUpdateCleanup();
+    if (g.managedPlay)
+    {
+        std::string problem = recomp::prepare(g.exeDir, image, g_release, [] { return otherGameProcess() != 0; });
+        std::string note;
+        if (problem.empty() && !texpack::recover(texRootDir(), note))
+            problem = "Could not finish restoring the texture pack. " + note;
+        if (!problem.empty())
+        {
+            MessageBoxW(nullptr, widen(problem).c_str(), kTitle, MB_OK | MB_ICONERROR);
+            return 1;
+        }
+    }
+    else
+        startTexImportRecover();
     if (const wchar_t *capture = _wgetenv(L"TOA_LAUNCHER_CAPTURE"); capture && *capture)
         g.capturePath = capture;
     const config::Loaded ini = config::load(iniPath());
@@ -3704,7 +3754,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     g.window = CreateWindowExW(0, kWindowClass, kTitle, WS_OVERLAPPEDWINDOW, rect.left, rect.top, rect.right - rect.left,
                                rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
     if (!g.window)
+    {
+        if (g.managedPlay)
+            MessageBoxW(nullptr, L"Windows could not start the launcher.", kTitle, MB_OK | MB_ICONERROR);
         return 1;
+    }
     g.discIcons = discIconJob.get(); // Mieu from the player's disc, else the exe's own icon
     setWindowIcons(g.window);
     applyTheme();
@@ -3714,6 +3768,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
         std::string error;
         if (!startGame(false, {}, error))
         {
+            if (g.managedPlay)
+            {
+                MessageBoxW(nullptr, widen(error).c_str(), kTitle, MB_OK | MB_ICONERROR);
+                return 1;
+            }
             g.lastRun = Value::object().set("failed", true).set("message", error).set("code", -1).set("seconds", 0);
             ShowWindow(g.window, show);
             startUi();
@@ -3734,5 +3793,5 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show)
     CoUninitialize();
     if (g.single)
         CloseHandle(g.single);
-    return 0;
+    return g.playStatus;
 }

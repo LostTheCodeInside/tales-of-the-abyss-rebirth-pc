@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <utility>
 #if !defined(_WIN32) && !defined(PLATFORM_VITA)
 #include <signal.h>
 #include <unistd.h>
@@ -21,6 +22,7 @@ namespace
     // Written only by hostBackendSelect and hostWindowOpen, on the main thread before any other thread starts.
     const HostBackendOps *g_host = &kHostRaylib;
     HostCursorRule g_cursor;   // main thread
+    bool g_cursorKept = false; // main thread; a window of ours took the mouse at the last tick
     bool g_cursorKeep = false; // main thread; hostCursorKeep since the last tick
     [[maybe_unused]] bool g_sdl3Picked = false; // SDL3 chosen; hostWindowOpen still falls back if SDL fails
 
@@ -198,8 +200,8 @@ void hostCursorTick(bool keepVisible)
         return;
     HostCursorFacts facts = g_host->cursorFacts();
     facts.focused = g_host->windowFocused();
-    facts.keep = keepVisible || g_cursorKeep;
-    g_cursorKeep = false;
+    g_cursorKept = std::exchange(g_cursorKeep, false);
+    facts.keep = keepVisible || g_cursorKept;
     const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                    std::chrono::steady_clock::now().time_since_epoch())
                                                    .count());
@@ -216,6 +218,7 @@ void hostCursorRelease()
 }
 
 void hostCursorKeep() { g_cursorKeep = true; }
+bool hostCursorKept() { return g_cursorKept; }
 bool hostCursorHidden() { return g_cursor.hidden(); }
 
 void hostLegacyUploadFrame(HostLegacyTexture &tex, const uint8_t *rgba, uint32_t width, uint32_t height)

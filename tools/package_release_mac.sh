@@ -3,7 +3,7 @@
 #   Tales of the Abyss.app   the launcher (launcher-ui inside)       toa and toa_jp      USA and Japan
 #   libSDL3.0.dylib          SDL3, found by toa through @rpath       libMoltenVK.dylib   Vulkan on Metal (toa loads it first)
 #   LICENSE  licenses/  CHANGELOG.md  PLAYING.md  README.txt
-#   recomplauncher.json      tells launchers that install from GitHub releases (Quiver) to start the app
+#   recomplauncher.json   setup, launch, settings and cloud saves
 # The game keeps toa.ini, memcards and the disc files next to toa, so toa and its libraries stay beside the app, not in it.
 # Every Mach-O is arm64, links nothing from Homebrew, and gets an ad-hoc signature (inner files first, then the app);
 # a Developer ID signature and notarization are a separate step. No disc data, no models (no AI upscaling on macOS).
@@ -95,7 +95,7 @@ for l in licenses/*; do
     cp "$l" "$stage/licenses/"
 done
 cp LICENSE "$stage/LICENSE"
-cp recomplauncher.json "$stage/recomplauncher.json"
+python3 tools/check_recomplauncher.py --package macos > "$stage/recomplauncher.json"
 cp "$mvklic" "$stage/licenses/MoltenVK-APACHE-2.0.txt"
 cp "$docs/CHANGELOG.md" "$docs/PLAYING.md" "$stage/"
 cp "$docs/CHANGELOG.md" "$stage/Tales of the Abyss.app/Contents/Resources/launcher-ui/CHANGELOG.md"

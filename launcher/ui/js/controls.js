@@ -3,9 +3,9 @@
 import { state, readIni, setSetting } from './app.js';
 import { call } from './bridge.js';
 import { h, icon, clear, snackbar, dialog, paragraphs } from './ui.js';
-import { row as settingRow, overrideNote } from './settings.js';
+import { row as settingRow, toggle, sliderRow, overrideNote } from './settings.js';
 import {
-  ACTIONS, RESERVED, keyFromCode, keyLabel, padElements, firstPad, padFamily, padLabel, parseBinding, formatBinding, bindingOwner,
+  ACTIONS, RESERVED, fastPadName, keyFromCode, mouseFromEvent, keyLabel, padElements, firstPad, padFamily, padLabel, parseBinding, formatBinding, bindingOwner,
 } from './input.js';
 
 // These go through saveSettings, never savePad: a partial [Pad1] would unbind the other controls.
@@ -156,6 +156,46 @@ async function resetAll() {
 
 // ---- Capture -----------------------------------------------------------------------------------------------
 
+// Wait for the buttons that opened the dialog to come up. Keep a pair through a staggered release.
+function fastPadCapture(pad, taken, error) {
+  let previous = pad;
+  let held = padElements(pad, true);
+  let ready = !held.size;
+  const pressed = new Set();
+  return (current) => {
+    const before = held;
+    held = padElements(current, true);
+    if (!current || current.id !== previous?.id || current.index !== previous?.index) {
+      pressed.clear(); // a disconnect isn't a release
+      ready = true;
+    }
+    previous = current;
+    if (!ready) {
+      ready = !held.size;
+      return;
+    }
+    // A new button after the last one came up is a separate press, even on adjacent frames.
+    if (pressed.size && ![...held].some((item) => before.has(item))) {
+      const [a, b] = pressed;
+      pressed.clear();
+      ready = !held.size;
+      if (!b) return taken(`SDL-0/${a}`) ? null : a;
+      if ((a === 'Back' && b === 'Start') || (a === 'Start' && b === 'Back')) {
+        error.textContent = 'Select + Start opens the settings panel. Try again.';
+        return;
+      }
+      return `${a}+${b}`;
+    }
+    if (!pressed.size && held.size) error.textContent = '';
+    for (const name of held) pressed.add(name);
+    if (pressed.size > 2) {
+      error.textContent = 'Release all buttons and try one or two.';
+      pressed.clear();
+      ready = false;
+    }
+  };
+}
+
 async function capture(actionKey, device) {
   if (capturing) return;
   capturing = device;
@@ -163,7 +203,6 @@ async function capture(actionKey, device) {
   const action = actionOf(actionKey);
   const pad = firstPad();
   const fast = actionKey === FF.key;
-  const readPad = () => padElements(firstPad(), fast);
   const error = h('div', { class: 'capture__error', role: 'alert' });
   const taken = (element) => {
     const owner = fast && bindingOwner(state.pad, element);
@@ -173,9 +212,10 @@ async function capture(actionKey, device) {
   const hint = device === 'pad'
     ? (pad ? `Listening to ${shortName(pad.id)}.` : 'No gamepad seen yet: connect it and press any button on it.')
     : 'Esc, F1 to F6, F8, F9 and F11 belong to the game window.';
-  const body = h('div', { class: 'capture' },
+  const mouse = device === 'keyboard' && !fast; // fast-forward takes a key
+  const body = h('div', { class: `capture ${mouse ? 'capture--mouse' : ''}` },
     h('div', { class: 'capture__icon' }, icon(device === 'pad' ? 'gamepad' : 'keyboard', 'icon--lg')),
-    h('div', {}, device === 'pad' ? (fast ? 'Press a gamepad button' : 'Press a button or push a stick') : 'Press a key'),
+    h('div', {}, device === 'pad' ? (fast ? 'Press and release one button or two together' : 'Press a button or push a stick') : mouse ? 'Press a key, or click here with a mouse button' : 'Press a key'),
     h('div', { class: 'capture__hint' }, hint),
     error);
   let cleanup = () => {};
@@ -205,19 +245,40 @@ async function capture(actionKey, device) {
           if (!taken(`Keyboard/${key}`)) finish({ value: key });
         };
         element.addEventListener('keydown', onKey, true);
-        cleanup = () => element.removeEventListener('keydown', onKey, true);
+        // Only a click in the box counts, and not the second one of a double click that opened it: Clear and Cancel stay clicks.
+        const onMouse = (event) => {
+          event.preventDefault();
+          const button = event.detail > 1 ? null : mouseFromEvent(event);
+          if (button) finish({ value: button });
+        };
+        const noMenu = (event) => event.preventDefault();
+        if (mouse) {
+          body.addEventListener('mousedown', onMouse);
+          window.addEventListener('contextmenu', noMenu);
+        }
+        cleanup = () => {
+          element.removeEventListener('keydown', onKey, true);
+          setTimeout(() => window.removeEventListener('contextmenu', noMenu), 500); // the menu comes as the button goes up
+        };
       } else {
-        let baseline = readPad();
+        const currentPad = firstPad();
+        let baseline = fast ? null : padElements(currentPad);
+        const capturePair = fast && fastPadCapture(currentPad, taken, error);
         let running = true;
         const poll = () => {
           if (!running) return;
-          const held = readPad();
-          const fresh = [...held].find((item) => !baseline.has(item));
-          if (fresh && !taken(`SDL-0/${fresh}`)) {
-            finish({ value: fresh });
+          const current = firstPad();
+          let value;
+          if (fast) value = capturePair(current);
+          else {
+            const held = padElements(current);
+            value = [...held].find((item) => !baseline.has(item));
+            baseline = held;
+          }
+          if (value) {
+            finish({ value });
             return;
           }
-          baseline = held;
           requestAnimationFrame(poll);
         };
         requestAnimationFrame(poll);
@@ -252,7 +313,9 @@ function live() {
     const binding = bindings[key];
     if (!binding) continue;
     const active = binding.keys.some((item) => keysDown.has(item.toLowerCase()))
-      || binding.pad.some((item) => held.has(item) || (!/^[+-]/.test(item) && (held.has(`+${item}`) || held.has(`-${item}`))));
+      || (key === FF.key
+        ? binding.pad.length > 0 && binding.pad.every((item) => held.has(item))
+        : binding.pad.some((item) => held.has(item) || (!/^[+-]/.test(item) && (held.has(`+${item}`) || held.has(`-${item}`)))));
     for (const element of section.querySelectorAll(`[data-live="${key}"]`)) element.classList.toggle('is-live', active);
   }
 }
@@ -269,12 +332,22 @@ function onKeyUp(event) {
 function onBlur() {
   keysDown.clear();
 }
+function onMouseDown(event) {
+  const button = mouseFromEvent(event);
+  if (button && !capturing) keysDown.add(button.toLowerCase());
+}
+function onMouseUp(event) {
+  const button = mouseFromEvent(event);
+  if (button) keysDown.delete(button.toLowerCase());
+}
 
 export function showControls() {
   cancelAnimationFrame(frame);
   frame = requestAnimationFrame(live);
   window.addEventListener('keydown', onKeyDown);
   window.addEventListener('keyup', onKeyUp);
+  window.addEventListener('mousedown', onMouseDown);
+  window.addEventListener('mouseup', onMouseUp);
   window.addEventListener('blur', onBlur);
 }
 
@@ -282,6 +355,8 @@ export function hideControls() {
   cancelAnimationFrame(frame);
   window.removeEventListener('keydown', onKeyDown);
   window.removeEventListener('keyup', onKeyUp);
+  window.removeEventListener('mousedown', onMouseDown);
+  window.removeEventListener('mouseup', onMouseUp);
   window.removeEventListener('blur', onBlur);
   keysDown.clear();
 }
@@ -341,6 +416,8 @@ function padMap() {
 function caps(actionKey, device) {
   const binding = bindings[actionKey];
   const family = padFamily(firstPad());
+  if (actionKey === FF.key && device === 'pad' && binding.pad.length === 2)
+    return [h('span', { class: 'cap cap--pad cap--pair' }, binding.pad.map((item) => padLabel(item, family)).join(' + '))];
   const items = device === 'pad'
     ? binding.pad.map((item) => h('span', { class: 'cap cap--pad' }, padLabel(item, family)))
     : [...binding.keys.map((item) => h('span', { class: 'cap' }, keyLabel(item))),
@@ -426,12 +503,23 @@ function choices(key, options, current) {
   return h('div', { class: 'group', role: 'radiogroup', 'aria-labelledby': `label-${key}` }, buttons);
 }
 
-// How far the left stick goes before the game takes it.
+// How far the left stick goes before the game takes it, and the mouse on the world map.
 function stickZone() {
   const key = 'Game.StickZone';
+  const mouse = toggle('Input.MouseCamera');
+  const speed = sliderRow('Input.MouseSpeed', 'Mouse speed', 'How fast the camera turns with the mouse.', { min: '5', max: '100', step: '5' },
+    { kind: 'speed', fallback: '50', text: (value) => `${value}%`, disabled: !mouse.checked });
+  mouse.addEventListener('change', () => {
+    speed.classList.toggle('is-disabled', !mouse.checked);
+    speed.querySelector('.slider').disabled = !mouse.checked;
+  });
   return h('div', { class: 'card list stick-zone' },
     settingRow(key, 'Stick dead zone', 'Small lets characters react to a lighter push of the stick.',
-      choices(key, [['original', 'Original'], ['small', 'Small']], state.settings[key] === 'small' ? 'small' : 'original')));
+      choices(key, [['original', 'Original'], ['small', 'Small']], state.settings[key] === 'small' ? 'small' : 'original')),
+    settingRow('Input.MouseCamera', 'Mouse camera on the world map',
+      'Click in the game window on the world map, then move the mouse to look around. Esc gives the pointer back.',
+      mouse),
+    speed);
 }
 
 function fastForwardRow() {
@@ -439,6 +527,7 @@ function fastForwardRow() {
   const pad = state.settings[FF_PAD] || '';
   const mode = state.settings[FF_MODE]?.toLowerCase() === 'toggle' ? 'toggle' : 'hold';
   const binding = parseBinding(pad);
+  if (binding.pad.length) binding.pad = binding.pad[0].split('+').map(fastPadName);
   if (key.toLowerCase() !== 'none') binding.keys.push(key);
   bindings[FF.key] = binding;
   const cell = (device, setting, element) => {

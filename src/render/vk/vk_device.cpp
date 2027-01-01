@@ -13,6 +13,8 @@
 #include "runtime/ps2_display_options.h" // fps-cap-1214 D3: noteSelfPresent from the show thread
 #include "ps2_host_backend.h"                // fps-cap-1214: hostDisplayRefreshHz (present interval lines)
 #include "show_presenter.h"
+#include "vk_queue_request.h" // nvcrash-1227
+#include "../gs_tex_esrgan.h"
 #include "runtime/gs/gs_levelb.h" // level B (PS2X_LEVELB): flight GPU times
 
 #define VK_NO_PROTOTYPES
@@ -69,6 +71,12 @@
 #include "gs_draw_ps_exact_aniso_spirv.h"
 #include "gs_draw_ps_exact_gsround_aniso_spirv.h"
 #include "gs_draw_ps_gsround_aniso_spirv.h"
+#endif
+#ifndef TOA_RENDER_NO_PLANTS_SPIRV // a macOS prebuilt shader dir without the four variants: PS2X_NATIVE_SOFT_PLANTS is compiled out
+#include "gs_draw_ps_exact_gsround_plants_spirv.h"
+#include "gs_draw_ps_exact_plants_spirv.h"
+#include "gs_draw_ps_gsround_plants_spirv.h"
+#include "gs_draw_ps_plants_spirv.h"
 #endif
 #include "gs_memory_decode_spirv.h"
 #include "gs_memory_load_spirv.h"
@@ -858,7 +866,7 @@ namespace toa::render
             uint32_t m_flight = 0;
             std::vector<std::function<void()>> m_garbage;
             bool m_immediate = false; // the device is going: nothing in flight, releases end at once
-            VkSampler m_copySamplers[4] = {}; // afsamp-1222: gs_draw.hlsl copySampler, immutable in m_setLayout
+            VkSampler m_copySamplers[5] = {}; // afsamp-1222: gs_draw.hlsl copySampler, immutable in m_setLayout; 4: clamped, not anisotropic (the plants)
             uint32_t m_copyTaps = 0; // their anisotropy (0: the card has none)
             VkDescriptorSetLayout m_setLayout = VK_NULL_HANDLE, m_frameSetLayout = VK_NULL_HANDLE, m_vuSetLayout = VK_NULL_HANDLE;
             std::vector<VkDescriptorPool> m_descriptorPools, m_vuPools;
@@ -877,7 +885,7 @@ namespace toa::render
             VkPipelineLayout m_pipelineLayout = VK_NULL_HANDLE;
             VkPipelineLayout m_addLayout = VK_NULL_HANDLE; // ps_add: the same, and set 3 = Texture::bounds
             VkShaderModule m_shadowModules[4] = {}; // gs_shadow.hlsl: vs_mask, vs_mask_vu1, ps_mask, ps_shadow; made by warmShadow
-            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_psAdd = VK_NULL_HANDLE, m_psAddLean = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE,
+            VkShaderModule m_vs = VK_NULL_HANDLE, m_ps = VK_NULL_HANDLE, m_psExact = VK_NULL_HANDLE, m_psPlants = VK_NULL_HANDLE, m_psExactPlants = VK_NULL_HANDLE, m_psExactOwn = VK_NULL_HANDLE, m_psAdd = VK_NULL_HANDLE, m_psAddLean = VK_NULL_HANDLE, m_vsVu1 = VK_NULL_HANDLE,
                            m_vsVu1Cut = VK_NULL_HANDLE;
             // copyTargetToTexture (exact mode): cs_texels, its sets from a pool reset at every submission.
             VkShaderModule m_texelsModule = VK_NULL_HANDLE;
@@ -1379,6 +1387,10 @@ namespace toa::render
                     vk.vkDestroyShaderModule(m_device, m_vs, nullptr);
                 if (m_ps)
                     vk.vkDestroyShaderModule(m_device, m_ps, nullptr);
+                if (m_psPlants)
+                    vk.vkDestroyShaderModule(m_device, m_psPlants, nullptr);
+                if (m_psExactPlants)
+                    vk.vkDestroyShaderModule(m_device, m_psExactPlants, nullptr);
                 if (m_psExactOwn)
                     vk.vkDestroyShaderModule(m_device, m_psExactOwn, nullptr);
                 if (m_psAdd)
@@ -1732,7 +1744,8 @@ namespace toa::render
             VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             dci.pNext = &f2;
             dci.queueCreateInfoCount = 1;
-            dci.pQueueCreateInfos = &qci;
+            static VkQueueRequest *const request = new VkQueueRequest; // nvcrash-1227: never freed (vk_queue_request.h)
+            dci.pQueueCreateInfos = request->set(m_queueFamily, qci.queueCount, priority[0]);
             // A portability driver (MoltenVK) requires VK_KHR_portability_subset enabled when it advertises it. The renderer
             // uses none of the features it can take away (triangle fans, point polygons, sampler LOD bias).
             const char *portabilitySubset = "VK_KHR_portability_subset";
@@ -1780,6 +1793,12 @@ namespace toa::render
             }
             dci.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
             dci.ppEnabledExtensionNames = deviceExtensions.empty() ? nullptr : deviceExtensions.data();
+#ifdef _WIN32
+            { // nvcrash-1227: the texture network's device first (vk_queue_request.h); AI textures off at the start = none in this run
+                bool known = false;
+                EsrganNet::openDevice(parseTexUpscaleMode(std::getenv("PS2X_NATIVE_TEX_UPSCALE"), known) == TexUpscaleMode::Esrgan);
+            }
+#endif
             r = vk.vkCreateDevice(m_physical, &dci, nullptr, &m_device);
             if (r != VK_SUCCESS)
                 return fail("vkCreateDevice", r);
@@ -1849,6 +1868,9 @@ namespace toa::render
 #ifndef TOA_RENDER_NO_ANISO_SPIRV
                 TOA_PC_BLOB(kGsDrawPsAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactAnisoSpirv), TOA_PC_BLOB(kGsDrawPsExactGsRoundAnisoSpirv),
                 TOA_PC_BLOB(kGsDrawPsGsRoundAnisoSpirv),
+#endif
+#ifndef TOA_RENDER_NO_PLANTS_SPIRV
+                TOA_PC_BLOB(kGsDrawPsPlantsSpirv), TOA_PC_BLOB(kGsDrawPsExactPlantsSpirv), TOA_PC_BLOB(kGsDrawPsGsRoundPlantsSpirv), TOA_PC_BLOB(kGsDrawPsExactGsRoundPlantsSpirv),
 #endif
                 TOA_PC_BLOB(kGsMemoryDecodeSpirv), TOA_PC_BLOB(kGsMemoryLoadSpirv), TOA_PC_BLOB(kGsMemoryMergeSpirv),
                 TOA_PC_BLOB(kGsMemoryStoreSpirv), TOA_PC_BLOB(kGsOverlayPsSpirv), TOA_PC_BLOB(kGsOverlayVsSpirv), TOA_PC_BLOB(kGsPresentCsSpirv),
@@ -2128,15 +2150,15 @@ namespace toa::render
                 const long taps = std::clamp(set && *set ? std::strtol(set, nullptr, 10) : 16l, 1l, 16l);
                 const float most = m_copyTaps ? std::min(p.limits.maxSamplerAnisotropy, static_cast<float>(taps)) : 1.0f;
                 m_copyTaps = m_copyTaps ? static_cast<uint32_t>(most) : 0u;
-                for (uint32_t i = 0; i < 4u; ++i)
+                for (uint32_t i = 0; i < 5u; ++i) // 4: lavapipe answers a gather through an anisotropic sampler wrongly
                 {
                     VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
                     sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
                     sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-                    sci.addressModeU = (i & 1u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
-                    sci.addressModeV = (i & 2u) ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    sci.addressModeU = (i & 1u) || i == 4u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+                    sci.addressModeV = (i & 2u) || i == 4u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
                     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-                    sci.anisotropyEnable = m_copyTaps > 1u ? VK_TRUE : VK_FALSE;
+                    sci.anisotropyEnable = i < 4u && m_copyTaps > 1u ? VK_TRUE : VK_FALSE;
                     sci.maxAnisotropy = most;
                     sci.maxLod = VK_LOD_CLAMP_NONE;
                     if ((r = vk.vkCreateSampler(m_device, &sci, nullptr, &m_copySamplers[i])) != VK_SUCCESS)
@@ -2150,7 +2172,7 @@ namespace toa::render
             binding[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             binding[1].binding = 1;
             binding[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-            binding[1].descriptorCount = 4;
+            binding[1].descriptorCount = 5;
             binding[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
             binding[1].pImmutableSamplers = m_copySamplers;
             VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -2202,6 +2224,8 @@ namespace toa::render
             };
             const unsigned char *ps = kGsDrawPsSpirv, *psExact = kGsDrawPsExactSpirv;
             size_t psSize = sizeof(kGsDrawPsSpirv), psExactSize = sizeof(kGsDrawPsExactSpirv);
+            const unsigned char *plants = nullptr, *plantsExact = nullptr; // PS2X_NATIVE_SOFT_PLANTS: only with the GS_ANISO shaders
+            size_t plantsSize = 0, plantsExactSize = 0;
             if (m_gsRounding) // PS2X_NATIVE_GS_ROUNDING=1
             {
 #ifdef TOA_RENDER_NO_GSROUND_SPIRV
@@ -2223,6 +2247,12 @@ namespace toa::render
                     psSize = sizeof(kGsDrawPsAnisoSpirv);
                     psExact = kGsDrawPsExactAnisoSpirv;
                     psExactSize = sizeof(kGsDrawPsExactAnisoSpirv);
+#ifndef TOA_RENDER_NO_PLANTS_SPIRV
+                    plants = kGsDrawPsPlantsSpirv;
+                    plantsSize = sizeof(kGsDrawPsPlantsSpirv);
+                    plantsExact = kGsDrawPsExactPlantsSpirv;
+                    plantsExactSize = sizeof(kGsDrawPsExactPlantsSpirv);
+#endif
                 }
                 else
                 {
@@ -2230,6 +2260,12 @@ namespace toa::render
                     psSize = sizeof(kGsDrawPsGsRoundAnisoSpirv);
                     psExact = kGsDrawPsExactGsRoundAnisoSpirv;
                     psExactSize = sizeof(kGsDrawPsExactGsRoundAnisoSpirv);
+#ifndef TOA_RENDER_NO_PLANTS_SPIRV
+                    plants = kGsDrawPsGsRoundPlantsSpirv;
+                    plantsSize = sizeof(kGsDrawPsGsRoundPlantsSpirv);
+                    plantsExact = kGsDrawPsExactGsRoundPlantsSpirv;
+                    plantsExactSize = sizeof(kGsDrawPsExactGsRoundPlantsSpirv);
+#endif
                 }
             }
 #endif
@@ -2240,6 +2276,8 @@ namespace toa::render
                                         std::memory_order_relaxed); // false: those runs stay on the CPU
             if (m_exactSupported && (r = module(psExact, psExactSize, m_psExact)) != VK_SUCCESS)
                 return fail("vkCreateShaderModule (exact)", r);
+            if (plants && ((r = module(plants, plantsSize, m_psPlants)) != VK_SUCCESS || (m_exactSupported && (r = module(plantsExact, plantsExactSize, m_psExactPlants)) != VK_SUCCESS)))
+                return fail("vkCreateShaderModule (plants)", r);
 #ifndef TOA_RENDER_NO_OWN_SPIRV
             if (m_exactSupported && (r = m_gsRounding ? module(kGsDrawPsExactOwnGsRoundSpirv, sizeof(kGsDrawPsExactOwnGsRoundSpirv), m_psExactOwn)
                                                       : module(kGsDrawPsExactOwnSpirv, sizeof(kGsDrawPsExactOwnSpirv), m_psExactOwn)) != VK_SUCCESS)
@@ -3360,7 +3398,7 @@ namespace toa::render
                 }
                 // Full (or none yet): another pool. Sets live as long as the device; a released texture's set
                 // is used again (m_freeSets).
-                const VkDescriptorPoolSize size[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLER, 4u * 4096u}};
+                const VkDescriptorPoolSize size[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096}, {VK_DESCRIPTOR_TYPE_SAMPLER, 5u * 4096u}};
                 VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
                 pci.maxSets = 4096;
                 pci.poolSizeCount = 2;
@@ -3433,6 +3471,15 @@ namespace toa::render
             key.cut = true;
             for (key.cull = 0; made && key.cull <= 2u && m_vsVu1Cut; ++key.cull)
                 made = pipeline(key) != VK_NULL_HANDLE;
+            key.plant = true;
+            for (uint32_t k = 0; made && m_psExactPlants && k < 6u; ++k)
+            {
+                key.cut = k >= 3u;
+                key.cull = k % 3u;
+                if (key.cut ? m_vsVu1Cut != VK_NULL_HANDLE : (!key.cull || toa_lbgpu::fieldTwice()))
+                    made = pipeline(key) != VK_NULL_HANDLE;
+            }
+            key.plant = false;
             key.add = true;
             for (uint32_t k = 0; made && m_psAdd && k < (m_psAddLean ? 12u : 6u); ++k)
             {
@@ -3847,7 +3894,7 @@ namespace toa::render
             stages[0].module = key.vu1 ? (key.cut ? m_vsVu1Cut : m_vsVu1) : m_vs;
             stages[0].pName = key.vu1 ? (key.cut ? "vs_vu1_cut" : "vs_vu1") : "vs";
             stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-            stages[1].module = key.exact ? (key.add ? (key.lean ? m_psAddLean : m_psAdd) : key.own ? m_psExactOwn : m_psExact) : m_ps;
+            stages[1].module = key.exact ? (key.add ? (key.lean ? m_psAddLean : m_psAdd) : key.own ? m_psExactOwn : key.plant ? m_psExactPlants : m_psExact) : key.plant ? m_psPlants : m_ps;
             stages[1].pName = key.exact ? (key.add ? "ps_add" : "ps_exact") : "ps";
             if (key.shadow == 1u)
             {
@@ -4152,6 +4199,7 @@ namespace toa::render
             key.add = useAdd(d);
             m_addDraws += key.add ? 1u : 0u;
             key.lean = key.add && m_psAddLean && leanDraw(d.constants);
+            key.plant = m_psPlants && (d.constants.exactFlags & ExactFlag::Plant) != 0u;
             VkPipeline p = pipeline(key);
             if (!p && key.lean)
             {
@@ -5185,6 +5233,11 @@ namespace toa::render
                     ++i;
                     continue;
                 }
+                // Vulkan allows this while the show thread presents the new swapchain, but an overlay inside that present call may still walk its
+                // list of swapchains: wait for a moment without a present (the next slot wait tries again; never a wait here).
+                std::unique_lock<std::mutex> lk(m_queueMu, std::defer_lock);
+                if (!all && !lk.try_lock())
+                    return;
                 for (VkImageView view : old.views)
                     if (view)
                         vk.vkDestroyImageView(m_device, view, nullptr);
@@ -5823,9 +5876,8 @@ namespace toa::render
                 const int64_t cpuFrom = threadCpuNow();
                 VkResult r;
                 {
-                    std::unique_lock<std::mutex> lk(m_queueMu, std::defer_lock);
-                    if (!m_showSecondQueue)
-                        lk.lock(); // one queue: the GS thread's submits wait behind this call (counted there)
+                    // One queue: the GS thread's submits wait behind this call (counted there). Two: only retireSwapchains looks at it.
+                    std::lock_guard<std::mutex> lk(m_queueMu);
                     r = vk.vkQueuePresentKHR(m_presentQueue, &pi);
                 }
                 wallMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();

@@ -236,6 +236,10 @@ namespace
     bool g_lookOn = true;
     bool g_look = false;                     // this entry is held by little: measured on every 2 s
     std::unordered_set<uint32_t> g_lookFell; // maps that fell back in this session
+    bool g_worldPlace = true;                // wmguard-0101: PS2X_FIELD_60_WORLD_PLACE (field60_rules.h kWorldCpuMax), =0: as before
+    int g_stepWindows = 0;                   // windows at 60 since the step up
+    bool worldPlace(uint32_t map) { return g_worldPlace && map == rules::kWorldMap; }
+    double cpuMost(uint32_t map) { return worldPlace(map) ? rules::kWorldCpuMax : learn::kCpuRatioMax; }
     uint32_t g_entryMap = 0xFFFFFFFFu;
     bool g_guardWasField = false;
     uint32_t g_guardLoads = 0u; // savestate::loadCount() at the last guard frame: a state load is a new entry, also on the same map
@@ -1225,6 +1229,11 @@ namespace
                     return false;
                 }
             }
+            if (worldPlace(map) && now < g_holdUntil && g_holdN >= window)
+            {
+                g_holdWorkMs = 0.0;
+                g_holdN = 0; // wmguard-0101: the last full window decides, from the place where the map steps up, not the mean of the whole hold
+            }
             if (now < g_holdUntil || g_holdN < window) // no full window at 30 yet: no prediction, no step up
                 return false;
             const double holdCpu = g_holdN >= window ? g_holdWorkMs / (g_holdN - 1) : 0.0;
@@ -1236,7 +1245,7 @@ namespace
             if (joinEst)
                 holdJoin = 0.5 * g_holdJoinMs / (g_holdN - 1);
             bool cpuKnown = false;
-            const double cpuR = learn::cpuFor(g_learn, map, cpuKnown);  // l27: CPU at 60 / CPU at 30, measured on this map or the default
+            const double cpuR = learn::cpuFor(g_learn, map, cpuKnown, cpuMost(map));  // l27: CPU at 60 / CPU at 30, measured on this map or the default
             const double holdBase = holdCpu * cpuR + holdJoin; // the 60-tick frame's EE need: its CPU and its IOP join wait
             const double holdWork = holdBase * ratioFor(map);  // the predicted 60-tick EE work on this machine
             const auto own = g_learn.maps.find(map);
@@ -1317,6 +1326,7 @@ namespace
             if (g_entry && soundWaits(now))
                 return false; // the 30-tick window runs on meanwhile
             otherThreads("step up");
+            g_stepWindows = 0;
             g_holdWorkMs = 0.0;
             g_holdN = 0;
             g_retryNoted = false;
@@ -1487,6 +1497,7 @@ namespace
             win.gpuWhole = gpuWhole(g_winGpu0, gpu, frames - 1);
         }
         rules::Verdict verdict = rules::judge(g_lateHist, win, g_visit);
+        const bool nearStep = rules::nearStep(++g_stepWindows);
         const bool underrun = g_strict > 0 && g_guardAudio && ps2_audio::health().underruns > g_tryUnder;
         if (underrun && audio.empty())
             audio = "underrun in a try";
@@ -1552,6 +1563,11 @@ namespace
                              audio.empty() ? "" : verdict.room ? "; the sound broke with room to spare, audio: " : "; on time, audio: ", audio.c_str());
             return true; // neither good nor a fall-back: teaches nothing
         }
+        if (verdict.kind == rules::Kind::Good && win.warm && worldPlace(map) && nearStep && g_stepPred > 0.5 && g_stepCpu > 0.5 && !g_forced)
+        {
+            if (learn::learnCpu(g_learn, map, cpu60 / g_stepCpu, cpuMost(map)))
+                learnSave();
+        }
         if (verdict.kind == rules::Kind::Good && win.warm)
             return true; // l29: a good warm-up window teaches nothing either (its CPU is not the map's)
         if (verdict.kind == rules::Kind::Good)
@@ -1562,7 +1578,7 @@ namespace
             if (g_stepPred > 0.5 && !g_forced) // a forced try: only once it held (forcedHeld)
             {
                 bool fresh = learn::learnJoin(g_learn, map, join60); // a new map / first 60 window this session: save now
-                if (g_stepCpu > 0.5 && learn::learnCpu(g_learn, map, cpu60 / g_stepCpu)) // l27: the measured CPU ratio
+                if (g_stepCpu > 0.5 && (!worldPlace(map) || nearStep) && learn::learnCpu(g_learn, map, cpu60 / g_stepCpu, cpuMost(map))) // l27: the measured CPU ratio
                     fresh = true;
                 if (g_stepCpu * g_stepCpuR + join60 > 0.5)
                     learn::learnGood(g_learn, g_class, map, need / (g_stepCpu * g_stepCpuR + join60));
@@ -1576,6 +1592,8 @@ namespace
         // prediction under the limit.
         const bool soon = g_retryAt != Clock::time_point{} && now - g_retryAt < std::chrono::duration<double>(rules::kSoonS);
         g_holdS = rules::quickNext(g_holdS, soon);
+        if (worldPlace(map) && !stall)
+            g_holdS = rules::heavyHold(g_holdS, cpu60, join60);
         const bool eeStage = verdict.eeStage;
         // A confirmed fall-back (sustained or with a consequence, not a stall) counts toward the map's lock; one for the
         // EE (its need over the frame) teaches the ratio by at most a capped step (field60_learn.h).
@@ -1588,7 +1606,7 @@ namespace
             bool known0 = false;
             const bool warmSlow = verdict.why == rules::Why::WarmSlow || verdict.why == rules::Why::RealSlow; // slowwarm-1222: a lesson for this map alone (an IOP join measured here would count for unmeasured maps too)
             if (!warmSlow)
-                learn::learnJoin(g_learn, map, join60); // no CPU ratio from a late window (a blocked EE reads low CPU per tick)
+                learn::learnJoin(g_learn, map, join60, g_worldPlace ? learn::kJoinFallUp : learn::kJoinMax); // no CPU ratio from a late window (a blocked EE reads low CPU per tick)
             const double base = g_stepCpu * g_stepCpuR + join60;
             const double observed = base > 0.5 ? need / base : learn::kRatioMax;
             learn::learnFall(g_learn, g_class, map, observed, false, warmSlow);
@@ -3003,6 +3021,8 @@ void install(PS2Runtime &runtime)
     if (const char *g = std::getenv("PS2X_FIELD_60_SECOND_LOOK"); g && std::string_view(g) == "0")
         g_lookOn = false;
     std::fprintf(stderr, "[field60] second look at a held entry: %s (PS2X_FIELD_60_SECOND_LOOK)\n", g_lookOn ? "on" : "off");
+    g_worldPlace = on("PS2X_FIELD_60_WORLD_PLACE");
+    std::fprintf(stderr, "[field60] the world map's cost is compared in one place: %s (PS2X_FIELD_60_WORLD_PLACE)\n", g_worldPlace ? "on" : "off");
     if (const char *g = std::getenv("PS2X_FIELD_60_GUARD_DIAG"); g && std::string_view(g) == "1")
     {
         g_diag = true;

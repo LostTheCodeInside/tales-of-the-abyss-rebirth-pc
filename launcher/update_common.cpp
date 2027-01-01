@@ -13,6 +13,7 @@
 // back. The .old files and the update folder go at the next start. Settings, saves, states, the shader cache, the
 // disc files, logs and texture packs (textures/) are never touched. Every network step has timeouts and a size limit, and uses HTTPS only.
 #include "update_impl.h"
+#include "quiver.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
@@ -211,7 +212,7 @@ namespace update
         return x > y;
     }
 
-    bool configured() { return sys::keyReady(); }
+    bool configured() { return !toa::recomp::managed() && sys::keyReady(); }
 
     std::string releasePage() { return std::string("https://github.com/") + kRepo + "/releases/latest"; }
 
@@ -1210,6 +1211,11 @@ namespace update
     {
         tag.clear();
         notes.clear();
+        if (toa::recomp::managed())
+        {
+            error = "RecompLauncher manages updates.";
+            return false;
+        }
         std::string body;
         int status = 0;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit("TOA_UPDATE_TEST_CHECK_MS", 60000));
@@ -1419,6 +1425,8 @@ namespace update
 
     bool cleanup(const fs::path &dir)
     {
+        if (toa::recomp::managed())
+            return false;
         // The journal decides: "committed" -> the .old files go; "swapping" (cut off) -> every step is undone; no
         // journal -> nothing was replaced. update-state/ goes only once that has fully worked; a failed restore
         // keeps it (and every .old) for the next start.

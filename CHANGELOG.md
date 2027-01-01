@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.1.0
+
+### Added
+- Small map in the corner of towns and dungeons: doors, shops, inns, save points, people to talk to, the next step of the story (star) and open side quests (exclamation mark). Switch it off in the game's Config.
+- Text Auto-Advance: dialogue goes on by itself once a voice line ends or there was time to read the text. It is on by default; switch it in the game's Config. Choices always wait for you.
+- Retry after a lost battle: fight it again at once, with everything as it was when it began. Load Game and Title Screen are there too.
+- Goal: a small tag in the camp menu names the place where the story goes next.
+- Movies in the Library's Extras: watch the story's movies you have already seen again, from towns and dungeons.
+- Encounters in the game's Config: turn it off and enemies start no battle when they touch you, also on the world map. Story battles still take place.
+- Mouse support: put a mouse button on any control, and turn the camera on the world map with the mouse. The mouse camera is off by default; switch it on in Controls (#62).
+- RecompLauncher support: choose your USA or Japanese disc image once and the game starts directly from there. Game settings, cloud saves, achievements and updates work from RecompLauncher too.
+- 16:10 widescreen, for the Steam Deck and other 16:10 screens.
+- Victory subtitles stay on a dark strip above the results, with the face of the character who speaks.
+- More screen and graphics settings in the in-game panel (F1).
+- Fast-forward can be put on two gamepad buttons pressed together, for example L3 + R3.
+- A short tip while a save loads.
+- The title menu has New Game+, Sound Test and Game Record under Extras.
+- The game keeps a log in the logs folder when it is started without the launcher, also from Steam.
+
+### Changed
+- More of the menus is in HD: the large item pictures, the Status page's portraits, page titles, the shop's ribbon and signs, small lines, stamps and the direction pad icon.
+- The Library's World Map page is in HD: the place photos, the map and its marks. In widescreen it reaches the edge of the screen.
+- Quest and achievement notices and the skip prompt have a new look: white text on a dark strip.
+- The autosave icon is now in the top-left corner, and the autosave notice at the start has a new look.
+- "No encounters" moved from the launcher's Cheats page to the game's Config, and it no longer turns achievements off. Your choice is kept.
+- With AI textures on, the game sets up its texture upscaling right at the start. This may avoid a crash some players had with on-screen displays such as RivaTuner.
+
+### Fixed
+- Steam Deck: the game starts in full screen in Gaming Mode. F11 or the panel (F1) switches to a window (#57).
+- A pink tint over the whole picture with Native Vulkan on some AMD cards (#59).
+- Shafts of light, as in the forest at night, are smooth now and no longer made of squares (#60).
+- Popping sound on audio devices set to 96000 Hz or higher (#63).
+- Wide view: a character in Baticul's abandoned factory no longer shows before the scene begins (#58).
+- Wide view: the garden beside Luke's room and other rooms no longer shows for a moment when you leave through a door (#44).
+- Wide view: the view of Luke through his window in the opening no longer shows a piece of empty ground (#50).
+- The world map could stay at 30 FPS for a while after leaving a town.
+- "Side quest here" shows once when you enter a town or dungeon, not again in every area of it.
+- The pictures on the launcher's Saves page no longer disappear when you go to another page and back.
+
 ## 1.0.0
 
 ### Added

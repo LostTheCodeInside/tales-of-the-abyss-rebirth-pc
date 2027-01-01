@@ -17,7 +17,7 @@ To play
   No WebKitGTK (SteamOS, for example)? Put your disc image (.iso) into this folder and run ./toa (Japanese
   disc: ./toa_jp): on its first start the game sets itself up from it.
 
-Experimental: so far tested only in software rendering, not yet on Linux graphics cards or with sound.
+Experimental: players have it running on the Steam Deck with sound; our own tests use software rendering only.
 Not on Linux: AI texture upscaling (xBRZ and Hybrid work), the PCSX2 renderer and the built-in updater. To update,
 download the new archive and copy toa.ini, your savedata folder and, once you have it, achievements.json into the new folder.
 

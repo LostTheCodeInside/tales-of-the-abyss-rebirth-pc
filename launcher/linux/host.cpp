@@ -17,7 +17,7 @@
 #include "../disc.h"
 #include "../json.h"
 #include "../memcard.h"
-#include "../quiver.h"
+#include "../managed_play.h"
 #include "../release.h"
 #include "../save_import.h"
 #include "../saves.h"
@@ -76,9 +76,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "TOA_AUTO_TEXT", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD",
+                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD", "PS2X_MOUSE_CAMERA", "PS2X_MOUSE_SPEED",
                                           "PS2X_NATIVE_ANISOTROPY", "PS2X_PCSX2_TEXTURES",
                                           "PS2X_PCSX2_TEXTURE_PRECACHE", "PS2X_PCSX2_TEXTURE_DUMP",
                                           "PS2X_NATIVE_TEXTURE_PACK", "PS2X_WIDESCREEN"};
@@ -754,7 +754,7 @@ namespace
         Value init = Value::object();
         init.set("version", kVersion).set("platform", std::string("linux")).set("webview", webkitVersion());
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
-        if (toa::quiver::manages(exeDirectory())) // Quiver writes its marker beside the program, not into a data root
+        if (!recomp::managed() && toa::quiver::manages(exeDirectory())) // Quiver writes its marker beside the program, not into a data root
             init.set("updatesBy", std::string("quiver"));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
         init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
@@ -823,8 +823,8 @@ namespace
 
     void onGameExited(int status);
 
-    // Reads toa's output until it closes, into logs/last_run.log and the page's queue, then reaps it.
-    void readerMain(int pipe, FILE *log, pid_t pid)
+    // Reads toa's output until it closes, into logs/last_run.log and the page's queue. The caller reaps it.
+    void readGameLog(int pipe, FILE *log, pid_t pid)
     {
         uint64_t logged = 0;
         std::string partial;
@@ -872,7 +872,6 @@ namespace
         ::close(pipe);
         if (log)
             std::fclose(log);
-        onMain([pid] { onGameExited(pid); });
     }
 
     void flushLog()
@@ -907,7 +906,7 @@ namespace
         return entries;
     }
 
-    bool startGame(bool resume, const std::string &state, std::string &error)
+    bool startGame(bool resume, const std::string &state, std::string &error, bool waitForExit = false)
     {
         // The processor check toa runs at its start (src/cpu_check.h): every way to start (Play, a resume, the command
         // line, another instance) stops here with the same text.
@@ -936,7 +935,7 @@ namespace
         }
         if (::access(gameExe().c_str(), X_OK) != 0)
         {
-            error = "toa is missing: it belongs next to toa_launcher (" + utf8(g.exeDir) + ").";
+            error = utf8(gameExe().filename()) + " is missing: it belongs next to toa_launcher (" + utf8(g.exeDir) + ").";
             return false;
         }
         if (const pid_t pid = otherGameProcess())
@@ -1021,6 +1020,13 @@ namespace
                       resume ? (", resuming " + state).c_str() : "");
         writeText(log, header);
         g.game.pid = pid;
+        if (waitForExit)
+        {
+            // Managed play has no application loop. Drain the same bounded log here, then reap below.
+            recomp::passStopTo(pid);
+            readGameLog(fds[0], log, pid);
+            return true;
+        }
         wakePad(); // also with the window behind others: lets go of the pad
         g.game.startedAt = nowSeconds();
         g.game.stoppedByUser = false;
@@ -1030,7 +1036,10 @@ namespace
             g.game.tail.clear();
             g.game.dropped = 0;
         }
-        g.game.reader = std::thread(readerMain, fds[0], log, pid);
+        g.game.reader = std::thread([pipe = fds[0], log, pid] {
+            readGameLog(pipe, log, pid);
+            onMain([pid] { onGameExited(pid); });
+        });
         g.logTimer = g_timeout_add(200, [](gpointer) -> gboolean { flushLog(); return G_SOURCE_CONTINUE; }, nullptr);
         return true;
     }
@@ -2647,6 +2656,38 @@ namespace
         return exeDirectory();
     }
 
+    // A managed start must never hand its request to a process with a different RL_SESSION.
+    std::string lockFolder()
+    {
+        g.lockFd = ::open((g.exeDir / ".toa_launcher.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (g.lockFd < 0 && recomp::managed())
+            return "Cannot lock the game folder. Check that you can write to it.";
+        if (g.lockFd >= 0 && ::flock(g.lockFd, LOCK_EX | LOCK_NB) != 0)
+            return "Close the other launcher first.";
+        return {};
+    }
+
+    std::string managedPlay(const fs::path &image)
+    {
+        if (auto error = lockFolder(); !error.empty())
+            return error;
+        auto error = recomp::prepare(g.exeDir, image, g_release, [] { return otherGameProcess() != 0; });
+        if (!error.empty())
+            return error;
+        if (!texpack::recover(texRootDir(), error))
+            return "Could not finish restoring the texture pack. " + error;
+        if (!startGame(false, {}, error, true))
+            return error;
+        int status = 0;
+        while (::waitpid(g.game.pid, &status, 0) < 0)
+            if (errno != EINTR)
+                return "Could not read the game's exit status.";
+        recomp::stopTarget.store(0); // reaped: the number may belong to another process from here on
+        if (recomp::stopAsked.load())
+            return {};
+        return status == 0 ? std::string() : describeExit(status) + "\nSee logs/last_run.log.";
+    }
+
     // One application id per data root, so a second launcher of the same folder hands its --play to the first.
     std::string applicationId(const fs::path &root)
     {
@@ -2665,11 +2706,25 @@ int main(int argc, char *argv[])
     // WebKitGTK's DMA-BUF renderer shows a blank page with some drivers (NVIDIA's); the launcher's page needs none of it.
     setenv("WEBKIT_DISABLE_DMABUF_RENDERER", "1", 0);
     g_set_prgname("toa_launcher");
+    const auto failStart = [](const std::string &message) {
+        if (gtk_init_check(nullptr, nullptr))
+            fatal(message);
+        else
+            std::fprintf(stderr, "toa_launcher: %s\n", message.c_str());
+        return 1;
+    };
+    if (recomp::managed() && !environmentValue("TOA_LAUNCHER_ROOT").empty())
+        return failStart("Remove TOA_LAUNCHER_ROOT to use the installed game folder.");
     g.exeDir = dataRoot();
     if (g.exeDir.empty())
     {
         std::fprintf(stderr, "toa_launcher: its own folder is not known (/proc/self/exe)\n");
         return 1;
+    }
+    if (recomp::managed() && argc > 1 && std::strcmp(argv[1], "--play") == 0)
+    {
+        const auto error = managedPlay(argc >= 3 ? argv[2] : "");
+        return error.empty() ? 0 : failStart(error);
     }
     g.uiDir = exeDirectory() / "launcher-ui";
     g.capturePath = environmentValue("TOA_LAUNCHER_CAPTURE");
@@ -2678,7 +2733,7 @@ int main(int argc, char *argv[])
     const std::string id = applicationId(g.exeDir);
     // Tests (capture, e2e) run on their own: no single instance there.
     const GApplicationFlags flags = static_cast<GApplicationFlags>(
-        G_APPLICATION_HANDLES_COMMAND_LINE | (g.capturePath.empty() && g.e2ePath.empty() ? 0 : G_APPLICATION_NON_UNIQUE));
+        G_APPLICATION_HANDLES_COMMAND_LINE | (!recomp::managed() && g.capturePath.empty() && g.e2ePath.empty() ? 0 : G_APPLICATION_NON_UNIQUE));
     g_app = gtk_application_new(id.c_str(), flags);
     g_signal_connect(g_app, "command-line", G_CALLBACK(onCommandLine), nullptr);
     GError *problem = nullptr;
@@ -2693,12 +2748,13 @@ int main(int argc, char *argv[])
     setlocale(LC_NUMERIC, "C");
     if (!g_application_get_is_remote(G_APPLICATION(g_app)))
     {
-        // One launcher per data root (two would write toa.ini and the saves together), also without a session bus.
-        g.lockFd = ::open((g.exeDir / ".toa_launcher.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-        if (g.lockFd >= 0 && ::flock(g.lockFd, LOCK_EX | LOCK_NB) != 0)
+        if (const auto error = lockFolder(); !error.empty())
         {
-            std::fprintf(stderr, "toa_launcher: another launcher uses %s\n", g.exeDir.c_str());
-            return 0;
+            if (recomp::managed())
+                fatal(error);
+            else
+                std::fprintf(stderr, "toa_launcher: another launcher uses %s\n", g.exeDir.c_str());
+            return recomp::managed() ? 1 : 0;
         }
     }
     startTexImportRecover(); // after the lock: only one launcher touches the textures folder

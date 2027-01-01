@@ -16,6 +16,8 @@
 
 #include "gs_map_corner.h"
 #include "gs_tex_world.h"
+#include "gs_tex_items.h"
+#include "gs_tex_places.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -44,7 +46,7 @@ namespace toa::render
     }
 
     // texContentHash, width, height. First the logos (a disc has one of them), then the library, then the portraits, then the menu's.
-    inline constexpr size_t kTitleLogos = 2u, kTitlePictures = 13u, kTitleMenu = 66u, kTitleRepeats = 11u;
+    inline constexpr size_t kTitleLogos = 2u, kTitlePictures = 13u, kTitleMenu = 76u, kTitleRepeats = 11u;
     inline constexpr WorldMapTexture kTitleTextures[] = {
         {0xad55bdef92b0e76full, 512, 512}, // the logo, USA
         {0x55c70da2e223e984ull, 512, 512}, // the logo, Japan
@@ -79,7 +81,11 @@ namespace toa::render
         {0xc860ebf52b808a2full, 32, 32}, {0x3121f2b5786d2d53ull, 32, 32}, {0x053fef9bc1442967ull, 16, 16}, {0x6a15e977c2479a5cull, 32, 32},
         {0x239c2533de4ff0bdull, 32, 32}, {0x628143f91bf80c08ull, 128, 64}, {0xc8d920719b285f01ull, 128, 64}, {0xbbab0f60e67058c4ull, 256, 128},
         {0xce352f77174c9a66ull, 128, 128}, {0x367a9b745f9e2abeull, 128, 128}, {0x53e100c23fc050b7ull, 128, 256}, {0x4174f96a6fb84303ull, 128, 8},
-        {0xb0ed934addc05b99ull, 32, 32}, {0x960ba27101b3b12aull, 16, 16}, {0x3cda7e27f291a472ull, 16, 16}, {0x7cdf402c9bf88abaull, 256, 512},
+        {0xb0ed934addc05b99ull, 32, 32}, {0x960ba27101b3b12aull, 16, 16}, {0x3cda7e27f291a472ull, 16, 16}, {0x051a0100721ea7feull, 256, 512}, {0x7cdf402c9bf88abaull, 256, 512},
+        // The large pictures of the Status page, white frame and shadow in them, and the scribble behind an item's picture (hdleft-0101).
+        {0x5f1364a78cf91c6bull, 256, 512}, {0x77f87392852b15a0ull, 256, 512}, {0x7d4ea762214e710full, 256, 512}, {0x3e5b66c2b58e8973ull, 256, 512},
+        {0xdcbe455f20ae0b59ull, 256, 512}, {0x0a09d9d36a81515full, 256, 512}, {0x4fa63199463517c4ull, 256, 512}, {0x19c9fe4373dfe9d7ull, 256, 512},
+        {0x9e8630a14ad80281ull, 64, 64},
         // The menu's: the stamps' pictures and faces, the tab.
         {0x5e61330b6602d84dull, 128, 128}, {0x41810d7fdd28e25aull, 128, 128}, {0xa8a4060edfa0b6a3ull, 128, 128}, {0x38c4f273257e3b44ull, 128, 128},
         {0x407062a069ae06f1ull, 128, 128}, {0x740e1ab0a442ad61ull, 128, 128}, {0xecec474ffb0d1e41ull, 128, 128}, {0xcf67436a9972e99dull, 128, 128},
@@ -93,6 +99,22 @@ namespace toa::render
         {0xd93eafc0d7f8cea1ull, 32, 64}, {0x35ef1f61d2dcaf22ull, 32, 8},
     };
     static_assert(kTitleTextures[kTitlePictures - 1u].hash == 0x6b23267a84709606ull);
+    // The Japanese disc's: the camp menu's words, the shop's sign (the USA disc's two are above), the pages' titles (the USA disc's are gs_hd_font.h's).
+    inline constexpr WorldMapTexture kTitleJapan[] = {
+        {0x283433fd60e50c5dull, 256, 512}, {0xd0112a0aac640940ull, 256, 512}, {0x056f25d3964c2510ull, 256, 128}, {0x623fa877d2645044ull, 128, 32}, {0x8e260aeabdb7e061ull, 64, 32},
+        {0x7fbbd860abb539dcull, 128, 32}, {0xe15752688b34d2a7ull, 256, 32}, {0xf0a0065118622eaaull, 256, 32}, {0x0f2822fb5b9cfa1eull, 64, 32},
+        {0x0b73148aa3459531ull, 256, 32}, {0x9935cc127e836473ull, 64, 32}, {0x8af5414e6fb27818ull, 128, 32}, {0xad2d7c50a709225aull, 64, 32},
+        {0x75b58eeffe12a0b6ull, 64, 32}, {0xadb1c878e12d2badull, 128, 32}, {0xa6abb9c77314b69aull, 128, 32}, {0x0584e39ac8c62623ull, 128, 32},
+        {0x1a17c8b3f7855b8full, 256, 32}, {0xb4354f4d6b70db08ull, 256, 32},
+    };
+    inline constexpr uint64_t kTitleUsa[] = {0x051a0100721ea7feull, 0x7cdf402c9bf88abaull, 0xbbab0f60e67058c4ull};
+    inline const WorldMapTexture *titleJapan(uint64_t contentHash)
+    {
+        const auto *const found = std::find_if(std::begin(kTitleJapan), std::end(kTitleJapan), [&](const WorldMapTexture &t) { return t.hash == contentHash; });
+        return found == std::end(kTitleJapan) ? nullptr : found;
+    }
+    // The port's own row label in the camp menu's Library (extras_label.h), the USA disc's and the Japanese one's, 128 x 32: on no disc, so the bake does not look for them.
+    inline bool titleOwnLabel(uint64_t contentHash) { return contentHash == 0x9d35335dde01ad6dull || contentHash == 0xf438181f12ec95bbull; }
     inline const WorldMapTexture *titleEnd() { return portraitsOn() ? std::end(kTitleTextures) - kTitleMenu : std::begin(kTitleTextures) + kTitlePictures; }
     // The land, a picture for each part of the story and for the lower world, the same on both discs (TO7FIELD.CVM).
     inline constexpr WorldMapTexture kMapLand[] = {
@@ -152,7 +174,9 @@ namespace toa::render
     inline bool enemyPicture(uint64_t contentHash) { return std::binary_search(std::begin(kEnemyPictures), std::end(kEnemyPictures), contentHash); }
     // Where the disc has them: "CVM/FILE" (forEachDiscTexture), the logo first.
     inline constexpr const char *kTitleFiles[] = {"TO7ROOT.CVM/S_TOA_LOGO.TM2", "TO7MAP.CVM/TITLE.PKB", "TO7BTL.CVM/BTL_FACE00.SLZ", "TO7BTL.CVM/BTL_FACE01.SLZ", "TO7BTL.CVM/BTL_FACE02.SLZ",
-                                                 "TO7BTL.CVM/BTL_ENM.BIN", "TO7ROOT.CVM/_S_MENU.TM2"};
+                                                 "TO7BTL.CVM/BTL_ENM.BIN", "TO7ROOT.CVM/_S_MENU.TM2", "TO7ROOT.CVM/_I_ICO.DAT", "TO7ROOT.CVM/_S_STATUS_C01.TXD", "TO7ROOT.CVM/_S_STATUS_C02.TXD",
+                                                 "TO7ROOT.CVM/_S_STATUS_C03.TXD", "TO7ROOT.CVM/_S_STATUS_C04.TXD", "TO7ROOT.CVM/_S_STATUS_C05.TXD", "TO7ROOT.CVM/_S_STATUS_C06.TXD",
+                                                 "TO7ROOT.CVM/_S_STATUS_C07.TXD", "TO7ROOT.CVM/_S_STATUS_C08.TXD"};
 
     // The same sheet with the palette of the cards' paper: grain, so made as the library is. The ground of their pictures (another palette) stays the game's: it came out in blocks.
     inline bool menuPaper(uint64_t contentHash) { return contentHash == 0x17ebe0bc0c002b4full; }
@@ -163,13 +187,29 @@ namespace toa::render
     }
     inline bool titlePortrait(uint64_t contentHash)
     {
-        return enemyPicture(contentHash) || std::any_of(std::begin(kTitleTextures) + kTitlePictures, std::end(kTitleTextures), [&](const WorldMapTexture &t) { return t.hash == contentHash; });
+        return enemyPicture(contentHash) || itemArt(contentHash) || placeArt(contentHash) || titleJapan(contentHash) || titleOwnLabel(contentHash) || std::any_of(std::begin(kTitleTextures) + kTitlePictures, std::end(kTitleTextures), [&](const WorldMapTexture &t) { return t.hash == contentHash; });
+    }
+    // The sheet with the camp menu's large words, the USA disc's and the Japanese one's; shopRibbon: where the ribbon behind a shop's name starts on a sheet (the
+    // same sheets in the shop's colours, and the shops' sign), 0xffffffff on any other.
+    inline bool menuWords(uint64_t contentHash) { return contentHash == 0x7cdf402c9bf88abaull || contentHash == 0x283433fd60e50c5dull; }
+    inline uint32_t shopRibbon(uint64_t contentHash)
+    {
+        return contentHash == 0x051a0100721ea7feull || contentHash == 0xd0112a0aac640940ull ? 288u : contentHash == 0xbbab0f60e67058c4ull || contentHash == 0x056f25d3964c2510ull ? 0u : 0xffffffffu;
+    }
+    // The Status page's eight: the only ones of their size and bit depth.
+    inline bool titleStatus(uint64_t contentHash)
+    {
+        return !menuWords(contentHash) && shopRibbon(contentHash) == 0xffffffffu && std::any_of(std::begin(kTitleTextures), std::end(kTitleTextures), [&](const WorldMapTexture &t) { return t.hash == contentHash && t.width == 256u && t.height == 512u; });
     }
     inline bool titleLibrary(uint64_t contentHash) { return !titleLogo(contentHash) && !titlePortrait(contentHash) && !mapLand(contentHash); } // of a titleTexture
     inline bool titleTexture(uint64_t contentHash, uint32_t width, uint32_t height)
     {
         return std::any_of(std::begin(kTitleTextures), portraitsOn() ? std::end(kTitleTextures) : titleEnd(), [&](const WorldMapTexture &t) { return t.hash == contentHash && t.width == width && t.height == height; }) ||
+               (portraitsOn() && titleJapan(contentHash) && titleJapan(contentHash)->width == width && titleJapan(contentHash)->height == height) ||
+               (width == 128u && height == 32u && portraitsOn() && titleOwnLabel(contentHash)) ||
                (width == kEnemySide && height == kEnemySide && portraitsOn() && enemyPicture(contentHash)) ||
+               (width == kItemSide && height == kItemSide && portraitsOn() && itemArt(contentHash)) ||
+               (portraitsOn() && placeArt(contentHash, width, height)) ||
                (width == 256u && height == 256u && ((mapCornerOn() && mapLand(contentHash)) || (portraitsOn() && menuPaper(contentHash))));
     }
     inline bool titleSize(uint32_t width, uint32_t height) { return (width == 512u && height == 512u) || (width == 128u && height == 256u) || (width <= 128u && width >= 64u && height == 64u); }
@@ -179,6 +219,11 @@ namespace toa::render
     bool titlePhoto(uint32_t width, uint32_t height, const Texel &texel)
     {
         const auto rest = [&](uint32_t x, uint32_t y) { return texel(x, y) == texel(127u, 127u); };
+        if (width == 256u && height == 512u) // the Status page's: 256 x 320
+        {
+            const auto below = [&](uint32_t x, uint32_t y) { return texel(x, y) == texel(255u, 511u); };
+            return below(20u, 330u) && below(128u, 400u) && below(230u, 340u) && below(10u, 500u) && !(below(128u, 2u) && below(60u, 100u) && below(128u, 160u) && below(200u, 300u));
+        }
         return width == 128u && height == 128u && rest(110u, 20u) && rest(120u, 60u) && rest(40u, 100u) && rest(100u, 120u) && !(rest(50u, 1u) && rest(1u, 40u) && rest(50u, 40u));
     }
 
@@ -205,30 +250,32 @@ namespace toa::render
         case 32u << 16u | 64u:
             return one({0x080au, 0xbebbu});
         case 64u << 16u | 32u:
-            return one({0x6083u});
+            return one({0x0001u, 0x000eu, 0x0010u, 0x0071u, 0x0101u, 0x6083u});
         case 64u << 16u | 64u:
-            return one({0x81bdu, 0xd039u});
+            return one({0x0883u, 0x81bdu, 0xd039u});
         case 128u << 16u | 8u:
             return one({0x8f8fu});
         case 128u << 16u | 32u:
-            return one({0x626cu, 0x7ddbu, 0xea0bu});
+            return one({0x0005u, 0x000fu, 0x0020u, 0x00f0u, 0x0100u, 0x0101u, 0x1111u, 0x626cu, 0x7ddbu, 0xea0bu});
         case 128u << 16u | 64u:
             return one({0x0050u});
         case 128u << 16u | 128u:
             return one({0x0099u, 0x1605u});
         case 128u << 16u | 256u:
             return one({0x07c9u});
+        case 256u << 16u | 32u:
+            return one({0x0000u, 0x0060u, 0x008fu}) && texel(0u, 0u) == texel(255u, 31u);
         case 256u << 16u | 128u:
             return one({0x0027u});
         case 256u << 16u | 512u:
-            return one({0x0187u});
+            return one({0x0090u, 0x0187u});
         default:
             return false;
         }
     }
 
     // What was made of the network's picture: a change of it takes a new number, so that no old copy is found.
-    constexpr uint64_t kTitleLogoRecipe = 0x54u, kTitleLibraryRecipe = 0x55u, kTitlePortraitRecipe = 0x56u, kMapLandRecipe = 0x57u;
+    constexpr uint64_t kTitleLogoRecipe = 0x54u, kTitleLibraryRecipe = 0x55u, kTitlePortraitRecipe = 0x56u, kMapLandRecipe = 0x57u, kMenuWordsRecipe = 0x59u;
     // How a copy is made and kept: a portrait never repeats, whatever its draw says; the menu's sides and middles do.
     inline bool titleRepeats(uint64_t contentHash)
     {
@@ -237,7 +284,7 @@ namespace toa::render
     inline uint8_t titleWrap(uint64_t contentHash, uint8_t wrap) { return titlePortrait(contentHash) && !titleRepeats(contentHash) ? uint8_t{0} : wrap; }
     inline uint64_t titleKey(uint64_t contentHash, uint8_t wrap)
     {
-        const uint64_t recipe = titleLogo(contentHash) ? kTitleLogoRecipe : titlePortrait(contentHash) ? kTitlePortraitRecipe : mapLand(contentHash) ? kMapLandRecipe : kTitleLibraryRecipe;
+        const uint64_t recipe = menuWords(contentHash) || shopRibbon(contentHash) != 0xffffffffu ? kMenuWordsRecipe : titleLogo(contentHash) ? kTitleLogoRecipe : titlePortrait(contentHash) ? kTitlePortraitRecipe : mapLand(contentHash) ? kMapLandRecipe : kTitleLibraryRecipe;
         return contentHash ^ (0x9E3779B97F4A7C15ull * (recipe * 4u + (titleWrap(contentHash, wrap) & 3u) + 1u));
     }
 }

@@ -66,7 +66,8 @@ namespace toa::overlay::panel_binds
     }
     inline bool same(std::string_view a, std::string_view b) { return lower(a) == lower(b); }
 
-    // One action: its keys, its controls on a gamepad, and what the page does not change (chords, the mouse).
+    // One action: its keys (a mouse button is one of them, by its whole binding), its controls on a gamepad, and what the
+    // page does not change (chords).
     struct Binding
     {
         std::vector<std::string> keys, pad, other;
@@ -74,6 +75,22 @@ namespace toa::overlay::panel_binds
         bool operator==(const Binding &) const = default;
     };
     using Bindings = std::array<Binding, kActions.size()>;
+
+    // The mouse buttons, as the launcher writes them and input::heldKeys names them.
+    struct MouseButton
+    {
+        const char *binding, *label;
+    };
+    inline constexpr std::array<MouseButton, 3> kMouseButtons{{{"Pointer-0/LeftButton", "Left mouse button"},
+                                                               {"Pointer-0/RightButton", "Right mouse button"},
+                                                               {"Pointer-0/MiddleButton", "Middle mouse button"}}};
+    inline const MouseButton *mouseButton(std::string_view text)
+    {
+        for (const MouseButton &button : kMouseButtons)
+            if (same(text, button.binding))
+                return &button;
+        return nullptr;
+    }
 
     inline Binding parse(std::string_view text)
     {
@@ -95,6 +112,8 @@ namespace toa::overlay::panel_binds
                 b.other.emplace_back(part);
             else if (low.size() > 9u && low.rfind("keyboard/", 0) == 0)
                 b.keys.emplace_back(part.substr(9u));
+            else if (const MouseButton *button = mouseButton(part))
+                b.keys.emplace_back(button->binding);
             else if (low.size() > 6u && low.rfind("sdl-", 0) == 0 && low[4] >= '0' && low[4] <= '7' && low[5] == '/')
             {
                 b.device = low[4] - '0';
@@ -111,7 +130,7 @@ namespace toa::overlay::panel_binds
         std::string out;
         const auto add = [&](const std::string &part) { out += (out.empty() ? "" : ";") + part; };
         for (const std::string &key : b.keys)
-            add("Keyboard/" + key);
+            add(mouseButton(key) ? key : "Keyboard/" + key);
         for (const std::string &element : b.pad)
             add("SDL-" + std::to_string(b.device) + "/" + element);
         for (const std::string &part : b.other)
@@ -225,6 +244,8 @@ namespace toa::overlay::panel_binds
             {"Minus", "-"}, {"Period", "."}, {"Slash", "/"}, {"Semicolon", ";"}, {"Equal", "="}, {"BracketLeft", "["},
             {"Backslash", "\\"}, {"BracketRight", "]"}, {"Apostrophe", "'"}, {"QuoteLeft", "`"}, {"Escape", "Esc"},
             {"NumLock", "Num Lock"}, {"ScrollLock", "Scroll Lock"}, {"Print", "Print Screen"}};
+        if (const MouseButton *button = mouseButton(name))
+            return button->label;
         for (const auto &k : kLabels)
             if (same(name, k.name))
                 return k.label;

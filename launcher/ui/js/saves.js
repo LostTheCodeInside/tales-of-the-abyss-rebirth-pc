@@ -362,7 +362,7 @@ function loadPicture(save, frame) {
   if (!save.thumb) return;
   const key = pictureKey(save);
   const show = (src) => {
-    if (!src || !frame.isConnected) return;
+    if (!src) return; // a kept picture comes before the frame is in the page
     frame.prepend(h('img', { class: 'save-card__img', src, alt: '', draggable: 'false' }));
     frame.classList.add('has-picture');
   };
@@ -374,7 +374,7 @@ function loadPicture(save, frame) {
     const src = reply?.png ? `data:image/png;base64,${reply.png}` : '';
     pictures.set(key, src);
     show(src);
-  }).catch(() => pictures.set(key, ''));
+  }).catch(() => {}); // not kept: asked again when the page is drawn again
 }
 
 function savePicture(save) {

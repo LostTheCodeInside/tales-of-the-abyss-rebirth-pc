@@ -511,8 +511,7 @@ button { font: inherit; }
 .volume-value { min-width: 64px; font-variant-numeric: tabular-nums; }
 .volume-value strong { font: var(--md-sys-typescale-title-medium); }
 /* Muted: the sliders and their values are off too (M3 disabled: 38 % of on-surface). */
-.row--volume.is-disabled .slider,
-.row--volume.is-disabled .volume-value { opacity: 0.38; }
+:is(.row--volume, .row--speed).is-disabled :is(.slider, .volume-value) { opacity: 0.38; }
 .scale-ticks {
   grid-column: 1 / -1;
   display: flex;
@@ -712,6 +711,7 @@ button { font: inherit; }
 
 /* Fast-forward: its choice under the name, so the row is taller than the others. */
 .binding--choice { padding-block: 12px; }
+.binding--choice .cap--pair { white-space: normal; text-align: center; height: auto; min-height: 30px; }
 .binding--choice .group { margin-top: 8px; }
 .binding--choice .bind + .override, .binding--choice .override + .override { margin-left: 10px; }
 
@@ -722,6 +722,8 @@ button { font: inherit; }
   padding: 16px 0 4px;
   text-align: center;
 }
+/* The box a mouse button is clicked in. */
+.capture--mouse { padding: 20px 16px 8px; border: 1px solid var(--md-sys-color-outline-variant); border-radius: var(--md-sys-shape-corner-large); cursor: pointer; }
 .capture__icon {
   display: grid;
   place-items: center;

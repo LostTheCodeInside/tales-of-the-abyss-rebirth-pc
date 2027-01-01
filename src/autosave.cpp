@@ -1,5 +1,6 @@
 #include "autosave.h"
 #include "l2_switch.h"
+#include "battle_subs.h"
 #include "render/warp_show_link.h"
 
 #include "runtime/ps2_save_state.h"
@@ -105,6 +106,7 @@ namespace
     void tick(uint64_t field, const uint8_t *rdram)
     {
         toa::l2_switch::fieldTick(rdram); // the runtime has one field hook: the L2 switch's battle-start latch rides here
+        toa::battle_subs::fieldTick(rdram);
         const uint32_t game = load32(rdram, kGamePtr);
         const uint32_t play = game != 0u ? load32(rdram, game + 0x3B8u) : 0u;
         // blk60-1220: battle (mode 8) for the frame-rate wrapper's battle lock (no in-betweens in battle)

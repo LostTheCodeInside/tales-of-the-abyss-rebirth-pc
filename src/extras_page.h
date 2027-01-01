@@ -81,16 +81,17 @@ namespace toa::extras_menu::page
         kBState = 0x00u, kBFocus = 0x04u, kBTab = 0x08u, kBSel = 0x0Cu /* one per tab */, kBTop = 0x1Cu /* one per tab */,
         kBMessage = 0x2Cu, kBPhase = 0x30u, kBPlaying = 0x34u, kBSecond = 0x38u, kBSlot = 0x3Cu, kBLabel = 0x40u, kBLabelTex = 0x44u,
         kBParams = 0x50u, kBColours = 0x80u, kBHelp = 0xA0u, kBLine = 0xD0u, kBWords = 0x110u,
+        kBMoviesWord = 0xF0u /* the fifth tab's name */, kBMoviesSel = 0x100u, kBMoviesTop = 0x104u, kBMoviesText = 0x108u /* its strings, on the game's heap */,
         kBTalk = 0x310u /* the log alone, opened over a talk */, kBLogText = 0x314u /* its strings, on the game's heap */,
         kBPlaces = 0x31Cu /* bits: the world map's place windows it took off the screen; the word before stays 0, an empty string */,
         kBEmpty = 0x318u, kBAch = 0x320u /* 1: the achievements' windows are open too */, kBAchText = 0x324u /* their strings, on the game's heap */,
-        kBAchGroup = 0x328u,
+        kBAchGroup = 0x328u, kBMovies = 0x32Cu /* 1: the page has the movies' tab; 0 in a page of an older save state */,
     };
-    constexpr uint32_t kLineBytes = 0x40u, kWordBytes = 0x18u;
+    constexpr uint32_t kLineBytes = 0x20u, kWordBytes = 0x18u;
     // The label (+0x40, +0x44) lives from the first open Library to the camp menu's close, the rest while the page is open.
 
     enum Focus : uint32_t { kTabs = 0u, kEntries = 1u };
-    enum Tab : uint32_t { kSkits = 0u, kMusic = 1u, kLog = 2u, kAch = 3u, kTabCount = 4u }; // the last one only with kBAch
+    enum Tab : uint32_t { kSkits = 0u, kMusic = 1u, kLog = 2u, kAch = 3u, kMovies = 4u, kTabCount = 5u }; // kAch only with kBAch, kMovies only with kBMovies (shown after the music)
     enum Colour : uint32_t { kCream = 0u, kRed = 1u, kInk = 2u, kSoft = 3u, kDeep = 4u, kColourCount = 5u };
     constexpr uint8_t kColours[kColourCount][4] = {{0x74, 0x6E, 0x5A, 0xFF}, {0x47, 0x15, 0x0E, 0xFF}, {0x2A, 0x1E, 0x14, 0xFF}, {0x40, 0x32, 0x24, 0xFF}, {0x4E, 0x28, 0x09, 0xFF}};
 
@@ -115,7 +116,7 @@ namespace toa::extras_menu::page
         "multiplier is on."
 #endif
     };
-    static_assert(kBWords + kWordCount * kWordBytes <= kBTalk && kBLogText + 8u <= kBPlaces && kBPlaces + 4u <= kBAch && kBAchGroup + 4u <= kBlockSize && kBColours + sizeof kColours <= kBHelp);
+    static_assert(kBWords + kWordCount * kWordBytes <= kBTalk && kBLogText + 8u <= kBPlaces && kBPlaces + 4u <= kBAch && kBMovies + 4u <= kBlockSize && kBLine + kLineBytes <= kBMoviesWord && kBMoviesText + 4u <= kBWords && kBColours + sizeof kColours <= kBHelp);
 
     // The page in the menu's 640 x 480 units (the approved drawing).
     constexpr float kPanelX = 24.0f, kPanelY = 40.0f, kListX = 258.0f, kListY = 40.0f;
@@ -128,9 +129,7 @@ namespace toa::extras_menu::page
     // last, so that a page in an older save state still fits.
     constexpr uint32_t kTabText = 1u, kLineText = 4u, kPanelTexts = 5u, kAchTabText = kPanelTexts, kNoticeText = kAchTabText + 1u, kNoticeTexts = 3u;
     constexpr uint32_t kTabLights = 0u, kAchTabLight = 15u; // its sprites: lights, tabs, the box; then the fourth tab's
-    constexpr uint32_t tabText(uint32_t t) { return t == kAch ? kAchTabText : kTabText + t; }
-    constexpr uint32_t tabLight(uint32_t t) { return t == kAch ? kAchTabLight : kTabLights + t; }
-    constexpr uint32_t kBandText = kVisible, kListTexts = kVisible + 1u, kHelpTexts = 8u;
+    constexpr uint32_t kBandText = kVisible, kListTexts = kVisible + 1u, kLengthText = kListTexts /* the movies' lengths, one per row */, kHelpTexts = 8u;
     constexpr uint32_t kMessageFrames = 150u;
 
     // --- guest memory -----------------------------------------------------------------------------------------------
@@ -158,6 +157,11 @@ namespace toa::extras_menu::page
     inline uint32_t colour(Colour c) { return at(kBColours, c); }
     inline uint32_t sprite(uint32_t window, uint32_t i) { return rd(window + kWSprites) + i * kSpriteSize; }
     inline uint32_t text(uint32_t window, uint32_t i) { return rd(window + kWTexts) + i * kTextSize; }
+    // The movies' tab came later than the others: its row and top have places of their own, and its parts are the panel's last.
+    inline uint32_t rowAt(uint32_t t) { return t == kMovies ? at(kBMoviesSel) : at(kBSel, t); }
+    inline uint32_t topAt(uint32_t t) { return t == kMovies ? at(kBMoviesTop) : at(kBTop, t); }
+    inline uint32_t tabText(uint32_t t) { return t == kMovies ? (get(kBAch) != 0u ? kNoticeText + kNoticeTexts : kPanelTexts) : t == kAch ? kAchTabText : kTabText + t; }
+    inline uint32_t tabLight(uint32_t t) { return t == kMovies ? kAchTabLight + (get(kBAch) != 0u ? 2u : 0u) : t == kAch ? kAchTabLight : kTabLights + t; }
     inline bool ours() { return get(kBState) == kMagic; }
 
     // --- steps ------------------------------------------------------------------------------------------------------

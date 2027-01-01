@@ -1,6 +1,337 @@
 {
   "format": 1,
-  "start": {
-    "program": ["toa_launcher.exe", "toa_launcher", "Tales of the Abyss.app"]
-  }
+  "inputs": [{"id": "game", "label": "Disc image", "help": "Choose your USA or Japanese Tales of the Abyss disc image (.iso).", "formats": [{"type": "file", "extensions": ["iso"]}], "check": {"iso9660": "SYSTEM.CNF", "ids": ["SLUS-21386", "SLPS-25586"]}}],
+  "start": {"program": ["toa_launcher.exe", "toa_launcher", "Tales of the Abyss.app"], "args": ["--play", "{input:game}"], "opens": "game"},
+  "config": [{"id": "main", "format": "ini", "file": [{"path": "{install}/toa.ini"}]}],
+  "settings": [
+    {
+      "id": "mode",
+      "label": "Display mode",
+      "group": "Screen",
+      "defaults": {"Display/Mode": "windowed"},
+      "choices": [
+        {"label": "Windowed", "set": {"Display/Mode": "windowed"}},
+        {"label": "Borderless full screen", "set": {"Display/Mode": "borderless"}}
+      ]
+    },
+    {
+      "id": "widescreen",
+      "label": "Widescreen",
+      "group": "Screen",
+      "defaults": {"Display/Widescreen": "off"},
+      "choices": [
+        {"label": "Off", "set": {"Display/Widescreen": "off"}},
+        {"label": "16:10", "set": {"Display/Widescreen": "16:10"}},
+        {"label": "16:9", "set": {"Display/Widescreen": "16:9"}},
+        {"label": "21:9", "set": {"Display/Widescreen": "21:9"}},
+        {"label": "3440×1440", "set": {"Display/Widescreen": "43:18"}},
+        {"label": "32:9", "set": {"Display/Widescreen": "32:9"}}
+      ]
+    },
+    {
+      "id": "aspect",
+      "label": "Aspect ratio",
+      "group": "Screen",
+      "defaults": {"Display/Aspect": "4:3"},
+      "when": {"Display/Widescreen": "off"},
+      "choices": [
+        {"label": "4:3", "set": {"Display/Aspect": "4:3"}},
+        {"label": "16:9", "set": {"Display/Aspect": "16:9"}},
+        {"label": "Fill window", "set": {"Display/Aspect": "stretch"}}
+      ]
+    },
+    {
+      "id": "framerate",
+      "label": "Frame rate",
+      "group": "Screen",
+      "defaults": {"Display/FrameRate": "auto"},
+      "choices": [
+        {"label": "Auto (monitor)", "set": {"Display/FrameRate": "auto"}},
+        {"label": "60", "set": {"Display/FrameRate": "60"}},
+        {"label": "120", "set": {"Display/FrameRate": "120"}}
+      ]
+    },
+    {
+      "id": "field60",
+      "label": "60 FPS in towns and dungeons",
+      "group": "Screen",
+      "defaults": {"Game/Field60": "1"},
+      "choices": [
+        {"label": "Off", "set": {"Game/Field60": "0"}},
+        {"label": "On", "set": {"Game/Field60": "1"}}
+      ]
+    },
+    {
+      "id": "fpscounter",
+      "label": "Frame rate counter",
+      "group": "Screen",
+      "defaults": {"Display/FpsCounter": "0"},
+      "choices": [
+        {"label": "Off", "set": {"Display/FpsCounter": "0"}},
+        {"label": "On", "set": {"Display/FpsCounter": "1"}}
+      ]
+    },
+    {
+      "id": "vsync",
+      "label": "Vertical sync",
+      "group": "Screen",
+      "defaults": {"Display/Vsync": "2"},
+      "when": {"Display/Renderer": "pcsx2"},
+      "choices": [
+        {"label": "Off", "set": {"Display/Vsync": "0"}},
+        {"label": "On", "set": {"Display/Vsync": "1"}},
+        {"label": "Fast", "set": {"Display/Vsync": "2"}}
+      ]
+    },
+    {
+      "id": "renderer",
+      "label": "Renderer",
+      "group": "Graphics",
+      "defaults": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Native Vulkan", "set": {"Display/Renderer": "native-vk"}},
+        {"label": "PCSX2 GS", "set": {"Display/Renderer": "pcsx2"}}
+      ]
+    },
+    {
+      "id": "scale",
+      "label": "Internal resolution",
+      "group": "Graphics",
+      "defaults": {"Display/Scale": "auto"},
+      "choices": [
+        {"label": "Auto (monitor)", "set": {"Display/Scale": "auto"}},
+        {"label": "1×", "set": {"Display/Scale": "1"}},
+        {"label": "2×", "set": {"Display/Scale": "2"}},
+        {"label": "3×", "set": {"Display/Scale": "3"}},
+        {"label": "4×", "set": {"Display/Scale": "4"}},
+        {"label": "5×", "set": {"Display/Scale": "5"}},
+        {"label": "6×", "set": {"Display/Scale": "6"}},
+        {"label": "7×", "set": {"Display/Scale": "7"}},
+        {"label": "8×", "set": {"Display/Scale": "8"}}
+      ]
+    },
+    {
+      "id": "nativepresentsharp",
+      "label": "Sharp scaling",
+      "group": "Graphics",
+      "defaults": {"Display/NativePresentSharp": "1"},
+      "when": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Off", "set": {"Display/NativePresentSharp": "0"}},
+        {"label": "On", "set": {"Display/NativePresentSharp": "1"}}
+      ]
+    },
+    {
+      "id": "fxaa",
+      "label": "Anti-aliasing (FXAA)",
+      "group": "Graphics",
+      "defaults": {"Display/FXAA": "1"},
+      "when": {"Display/Renderer": "pcsx2"},
+      "choices": [
+        {"label": "Off", "set": {"Display/FXAA": "0"}},
+        {"label": "On", "set": {"Display/FXAA": "1"}}
+      ]
+    },
+    {
+      "id": "nativetexupscale",
+      "label": "Texture upscaling",
+      "group": "Graphics",
+      "defaults": {"Display/NativeTexUpscale": "off"},
+      "when": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Off", "set": {"Display/NativeTexUpscale": "off"}},
+        {"label": "xBRZ", "set": {"Display/NativeTexUpscale": "xbrz2"}},
+        {"label": "Hybrid", "set": {"Display/NativeTexUpscale": "hybrid2"}},
+        {"label": "AI", "set": {"Display/NativeTexUpscale": "esrgan"}}
+      ]
+    },
+    {
+      "id": "nativetexfilter",
+      "label": "Close-up textures",
+      "group": "Graphics",
+      "defaults": {"Display/NativeTexFilter": "off"},
+      "when": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Smooth", "set": {"Display/NativeTexFilter": "off"}},
+        {"label": "Sharp", "set": {"Display/NativeTexFilter": "cubic"}}
+      ]
+    },
+    {
+      "id": "nativeanisotropy",
+      "label": "Anisotropic filtering",
+      "group": "Graphics",
+      "defaults": {"Display/NativeAnisotropy": "0"},
+      "when": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Off", "set": {"Display/NativeAnisotropy": "0"}},
+        {"label": "2×", "set": {"Display/NativeAnisotropy": "2"}},
+        {"label": "4×", "set": {"Display/NativeAnisotropy": "4"}},
+        {"label": "8×", "set": {"Display/NativeAnisotropy": "8"}},
+        {"label": "16×", "set": {"Display/NativeAnisotropy": "16"}}
+      ]
+    },
+    {
+      "id": "anisotropy",
+      "label": "Anisotropic filtering",
+      "group": "Graphics",
+      "defaults": {"Display/Anisotropy": "0"},
+      "when": {"Display/Renderer": "pcsx2"},
+      "choices": [
+        {"label": "Off", "set": {"Display/Anisotropy": "0"}},
+        {"label": "2×", "set": {"Display/Anisotropy": "2"}},
+        {"label": "4×", "set": {"Display/Anisotropy": "4"}},
+        {"label": "8×", "set": {"Display/Anisotropy": "8"}},
+        {"label": "16×", "set": {"Display/Anisotropy": "16"}}
+      ]
+    },
+    {
+      "id": "nativehdtext",
+      "label": "Sharp text",
+      "group": "Graphics",
+      "defaults": {"Display/NativeHdText": "0"},
+      "when": {"Display/Renderer": "native-vk"},
+      "choices": [
+        {"label": "Off", "set": {"Display/NativeHdText": "0"}},
+        {"label": "On", "set": {"Display/NativeHdText": "1"}}
+      ]
+    },
+    {
+      "id": "texturepack",
+      "label": "Use the texture pack",
+      "group": "Graphics",
+      "defaults": {"Display/TexturePack": "1"},
+      "choices": [
+        {"label": "Off", "set": {"Display/TexturePack": "0"}},
+        {"label": "On", "set": {"Display/TexturePack": "1"}}
+      ]
+    },
+    {
+      "id": "textureprecache",
+      "label": "Load all at start",
+      "group": "Graphics",
+      "defaults": {"Display/TexturePrecache": "0"},
+      "when": {"Display/Renderer": "pcsx2", "Display/TexturePack": "1"},
+      "choices": [
+        {"label": "Off", "set": {"Display/TexturePrecache": "0"}},
+        {"label": "On", "set": {"Display/TexturePrecache": "1"}}
+      ]
+    },
+    {
+      "id": "skipintro",
+      "label": "Skip intro",
+      "group": "Game",
+      "defaults": {"Game/SkipIntro": "0"},
+      "choices": [
+        {"label": "Off", "set": {"Game/SkipIntro": "0"}},
+        {"label": "On", "set": {"Game/SkipIntro": "1"}}
+      ]
+    },
+    {
+      "id": "buttonicons",
+      "label": "Button icons",
+      "group": "Game",
+      "defaults": {"Input/ButtonIcons": "playstation"},
+      "choices": [
+        {"label": "Auto", "set": {"Input/ButtonIcons": "auto"}},
+        {"label": "PlayStation", "set": {"Input/ButtonIcons": "playstation"}},
+        {"label": "Xbox", "set": {"Input/ButtonIcons": "xbox"}},
+        {"label": "Keyboard", "set": {"Input/ButtonIcons": "keyboard"}}
+      ]
+    },
+    {
+      "id": "extraartes",
+      "label": "Second artes page",
+      "group": "Game",
+      "defaults": {"Game/ExtraArtes": "0"},
+      "choices": [
+        {"label": "Off", "set": {"Game/ExtraArtes": "0"}},
+        {"label": "On", "set": {"Game/ExtraArtes": "1"}}
+      ]
+    },
+    {
+      "id": "l2switch",
+      "label": "Quick character switch",
+      "group": "Game",
+      "defaults": {"Game/L2Switch": "0"},
+      "choices": [
+        {"label": "Off", "set": {"Game/L2Switch": "0"}},
+        {"label": "Previous and next", "set": {"Game/L2Switch": "1"}},
+        {"label": "One direction per character", "set": {"Game/L2Switch": "2"}}
+      ]
+    },
+    {
+      "id": "battlesubs",
+      "label": "Battle subtitles",
+      "group": "Game",
+      "defaults": {"Game/BattleSubs": "1"},
+      "choices": [
+        {"label": "Off", "set": {"Game/BattleSubs": "0"}},
+        {"label": "Mystic Artes and victory", "set": {"Game/BattleSubs": "1"}},
+        {"label": "All", "set": {"Game/BattleSubs": "2"}}
+      ]
+    },
+    {
+      "id": "autosaveicon",
+      "label": "Autosave icon",
+      "group": "Game",
+      "defaults": {"Game/AutosaveIcon": "1"},
+      "choices": [
+        {"label": "Off", "set": {"Game/AutosaveIcon": "0"}},
+        {"label": "On", "set": {"Game/AutosaveIcon": "1"}}
+      ]
+    },
+    {
+      "id": "mute",
+      "label": "Mute",
+      "group": "Sound",
+      "defaults": {"Audio/Mute": "0"},
+      "choices": [
+        {"label": "Off", "set": {"Audio/Mute": "0"}},
+        {"label": "On", "set": {"Audio/Mute": "1"}}
+      ]
+    },
+    {
+      "id": "musicvolume",
+      "label": "Music",
+      "group": "Sound",
+      "defaults": {"Audio/MusicVolume": "100"},
+      "when": {"Audio/Mute": "0"},
+      "slider": {"key": "Audio/MusicVolume", "min": 0, "max": 100, "step": 5, "format": "%.0f"}
+    },
+    {
+      "id": "effectsvolume",
+      "label": "Sound effects",
+      "group": "Sound",
+      "defaults": {"Audio/EffectsVolume": "100"},
+      "when": {"Audio/Mute": "0"},
+      "slider": {"key": "Audio/EffectsVolume", "min": 0, "max": 100, "step": 5, "format": "%.0f"}
+    },
+    {
+      "id": "voicevolume",
+      "label": "Voices",
+      "group": "Sound",
+      "defaults": {"Audio/VoiceVolume": "100"},
+      "when": {"Audio/Mute": "0"},
+      "slider": {"key": "Audio/VoiceVolume", "min": 0, "max": 100, "step": 5, "format": "%.0f"}
+    },
+    {
+      "id": "movievolume",
+      "label": "Movies",
+      "group": "Sound",
+      "defaults": {"Audio/MovieVolume": "100"},
+      "when": {"Audio/Mute": "0"},
+      "slider": {"key": "Audio/MovieVolume", "min": 0, "max": 100, "step": 5, "format": "%.0f"}
+    }
+  ],
+  "saves": [
+    "{install}/memcards",
+    "{install}/memcards-jp",
+    "{install}/savedata/SLUS-21386",
+    "{install}/savedata/SLPS-25586",
+    "{install}/achievements.json",
+    "{install}/achievements.bak.json",
+    "{install}/achievements.damaged.json",
+    "{install}/heard-tracks-SLUS-21386.txt",
+    "{install}/heard-tracks-SLPS-25586.txt"
+  ]
 }

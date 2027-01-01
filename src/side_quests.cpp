@@ -44,14 +44,16 @@ namespace
     constexpr uint32_t kClears = TOA_A(0x615670u); // != 0: a cleared game is on the card (title_menu.cpp)
     constexpr uint32_t kMenuOpen = TOA_A(0x638A04u), kMapTable = TOA_A(0x5D7B10u), kTitleRuns = TOA_A(0x567F70u);
     constexpr uint32_t kCharactersOff = 0x690u, kCharacterSize = 0x350u, kTitlesOff = 0x14u;
-    constexpr uint32_t kGameSize = 0x4E148u, kStoryOff = 0x58u, kModeOff = 0x3ACu, kNextMapOff = 0x3C4u;
+    constexpr uint32_t kGameSize = 0x4E148u, kStoryOff = 0x58u, kPartyOff = 0x661u, kModeOff = 0x3ACu, kNextMapOff = 0x3C4u;
     constexpr uint32_t kVarCount = 4096u, kProgressVar = 0x88u, kNgPlusFlag = 2013u;
     constexpr uint32_t kLockOff = 0x264u, kTalkOff = 0x8u;
     constexpr uint32_t kMapCount = 650u, kTitleMap = 648u, kWorldMap = 8000u;
+    constexpr uint32_t kNoMap = 0xFFFFFFu; // the current map while a door changes it (some 11 ticks)
     constexpr uint32_t kModeField = 6u, kModeWorldMap = 9u;
     constexpr size_t kGroupFrom = 3u; // this many new quests waiting to be told: one message for all
     constexpr double kControlSettle = 1.0; // s of free control before a message shows
     constexpr double kToastSeconds = 4.0, kNoteSeconds = 3.0, kShownEnough = 2.5;
+    constexpr double kNoteEnough = 1.0; // a note cut off by a door after this long is not shown again behind it
 
     bool inRam(uint32_t at, uint32_t size) { return at >= 0x100000u && at < PS2_RAM_SIZE && size <= PS2_RAM_SIZE - at; }
 
@@ -259,7 +261,7 @@ namespace
             Note,
         } kind;
         size_t quest = 0u, part = 0u;
-        uint32_t town = 0u;                     // Note: the town it belongs to
+        uint32_t area = 0u;                     // Note: the place it belongs to
         std::bitset<tb::kQuestCount> quests{};  // Group: which
         size_t count = 0u;                      // Group: how many were open when it came on screen
         double shown = 0.0;
@@ -269,6 +271,7 @@ namespace
     {
         std::string name;  // as the panel draws it
         uint32_t id = 0u;  // the same for all maps of a town (0: the map has no name)
+        uint32_t area = 0u; // the same for all maps of a place, its houses and castle with names of their own too (0: none)
         bool drawn = false; // the panel's fonts have all of it
     };
 
@@ -292,7 +295,7 @@ namespace
         std::array<bool, tb::kPartCount> toldLast{};
         uint32_t lastP = 0u;
         bool lastNgPlus = false;
-        uint32_t notedTown = 0u;
+        std::vector<uint32_t> noted; // the places (Town::area) whose note was due since the world map
         // messages
         std::deque<Queued> queue;
         bool showing = false;
@@ -308,6 +311,7 @@ namespace
     bool shown(size_t q) { return g.mode == Mode::All || (g.mode == Mode::Missable && g.now.quest[q].missable); }
     bool isOpen(tb::Status s) { return s == tb::Status::Open || s == tb::Status::LastChance; }
     uint32_t townOf(uint32_t map) { return map < kMapCount ? g.town[map].id : 0u; }
+    uint32_t areaOf(uint32_t map) { return map < kMapCount ? g.town[map].area : 0u; }
 
     size_t openCount(const std::bitset<tb::kQuestCount> &quests)
     {
@@ -455,6 +459,10 @@ namespace
             std::vector<std::string> seen; // the towns so far, as the disc has them
             for (uint32_t map = 0u; map < kMapCount; ++map)
             {
+                // the disc's own map name starts with its place: cap_t00e, cap_i05_01 = Baticul and its castle
+                const std::string file = r.text(r.u32(table + 20u * map));
+                if (file.size() > 4u && file[3] == '_')
+                    g.town[map].area = uint32_t(uint8_t(file[0])) << 16 | uint32_t(uint8_t(file[1])) << 8 | uint8_t(file[2]);
                 std::string place = r.text(r.u32(table + 20u * townMap(map) + 4u));
 #if defined(TOA_REGION_JP) && TOA_REGION_JP
                 if (const size_t space = std::min(place.find("\x81\x40"), place.find(' ')); space != std::string::npos)
@@ -549,7 +557,7 @@ namespace
             g.now = tb::Result{};
         g.queue.clear();
         g.showing = false;
-        g.notedTown = 0u;
+        g.noted.clear();
     }
 
     void evaluate(const Sample &s)
@@ -586,20 +594,20 @@ namespace
             else if (openNew && now.done == 0u && now.status == tb::Status::Open) // no message for the next part of a quest
                 enqueue({.kind = Queued::Kind::Available, .quest = q, .part = part});
         }
-        // the note on entering a town: its most urgent open quest, once per visit (leaving = the world map or another town;
-        // maps without a name do not count)
-        const uint32_t town = townOf(s.map);
-        if (s.map >= kWorldMap)
-            g.notedTown = 0u;
-        if (town != 0u && town != g.notedTown)
+        // the note on entering a place: its most urgent open quest, once until the world map is reached again. Its houses and
+        // the areas behind its doors (Daath and the headquarters under it) do not start it over.
+        const uint32_t area = areaOf(s.map);
+        if (s.map >= kWorldMap && s.map != kNoMap)
+            g.noted.clear();
+        if (area != 0u && std::find(g.noted.begin(), g.noted.end(), area) == g.noted.end())
         {
-            g.notedTown = town;
+            g.noted.push_back(area);
             size_t best = 0u, bestPart = 0u;
             int rank = 0;
             for (size_t q = 0; q < tb::kQuestCount; ++q)
                 for (size_t i = tb::kFirst[q]; i < tb::kFirst[q + 1u]; ++i)
                 {
-                    const int r = !isOpen(g.now.part[i]) || townOf(tb::kParts[i].place) != town ? 0
+                    const int r = !isOpen(g.now.part[i]) || areaOf(tb::kParts[i].place) != area ? 0
                                   : g.now.part[i] == tb::Status::LastChance                    ? 3
                                   : g.now.quest[q].missable                                    ? 2
                                                                                                : 1;
@@ -608,11 +616,11 @@ namespace
                 }
             if (rank != 0)
             {
-                // a stale note of another town goes
+                // a stale note of another place goes
                 g.queue.erase(std::remove_if(g.queue.begin() + (g.showing && !g.queue.empty() ? 1 : 0), g.queue.end(),
                                              [](const Queued &q) { return q.kind == Queued::Kind::Note; }),
                               g.queue.end());
-                enqueue({.kind = Queued::Kind::Note, .quest = best, .part = bestPart, .town = town});
+                enqueue({.kind = Queued::Kind::Note, .quest = best, .part = bestPart, .area = area});
             }
         }
     }
@@ -652,6 +660,30 @@ uint32_t openPlaces(std::vector<Place> &out, uint32_t seen)
     const std::lock_guard<std::mutex> lock(g_placesLock);
     out = g_places;
     return g_placesSerial.load(std::memory_order_relaxed);
+}
+
+bool steps(Steps &out)
+{
+    static_assert(area_goals::kSideQuestParts == tb::kPartCount && tb::kPartCount < area_goals::kStory && tb::kQuestCount < area_goals::kStory); // made for this kParts
+    Sample now;
+    if (!g.installed || !take(g.ram, now) || now.facts.p == 0u)
+        return false;
+    out.progress = now.facts.p;
+    static_assert(tb::kStoryBytes * 8u == uint32_t(area_goals::kParty) && std::tuple_size_v<decltype(out.flags)> == tb::kStoryBytes + 1u);
+    std::copy(now.facts.story.begin(), now.facts.story.end(), out.flags.begin());
+    Reader r{g.ram};
+    const uint32_t party = (r.u32(kGamePtr) & 0x1FFFFFFu) + kPartyOff; // take() has checked it
+    out.flags.back() = 0u;
+    for (uint32_t i = 0u; i < tb::kCharacters; ++i)
+        if (const uint8_t who = r.u8(party + i); who >= 1u && who <= tb::kCharacters)
+            out.flags.back() |= uint8_t(1u << who);
+    out.parts.clear();
+    if (g.mode != Mode::Off && g.haveCommitted && g.committed.facts.p != 0u)
+        for (size_t q = 0; q < tb::kQuestCount; ++q)
+            for (size_t i = tb::kFirst[q]; i < tb::kFirst[q + 1u]; ++i)
+                if (isOpen(g.now.part[i]) && shown(q) && questReady(q))
+                    out.parts.push_back({uint8_t(i), g.now.part[i] == tb::Status::LastChance, uint8_t(q)});
+    return true;
 }
 
 MainQuest mainQuestPlace()
@@ -763,12 +795,12 @@ void frame()
         g.controlSince = t0;
     g.controlNow = control;
     const bool settled = control && std::chrono::duration<double>(t0 - g.controlSince).count() >= kControlSettle;
-    // drop fronts that no longer apply, in one loop: a note whose town was left (even while on screen), and a waiting
+    // drop fronts that no longer apply, in one loop: a note whose place was left (even while on screen), and a waiting
     // toast whose part is no longer open (done or missed meanwhile)
     while (!g.queue.empty())
     {
         const Queued &f = g.queue.front();
-        const bool left = f.kind == Queued::Kind::Note && agreed && townOf(a.map) != f.town;
+        const bool left = f.kind == Queued::Kind::Note && agreed && a.map != kNoMap && areaOf(a.map) != f.area;
         const bool stale = !g.showing && f.kind != Queued::Kind::Note &&
                            (f.kind == Queued::Kind::Group ? openCount(f.quests) == 0u : !isOpen(g.now.part[f.part]));
         if (!left && !stale)
@@ -804,7 +836,7 @@ void frame()
         else if (g.showing)
         {
             g.showing = false; // a talk, event, menu or battle: off at once
-            if (q.shown >= kShownEnough)
+            if (q.shown >= (q.kind == Queued::Kind::Note ? kNoteEnough : kShownEnough))
                 g.queue.pop_front();
         }
     }

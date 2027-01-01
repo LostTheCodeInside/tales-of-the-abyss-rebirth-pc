@@ -105,20 +105,27 @@ target_sources(toa PRIVATE extra_artes.cpp) # second page of artes (issue 12), o
 target_sources(toa PRIVATE l2_switch.cpp) # L2 + D-pad character switch in battle, off by default
 target_sources(toa PRIVATE mystic_place.cpp) # Innocent Shine / Mystic Cage after a Mystic Arte extension (issue 11)
 target_sources(toa PRIVATE battle_end.cpp) # a battle that ends while an enemy lets a spell go
+target_sources(toa PRIVATE battle_retry.cpp) # a lost battle: Retry, Load Game, Title Screen
 target_sources(toa PRIVATE battle_shake.cpp) # the camera shake in battle at half height, on by default
-target_sources(toa PRIVATE battle_subs.cpp) # subtitles for battle voices, on by default; without generated/battle_subs_text.inc nothing is bound
+target_sources(toa PRIVATE battle_subs.cpp victory_faces.cpp) # subtitles for battle voices, on by default; without generated/battle_subs_text.inc nothing is bound
 target_sources(toa PRIVATE npc_unstick.cpp) # GitHub #23: a held scene's NPC stuck short of its walk target
 set_source_files_properties(recomp_launcher.cpp TARGET_DIRECTORY toa PROPERTIES COMPILE_DEFINITIONS "TOA_VERSION=\"${CMAKE_PROJECT_VERSION}\"")
+target_sources(toa PRIVATE direct_log.cpp)
 target_sources(toa PRIVATE achievements.cpp recomp_launcher.cpp) # achievements, read from the game's own records (achievements.json)
 target_sources(toa PRIVATE side_quests.cpp) # side-quest markers (toasts, area notes, the panel's Side quests tab)
 target_sources(toa PRIVATE sq_map_marks.cpp) # their marks on the 2D world map
+target_sources(toa PRIVATE goal_tag.cpp) # and where the story goes on, by name in the camp menu
 target_sources(toa PRIVATE wm_tiles.cpp) # the world map drops ground tiles without waiting
 target_sources(toa PRIVATE skit_player.cpp extras_label.cpp extras_menu.cpp heard_tracks.cpp bgm_player.cpp) # camp menu: Library > Extras (skits to replay, music)
 target_sources(toa PRIVATE text_log.cpp log_page.cpp ach_page.cpp) # the message windows' last lines (backlog)
+target_sources(toa PRIVATE load_tips.cpp) # a tip card while a save loads
+target_sources(toa PRIVATE area_map.cpp area_plan.cpp overlay/area_ring.cpp) # the small map of towns and dungeons
 target_sources(toa PRIVATE skit_fix.cpp) # the skit "Poor Thing" (issue 34)
 target_sources(toa PRIVATE endroll_text.cpp) # a staff roll text without a last line end (issue 49)
 target_sources(toa PRIVATE sound_menu.cpp) # Config > Sound: the Movies row (issue 11)
 target_sources(toa PRIVATE battle_difficulty.cpp) # Config > Battle Difficulty: Chaos
+target_sources(toa PRIVATE option_rows.cpp auto_text.cpp encounters.cpp) # Config: Text Auto-Advance and Encounters
+target_sources(toa PRIVATE world_camera.cpp) # the mouse turns the world map's camera
 target_sources(toa PRIVATE party_ai.cpp) # the allies the computer plays, on Unknown and Chaos
 # imstb_truetype.h for the panel raster only: the rest of toa (host_ui.cpp, the debug panel) uses the runtime's imgui.h.
 set_source_files_properties(overlay/panel_raster.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/thirdparty/pcsx2/3rdparty/imgui/include")

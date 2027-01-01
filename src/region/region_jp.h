@@ -445,6 +445,7 @@ namespace toa_region_jp
         {0x005D65BCu, 0x005D86FCu}, // pair15 src/fast_load.cpp
         {0x005D6570u, 0x005D86B0u}, // gp src/wide_rooms.h (TEST_1 value, in sub_001A75B8)
         {0x005D66ECu, 0x005D8A20u}, // pair src/cutscene_skip.cpp (movie skip byte, addr_pairs gp)
+        {0x005D66F0u, 0x005D8A24u}, // the movie that plays (skit_player), beside its skip byte
         {0x005D68CCu, 0x005D77A4u}, // pair4 wm_music.cpp main BGM ADX id
         {0x005D7B70u, 0x005D9D38u}, // achievements.cpp, item table object (its word is read by the same functions)
         {0x005D7808u, 0x005D99D0u}, // pair1003 src/fast_load.cpp
@@ -541,6 +542,11 @@ namespace toa_region_jp
         {0x005D5020u, 0x005D6A50u}, // dialogue log
         {0x005D5080u, 0x005D6AB0u}, // achievements page
         {0x005D50E0u, 0x005D6B10u}, // achievements page
+        {0x002C77E0u, 0x003625A0u}, // battle retry
+        {0x00317840u, 0x003B48A0u}, // battle retry
+        {0x00337FA0u, 0x00124FF0u}, // battle retry
+        {0x0064D340u, 0x0064FB00u}, // battle retry
+        {0x005F4EB0u, 0x005F77B0u}, // battle retry
         {0x002CDF00u, 0x00368CC0u}, // dialogue log
         {0x002CE020u, 0x00368DE0u}, // dialogue log
         {0x002CE0A0u, 0x00368E60u}, // dialogue log
@@ -574,6 +580,8 @@ namespace toa_region_jp
         {0x0031BAE0u, 0x003B87F0u}, // dialogue log, windows of the map
         {0x0031B0C0u, 0x003B7DD0u}, // skit replay and Extras page
         {0x00317A10u, 0x003B4A70u}, // idle skits (skit_fix)
+        {0x00336EA0u, 0x00123EF0u}, // does a sequenced track play (skit_player)
+        {0x00537BA0u, 0x0053D7A0u}, // file names of the movies (skit_player): the same names on both discs
         {0x002B0600u, 0x0034B230u}, // the staff roll's step (endroll_text)
         {0x0037FDE0u, 0x003021D0u}, // Config > Sound (sound_menu)
         {0x003801B0u, 0x003025A0u}, // Config > Sound (sound_menu)
@@ -592,6 +600,9 @@ namespace toa_region_jp
         {0x00615C68u, 0x0064CB38u}, // Config > Sound (sound_menu)
         {0x005BAC00u, 0x00585180u}, // Config > Sound (sound_menu)
         {0x0033D4B0u, 0x002BF500u}, // skit replay and Extras page
+        {0x0039CEB0u, 0x0031EB30u}, // World Map page, wide Zoom view
+        {0x0039DDF0u, 0x0031FA70u},
+        {0x005D4060u, 0x005D5910u},
         {0x00340910u, 0x002C2BB0u}, // skit replay and Extras page
         {0x00340CE0u, 0x002C30E0u}, // skit replay and Extras page
         {0x00342E90u, 0x002C53F0u}, // skit replay and Extras page
@@ -640,6 +651,8 @@ namespace toa_region_jp
         {0x00341130u, 0x002C3530u}, // skit replay and Extras page
         {0x00340E50u, 0x002C3250u}, // skit replay and Extras page
         {0x005D7A28u, 0x005D9BF0u}, // skit replay and Extras page
+        {0x0020B2A0u, 0x00219620u}, // wide_hide.h: a model's update
+        {0x00290060u, 0x0029E250u}, // wide_hide.h: a character's draw, slot 3 of its table
         {0x005E5960u, 0x005E8270u}, // skit replay and Extras page
         {0x00308900u, 0x003A5940u}, // widescreen.h, skits
         {0x00308D60u, 0x003A5DA0u}, // widescreen.h, skits
@@ -724,6 +737,23 @@ namespace toa_region_jp
         {0x0022CEC0u, 0x0023B1D0u}, // src/ee_native.cpp
         {0x00291F58u, 0x002A0148u}, // src/ee_native.cpp
         {0x00291F70u, 0x002A0160u}, // src/ee_native.cpp
+        {0x0029C780u, 0x002AA950u}, // src/auto_text.cpp
+        {0x0029D400u, 0x002AB5D0u}, // src/auto_text.cpp
+        {0x0029DE20u, 0x002AC000u}, // src/auto_text.cpp
+        {0x002A3560u, 0x002B1720u}, // src/auto_text.cpp
+        {0x00346380u, 0x002C8970u}, // src/option_rows.cpp
+        {0x0037B490u, 0x002FD8A0u}, // src/option_rows.cpp
+        {0x0037C070u, 0x002FE480u}, // src/option_rows.cpp
+        {0x0037E260u, 0x00300650u}, // src/option_rows.cpp
+        {0x005D7C10u, 0x005D9DD8u}, // src/auto_text.cpp
+        {0x006A53D0u, 0x006A7720u}, // src/encounters.cpp
+        {0x0037AAA0u, 0x002FCEB0u}, // the goal in the camp menu (goal_tag)
+        {0x0037AAE0u, 0x002FCEF0u}, // the goal in the camp menu (goal_tag)
+        {0x0037AB10u, 0x002FCF20u}, // the goal in the camp menu (goal_tag)
+        {0x00550350u, 0x0054E380u}, // the goal in the camp menu (goal_tag)
+        {0x005504B0u, 0x0054E4E0u}, // the goal in the camp menu (goal_tag)
+        {0x0055AF20u, 0x00558F70u}, // the goal in the camp menu (goal_tag)
+        {0x0055C090u, 0x0055A0E0u}, // the goal in the camp menu (goal_tag)
     };
     consteval uint32_t address(uint32_t usa)
     {
@@ -892,6 +922,7 @@ namespace toa_region_jp
 #define sub_00340E90_0x340e90 sub_002C3290_0x2c3290
 #define sub_0031B0C0_0x31b0c0 sub_003B7DD0_0x3b7dd0
 #define sub_00317A10_0x317a10 sub_003B4A70_0x3b4a70
+#define sub_00336EA0_0x336ea0 sub_00123EF0_0x123ef0
 #define sub_002B0600_0x2b0600 sub_0034B230_0x34b230
 #define sub_0037FDE0_0x37fde0 sub_003021D0_0x3021d0
 #define sub_003801B0_0x3801b0 sub_003025A0_0x3025a0
@@ -923,3 +954,6 @@ namespace toa_region_jp
 #define sub_0022C1E0_0x22c1e0 sub_0023A4F0_0x23a4f0
 #define sub_00292250_0x292250 sub_002A0440_0x2a0440
 #define sub_0022CC40_0x22cc40 sub_0023AF50_0x23af50
+#define sub_0039CEB0_0x39ceb0 sub_0031EB30_0x31eb30
+#define sub_0033D4B0_0x33d4b0 sub_002BF500_0x2bf500
+#define sub_0033D550_0x33d550 sub_002BF5A0_0x2bf5a0

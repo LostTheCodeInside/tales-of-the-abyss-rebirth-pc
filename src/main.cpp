@@ -16,6 +16,8 @@
 #include "game_icon.h"
 #include "skip_intro.h"
 #include "first_setup.h"
+#include "start_display.h"
+#include "direct_log.h"
 #include "field60.h"
 #include "ps2x/iop/toasave.h"
 #include "save_thumb.h"
@@ -24,17 +26,24 @@
 #include "save_commit.h"
 #include "wm_music.h"
 #include "wm_tiles.h"
+#include "world_camera.h"
+#include "auto_text.h"
 #include "autosave.h"
 #include "autosave_card.h"
 #include "battle_difficulty.h"
 #include "sound_menu.h"
 #include "title_menu.h"
 #include "npc_unstick.h"
+#include "encounters.h"
 #include "extra_artes.h"
 #include "l2_switch.h"
 #include "mystic_place.h"
+#include "option_rows.h"
+#include "goal_tag.h"
 #include "party_ai.h"
 #include "battle_end.h"
+#include "area_map.h"
+#include "battle_retry.h"
 #include "battle_shake.h"
 #include "battle_subs.h"
 #include "hle.h"
@@ -54,6 +63,7 @@
 #include "skit_player.h"
 #include "extras_menu.h"
 #include "bgm_player.h"
+#include "load_tips.h"
 #include "log_page.h"
 #include "text_log.h"
 
@@ -318,6 +328,14 @@ namespace
             const auto value = found->second.find(key);
             return value == found->second.end() ? std::string() : value->second;
         };
+        const std::string mode = get("Display", "Mode");
+        const auto start = toa::display::startMode(mode, get("Display", "Fullscreen") == "1");
+        ps2_host_display::setScreenMode(start.mode);
+        if (start.automatic)
+            std::fprintf(stderr, "[display] Gamescope detected. Starting in borderless full screen. F11 switches to a window.\n");
+        else if (!mode.empty() && mode != "windowed" && start.mode == ps2_host_display::ScreenMode::Windowed)
+            std::fprintf(stderr, "[display] Mode=%s is not windowed, borderless or exclusive: windowed\n", mode.c_str());
+
         // Internal resolution (Scale 1-8 | auto) and frame rate (60 | 120 | auto): "auto" is chosen from the monitor (src/display_auto.h); the
         // environment still wins. No Scale key = auto (default since disp-auto), and where the monitor is unknown (Linux, no
         // information) that leaves PS2X_GS_SCALE unset: the old default Scale 1. FrameRate: no key = auto (since 0.5.0; a test run with PS2X_MTVU=0: 60, PS2X_FRAME_RATE unset); 120 = PS2X_FRAME_RATE=120 on any monitor.
@@ -369,7 +387,7 @@ namespace
         const bool vsyncFromEnvironment = environment("PS2X_PCSX2_VSYNC") != nullptr;
         setDefault("PS2X_PCSX2_VSYNC", get("Display", "Vsync"));               // 0 off, 1 FIFO, 2 mailbox
         setDefault("PS2X_ASPECT", get("Display", "Aspect"));                   // 4:3, 16:9, stretch
-        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:9, 21:9, 43:18, 32:9 (ps2_widescreen.h)
+        setDefault("PS2X_WIDESCREEN", get("Display", "Widescreen"));           // off, 16:10, 16:9, 21:9, 43:18, 32:9 (ps2_widescreen.h)
         // Towns, dungeons and the world map at 60 game ticks (field60): on by default (PS2X_FIELD_60=2; the load guard goes back
         // to 30 where the computer is too slow). Only [Game] Field60 = 0, the launcher's switch, turns it off: no toa.ini, no key,
         // 1 or anything else is on. The environment wins. A run with PS2X_MTVU=0 (the test tools' --det) stays at the game's own
@@ -813,12 +831,18 @@ namespace
         setDefault("PS2X_AUDIO_LOWLAT", get("Audio", "LowLat")); // 1: small adaptive queue, our own low-latency sound device (empty: off)
         setDefault("PS2X_FF_KEY", get("Input", "FastForwardKey"));           // default Backspace
         setDefault("PS2X_FF_MODE", get("Input", "FastForwardMode"));         // hold (default) or toggle
-        setDefault("PS2X_FF_PAD", get("Input", "FastForwardPad"));           // one SDL button, unset by default
+        setDefault("PS2X_FF_PAD", get("Input", "FastForwardPad"));           // SDL-N/Button or SDL-N/Button+Button
         setDefault("TOA_CUTSCENE_SKIP", get("Input", "CutsceneSkip"));       // hold Triangle 2 s to skip; 0 off, empty: on
+        setDefault("PS2X_MOUSE_CAMERA", get("Input", "MouseCamera"));        // the mouse turns the world map's camera: off (empty) | 1
+        setDefault("PS2X_MOUSE_SPEED", get("Input", "MouseSpeed"));          // 5-100, default 50
         // Button icons (btn-icons-1123): playstation (default, the game's own), auto (last device used), xbox, keyboard.
         setDefault("PS2X_BUTTON_ICONS", get("Input", "ButtonIcons"));
         setDefault("PS2X_FAST_LOAD", get("Game", "FastLoad"));      // 0 off, log: with diagnostics; empty: on (since 2026-11-14)
         setDefault("PS2X_SKIP_INTRO", get("Game", "SkipIntro"));    // 1: logos, and the movie when a save exists
+        setDefault("TOA_AUTO_TEXT", get("Game", "AutoText"));       // dialogue goes on by itself: on (empty) | 0
+        setDefault("TOA_ENCOUNTERS", get("Game", "Encounters"));    // walking enemies start battles: on (empty) | 0
+        setDefault("PS2X_SMALL_MAP", get("Game", "SmallMap")); // the small map of towns and dungeons: on (empty) | 0. The game's Config; no row in the launcher
+        setDefault("PS2X_BATTLE_RETRY", get("Game", "BattleRetry")); // "Battle lost" with Retry: on (empty) | 0: the disc's Game Over. No row in the launcher
         setDefault("PS2X_BATTLE_SUBS", get("Game", "BattleSubs")); // subtitles for battle voices: 0 off, 1 (empty) Mystic Artes and victory, 2 all
         setDefault("PS2X_SOFT_SHAKE", get("Game", "SoftShake"));   // the camera shake in battle: 1 (empty) half as high, 0 as on the disc. No row in the launcher
         setDefault("TOA_AUTOSAVE", get("Game", "Autosave"));        // on (empty) | off | log
@@ -840,19 +864,6 @@ namespace
             setDefault("PS2X_SAVE_FORMAT", "toasave");
             setDefault("PS2X_SAVE_JSON", "1");
         }
-        // Display mode: [Display] Mode = windowed | borderless | exclusive; without it the old Fullscreen=1 is borderless.
-        // F11 switches a window to the chosen full-screen mode (borderless when the mode is windowed).
-        if (const std::string mode = get("Display", "Mode"); mode == "borderless")
-            ps2_host_display::setScreenMode(ps2_host_display::ScreenMode::Borderless);
-        else if (mode == "exclusive")
-            ps2_host_display::setScreenMode(ps2_host_display::ScreenMode::Exclusive);
-        else if (mode.empty() || mode == "windowed")
-        {
-            if (mode.empty() && get("Display", "Fullscreen") == "1")
-                ps2_host_display::setScreenMode(ps2_host_display::ScreenMode::Borderless);
-        }
-        else
-            std::fprintf(stderr, "[display] Mode=%s is not windowed, borderless or exclusive: windowed\n", mode.c_str());
         // [Pad1]: player 1's bindings in PCSX2's syntax (Cross=Keyboard/Down;SDL-0/FaceSouth). With PS2X_PAD1 set
         // the runtime takes every binding from PS2X_PAD1_<KEY>, so the launcher writes the whole section.
         const auto pad = ini.find("Pad1");
@@ -872,6 +883,7 @@ namespace
 
 int main(int argc, char *argv[])
 {
+    toa::startDirectLog(argc, argv);
     // stdout is fully buffered when the launcher (or a test tool) reads it through a pipe, so its lines reached
     // last_run.log only when 4 KB had piled up or the game ended (a log that stayed at 0 bytes during play). A flush
     // every 250 ms puts every line on disk within 1 s; stderr is unbuffered and needs none.
@@ -965,12 +977,30 @@ int main(int argc, char *argv[])
     // overlay-1212: which settings the environment gave before toa.ini (they win; the panel says so on their rows)
     toa::overlay::Start panelStart;
     panelStart.envFrameRate = environment("PS2X_FRAME_RATE") != nullptr;
-    panelStart.envScale = environment("PS2X_GS_SCALE") != nullptr;
     panelStart.envTexUpscale = environment("PS2X_NATIVE_TEX_UPSCALE") != nullptr;
     panelStart.envSharp = environment("PS2X_NATIVE_PRESENT_SHARP") != nullptr;
     panelStart.envFps = environment("PS2X_SHOW_FPS") != nullptr;
     panelStart.envRenderer = environment("PS2X_GS_RENDERER") != nullptr;
-    panelStart.envWidescreen = environment("PS2X_WIDESCREEN") != nullptr;
+    const auto overrideValue = [](const char *name) -> std::string
+    {
+        const char *value = environment(name);
+        return value ? value : "";
+    };
+    panelStart.envScale = overrideValue("PS2X_GS_SCALE");
+    panelStart.envWidescreen = overrideValue("PS2X_WIDESCREEN");
+    panelStart.envAspect = overrideValue("PS2X_ASPECT");
+    panelStart.envField60 = overrideValue("PS2X_FIELD_60");
+    if (panelStart.envField60.empty() && overrideValue("PS2X_MTVU") == "0")
+        panelStart.envField60 = "0";
+    panelStart.envVsync = overrideValue("PS2X_PCSX2_VSYNC");
+    panelStart.envFxaa = overrideValue("PS2X_PCSX2_FXAA");
+    panelStart.envFilter = overrideValue("PS2X_NATIVE_TEX_FILTER");
+    panelStart.envHdText = overrideValue("PS2X_NATIVE_HD_TEXT");
+    panelStart.envNativeAniso = overrideValue("PS2X_NATIVE_ANISOTROPY");
+    panelStart.envPcsxAniso = overrideValue("PS2X_PCSX2_ANISOTROPY");
+    if (const char *pack = environment("PS2X_NATIVE_TEXTURE_PACK"))
+        panelStart.envNativePack = std::string_view(pack) == "0" ? "0" : "1";
+    panelStart.envPcsxPack = overrideValue("PS2X_PCSX2_TEXTURES");
     panelStart.envPad = environment("PS2X_PAD1") != nullptr;
     for (const toa::overlay::panel_binds::Action &action : toa::overlay::panel_binds::kActions)
     {
@@ -1368,10 +1398,12 @@ int main(int argc, char *argv[])
         toa::l2_switch::install(runtime);     // PS2X_L2_SWITCH=1: change the character with L2 + D-pad in battle
         toa::mystic_place::install();         // a Mystic Arte extension lets its load place go (issue 11)
         toa::battle_end::install();           // a battle can end while an enemy lets a spell go
+        toa::battle_retry::install(runtime);  // a lost battle can be fought again at once
         toa::battle_shake::install();         // the camera shake in battle at half height
         toa::battle_subs::install(runtime);   // subtitles for victory talks and Mystic Arte lines (issues 11, 15)
         toa::side_quests::install(runtime);   // side-quest toasts / area notes, the panel's Side quests tab
         toa::sq_map_marks::install(runtime);  // side-quest marks on the 2D world map
+        toa::goal_tag::install(runtime); // the same place by name in the camp menu
         toa::wm_tiles::install(runtime);      // world map: a ground tile out of view is dropped a few ticks later
         toa::state_image::install(runtime); // a save state of another disc image is refused, not loaded
         {
@@ -1390,6 +1422,13 @@ int main(int argc, char *argv[])
         toa::title_menu::install(runtime, paths.cdImage); // Continue, New Game+ and Load Game in the title menu
         toa::battle_difficulty::install(runtime); // the difficulty Chaos; after title_menu
         toa::party_ai::install();             // the computer's allies on Unknown and Chaos; after battle_difficulty
+        {
+            const auto cheatKeys = settings.find("Cheats");
+            toa::options::load(panelStart.ini, cheatKeys == settings.end() ? nullptr : &cheatKeys->second);
+            toa::options::install(runtime);   // Config: Text Auto-Advance, Encounters; after battle_difficulty
+            toa::auto_text::install(runtime); // after battle_subs
+            toa::encounters::install(runtime);
+        }
         toa::log_page::install(runtime);      // the log as a menu page, also over a talk or a skit; after title_menu
         toa::skip_intro::install(runtime, paths.mcRoot.parent_path() / "Mcd001.ps2"); // SkipIntro=1
         if (const char *f60 = std::getenv("PS2X_FIELD_60"); f60 && (std::string_view(f60) == "1" || std::string_view(f60) == "2"))
@@ -1399,12 +1438,15 @@ int main(int argc, char *argv[])
             toa::field60::setLearnFile(lf && *lf ? fs::path(lf) : dataDir / "field60-learn.txt");
         }
         toa::field60::install(runtime); // PS2X_FIELD_60: field scenes at 60 game ticks (field60-1208)
+        toa::world_camera::install(); // the mouse turns the world map's camera (issue 62); after field60
         toa::npc_unstick::install(runtime); // GitHub #23: a held scene's NPC stuck short of its walk target
         toa::widescreen::install(runtime); // PS2X_WIDESCREEN: Hor+ wide view (widescreen-1212)
         // Cheats (cheats-1211): toa.ini [Cheats] (the launcher's Cheats page) or PS2X_PNACH; nothing when neither is set.
         const auto cheatsSection = settings.find("Cheats");
         toa::cheats::install(runtime, cheatsSection == settings.end() ? nullptr : &cheatsSection->second, dataDir);
         toa::achievements::install(runtime, dataDir, toa::cheats::anyOn()); // reads only; after autosave_card and cheats
+        toa::load_tips::install(runtime, dataDir); // a tip card while a save loads; reads only
+        toa::area_map::install(runtime); // the small map of towns and dungeons; reads only
 #ifdef TOA_VU1_PROGRAMS
         registerGeneratedVu1Programs(); // PS2X_VU1_RECOMP=0 runs them in the interpreter instead
         warmVu1ImageMaps();

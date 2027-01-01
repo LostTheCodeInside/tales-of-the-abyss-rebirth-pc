@@ -155,3 +155,15 @@ src/render/gs_hd_font.cpp 00FF0000 bit mask
 src/render/gs_hd_font.h 00FF0000 bit mask of a cell number
 src/render/gs_hd_font_data.inc 00C0D4DC colour of the status icons' tile
 src/render/gs_hd_font_data.inc 002A4151 colour of the status icons' edge
+src/load_tips.cpp 005D7808 g_Game pointer; USA build only (#ifndef TOA_REGION_JP)
+src/load_tips.cpp 005D7C64 title screen pointer; USA build only (#ifndef TOA_REGION_JP)
+src/load_tips.cpp 005D802C g_Sys pointer; USA build only (#ifndef TOA_REGION_JP)
+src/load_tips.cpp 005D7AE4 map object pointer; USA build only (#ifndef TOA_REGION_JP)
+src/load_tips.cpp 00647614 Load list state; USA build only (#ifndef TOA_REGION_JP)
+src/load_tips.cpp 005D65BC frame counter; USA build only (#ifndef TOA_REGION_JP)
+src/overlay/port_overlay.cpp 00FFFFFF RGB colour (white vertex tint, alpha apart)
+src/battle_retry.cpp 00100000 lowest address of a program, the same in both releases
+src/render/gs_tex_upscale.cpp 00FFFFFF 24-bit mask (colour / Z / clip flags)
+src/skit_player.cpp 001283FC a movie's start in the main loop (return address); Japanese build only (#ifdef TOA_REGION_JP)
+src/skit_player.cpp 0011A0DC the same place; USA build only (#ifdef TOA_REGION_JP, #else)
+src/side_quests.cpp 00FFFFFF the game's "no map" id while a door changes the map, not an address

@@ -1,10 +1,13 @@
 #include "ps2_host_input.h"
 #include "runtime/ps2_fast_forward.h"
+#include "runtime/ps2_ff_pad.h"
 #include "runtime/ps2_input_options.h"
 #include "runtime/ps2_button_icons.h"
 #include "runtime/ps2_save_state.h"
 #include "ps2_host_backend.h"
 #include "ps2_host_gamepads.h"
+#include "ps2_host_cursor.h"
+#include "ps2_mouse_capture.h"
 
 #include <algorithm>
 #include <array>
@@ -91,10 +94,8 @@ namespace ps2_host_input
             "BracketRight", "Apostrophe", "QuoteLeft", "NumLock", "ScrollLock", "Print", "Menu"};
 
         // SDL element names as PCSX2 writes them (SDLInputSource), in SDL's button order.
-        constexpr std::array<std::string_view, ps2_host_gamepads::ButtonCount> kSdlButtonNames{
-            "FaceSouth", "FaceEast", "FaceWest", "FaceNorth", "Back", "Guide", "Start", "LeftStick", "RightStick",
-            "LeftShoulder", "RightShoulder", "DPadUp", "DPadDown", "DPadLeft", "DPadRight", "Misc1", "Paddle1",
-            "Paddle2", "Paddle3", "Paddle4", "Touchpad"};
+        using ps2x::ff::kSdlButtonNames;
+        static_assert(kSdlButtonNames.size() == ps2_host_gamepads::ButtonCount);
         constexpr std::array<std::string_view, ps2_host_gamepads::AxisCount> kSdlAxisNames{
             "LeftX", "LeftY", "RightX", "RightY", "LeftTrigger", "RightTrigger"};
 
@@ -769,7 +770,7 @@ namespace ps2_host_input
         struct FastForwardBindings
         {
             int key = -1;
-            std::optional<Element> pad;
+            std::optional<ps2x::ff::PadBinding> pad;
             bool toggle = false;
         };
         std::optional<FastForwardBindings> g_fastForward; // resolved once and after a panel rebind
@@ -780,7 +781,7 @@ namespace ps2_host_input
             return env && *env ? env : "Backspace";
         }
 
-        // Game bindings win, even one part of a chord or a stick direction on another player.
+        // For a single button or key, game bindings win, even one part of a chord or a stick direction on another player.
         std::string_view boundTo(const Element &candidate)
         {
             const auto uses = [&](const Bindings &bindings)
@@ -803,8 +804,10 @@ namespace ps2_host_input
             return {};
         }
 
-        FastForwardBindings fastForwardBindings()
+        const FastForwardBindings &fastForwardBindings()
         {
+            if (g_fastForward)
+                return *g_fastForward;
             FastForwardBindings out;
             if (const char *mode = std::getenv("PS2X_FF_MODE"))
                 out.toggle = lowerName(trimView(mode)) == "toggle";
@@ -822,18 +825,32 @@ namespace ps2_host_input
             }
             if (const char *pad = std::getenv("PS2X_FF_PAD"); pad && *pad)
             {
-                // parseElement also accepts axes and non-pad sources. Take just SDL-0..7/<button>, as in the panel.
-                const auto text = trimView(pad);
-                const auto button = text.find('/') == 5u && text[4] >= '0' && text[4] <= '7' ? parseElement(text) : std::nullopt;
-                if (!button || button->source != Source::PadButton)
-                    std::fprintf(stderr, "[ff] unknown button '%s' (PS2X_FF_PAD); fast-forward has no button\n", pad);
-                else if (const auto action = boundTo(*button); !action.empty())
-                    std::fprintf(stderr, "[ff] button %s is bound to %.*s; set [Input] FastForwardPad\n", pad,
-                                 static_cast<int>(action.size()), action.data());
-                else
-                    out.pad = button;
+                out.pad = ps2x::ff::parsePad(trimView(pad));
+                if (!out.pad)
+                {
+                    // A panel rebind can change conflicts, but it cannot fix a malformed setting.
+                    static bool reported = false;
+                    if (!std::exchange(reported, true))
+                    {
+                        std::string sample(std::string_view(pad).substr(0, 64));
+                        for (char &ch : sample)
+                            if (std::iscntrl(static_cast<unsigned char>(ch)))
+                                ch = '?';
+                        std::fprintf(stderr, "[ff] unknown button '%s' (PS2X_FF_PAD); fast-forward has no button\n", sample.c_str());
+                    }
+                }
+                else if (out.pad->second < 0)
+                {
+                    const auto action = boundTo({Source::PadButton, out.pad->device, out.pad->first});
+                    if (!action.empty())
+                    {
+                        std::fprintf(stderr, "[ff] button %s is bound to %.*s; set [Input] FastForwardPad\n", pad,
+                                     static_cast<int>(action.size()), action.data());
+                        out.pad.reset();
+                    }
+                }
             }
-            return out;
+            return g_fastForward.emplace(out);
         }
 
         // PS2X_FF_FORCE=1: held all run (tests); =<a>-<b>: held from second a to second b after the first sample.
@@ -856,9 +873,7 @@ namespace ps2_host_input
                 return {.keyDown = t >= force.first && t < force.second};
             }
 
-            if (!g_fastForward)
-                g_fastForward = fastForwardBindings();
-            const auto &binding = *g_fastForward;
+            const auto &binding = fastForwardBindings();
             ps2x::ff::Input in;
             in.toggle = binding.toggle;
             in.blocked = g_blocked.load(std::memory_order_relaxed);
@@ -872,44 +887,44 @@ namespace ps2_host_input
             if (binding.pad)
                 in.padId = ps2_host_gamepads::connectionId(binding.pad->device);
             if (in.padId)
-                in.buttonDown = ps2_host_gamepads::button(binding.pad->device, static_cast<ps2_host_gamepads::Button>(binding.pad->code));
+            {
+                const auto down = [&](int code)
+                {
+                    return ps2_host_gamepads::button(binding.pad->device, static_cast<ps2_host_gamepads::Button>(code));
+                };
+                // One level for Controls::sample, independent of the game's own reads.
+                in.buttonDown = down(binding.pad->first) && (binding.pad->second < 0 || down(binding.pad->second));
+            }
             return in;
         }
 
         std::atomic<uint32_t> g_invertRightDefault{0u};
-        std::atomic<bool> g_mouseCameraEnabled{false};
-        std::atomic<bool> g_mouseStickEnabled{true};
-        bool g_mouseLocked = false;
-        int g_ignoredMouseButton = -1;
-        bool g_skipMouseDelta = false;
-        bool g_mouseMoved = false;
-        float g_mouseRightX = 0.0f;
-        float g_mouseRightY = 0.0f;
-        MouseCameraInput g_mouseCameraInput;
-        std::chrono::steady_clock::time_point g_mouseInputStart;
 
-        void recordMouseCameraInput(HostVec2 delta, bool active)
+        // The mouse turns a camera of the game (setMouseCamera, takeMouseTurn). The game asks for the movement at every
+        // tick in which the player can turn the camera; when it stops asking, the pointer is given back.
+        constexpr auto kMouseAsked = std::chrono::milliseconds(250);
+        constexpr float kMouseDegrees = 0.0015f; // for one count of the mouse at speed 1
+        struct MouseCamera
         {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            if (!active)
-            {
-                g_mouseCameraInput = {};
-                return;
-            }
-            g_mouseCameraInput.active = true;
-            if (delta.x == 0.0f && delta.y == 0.0f)
-                return;
-            const auto now = std::chrono::steady_clock::now();
-            if ((g_mouseCameraInput.x == 0.0f && g_mouseCameraInput.y == 0.0f) ||
-                now - g_mouseInputStart > std::chrono::milliseconds(100))
-            {
-                g_mouseCameraInput.x = 0.0f;
-                g_mouseCameraInput.y = 0.0f;
-                g_mouseInputStart = now;
-            }
-            g_mouseCameraInput.x += delta.x;
-            g_mouseCameraInput.y += delta.y;
+            bool on = false;
+            int speed = kMouseSpeedDefault;
+            float moved = 0.0f; // counts to the right since the game asked last
+            std::chrono::steady_clock::time_point asked{};
+        };
+        MouseCamera readMouseCamera()
+        {
+            MouseCamera camera;
+            const char *on = std::getenv("PS2X_MOUSE_CAMERA"), *speed = std::getenv("PS2X_MOUSE_SPEED");
+            camera.on = on && std::string_view(on) == "1";
+            camera.speed = mouseSpeed(speed);
+            return camera;
         }
+        MouseCamera &mouseCamera() // under g_mutex
+        {
+            static MouseCamera camera = readMouseCamera();
+            return camera;
+        }
+        MouseCapture g_mouseCapture; // window thread
 
         // 0..1: how far the element is pressed (keys and buttons are 0 or 1).
         float elementValue(const Element &element)
@@ -925,8 +940,8 @@ namespace ps2_host_input
                     return hostKeyDown(HostKey::LeftAlt) || hostKeyDown(HostKey::RightAlt) ? 1.0f : 0.0f;
                 return hostKeyDown(static_cast<HostKey>(element.code)) ? 1.0f : 0.0f;
             case Source::Pointer:
-                // With the mouse camera on, only while the mouse is captured (the click that captures it is skipped).
-                if (g_mouseCameraEnabled.load(std::memory_order_relaxed) && (!g_mouseLocked || element.code == g_ignoredMouseButton))
+                // Not the click that took the pointer, and nothing while a window of ours takes the mouse.
+                if (g_mouseCapture.swallowed(element.code) || hostCursorKept())
                     return 0.0f;
                 return hostWindowFocused() && hostMouseDown(static_cast<HostMouseButton>(element.code)) ? 1.0f : 0.0f;
             case Source::PadButton:
@@ -1113,103 +1128,31 @@ namespace ps2_host_input
             return false;
         }
 
-        float positiveSetting(const char *name, float fallback)
-        {
-            if (const char *value = std::getenv(name))
-            {
-                char *end = nullptr;
-                const float parsed = std::strtof(value, &end);
-                if (end != value && *end == '\0' && std::isfinite(parsed) && parsed > 0.0f)
-                    return parsed;
-            }
-            return fallback;
-        }
-
-        float mouseSensitivity()
-        {
-            static const float sensitivity = positiveSetting("PS2X_MOUSE_SENSITIVITY", 1.0f);
-            return sensitivity;
-        }
-
-        float mouseVerticalSensitivity()
-        {
-            static const float sensitivity = positiveSetting("PS2X_MOUSE_VERTICAL_SENSITIVITY", 1.0f);
-            return sensitivity;
-        }
-
-        HostVec2 mouseStick(HostVec2 desired)
-        {
-            const float distance = std::hypot(desired.x, desired.y);
-            if (distance <= 0.0f)
-                return {};
-            constexpr float deadzone = 0.4f;
-            const float magnitude = deadzone + (1.0f - deadzone) * std::min(distance, 1.0f);
-            const float scale = magnitude / distance;
-            return {desired.x * scale, desired.y * scale};
-        }
-
         void sampleMouse()
         {
-            g_mouseMoved = false;
-            if (!g_mouseCameraEnabled.load(std::memory_order_relaxed))
+            MouseCaptureFacts facts;
+            facts.focused = hostWindowFocused();
+            facts.blocked = g_blocked.load(std::memory_order_relaxed) || hostCursorKept();
+            facts.escape = hostKeyPressed(HostKey::Escape);
+            for (const HostMouseButton button : {HostMouseButton::Middle, HostMouseButton::Right, HostMouseButton::Left})
             {
-                if (g_mouseLocked)
-                    hostCursorEnable();
-                g_mouseLocked = false;
-                g_ignoredMouseButton = -1;
-                recordMouseCameraInput({}, false);
-                return;
+                const int at = static_cast<int>(button);
+                if (hostMousePressed(button))
+                    facts.pressed = at;
+                facts.down |= hostMouseDown(button) ? 1u << at : 0u;
             }
-            if (!hostWindowFocused() || hostKeyPressed(HostKey::Escape))
             {
-                if (g_mouseLocked)
-                    hostCursorEnable();
-                g_mouseLocked = false;
-                g_ignoredMouseButton = -1;
-                recordMouseCameraInput({}, false);
-                return;
+                std::lock_guard<std::mutex> lock(g_mutex);
+                const MouseCamera &camera = mouseCamera();
+                facts.wanted = camera.on && camera.asked != std::chrono::steady_clock::time_point{} &&
+                               std::chrono::steady_clock::now() - camera.asked < kMouseAsked;
             }
-            if (!g_mouseLocked)
-            {
-                int button = -1;
-                if (hostMousePressed(HostMouseButton::Left))
-                    button = static_cast<int>(HostMouseButton::Left);
-                else if (hostMousePressed(HostMouseButton::Right))
-                    button = static_cast<int>(HostMouseButton::Right);
-                else if (hostMousePressed(HostMouseButton::Middle))
-                    button = static_cast<int>(HostMouseButton::Middle);
-                if (button != -1)
-                {
-                    hostCursorDisable();
-                    g_mouseLocked = true;
-                    g_ignoredMouseButton = button;
-                    g_skipMouseDelta = true;
-                }
-                recordMouseCameraInput({}, g_mouseLocked);
-                return;
-            }
-            if (g_ignoredMouseButton != -1 && !hostMouseDown(static_cast<HostMouseButton>(g_ignoredMouseButton)))
-                g_ignoredMouseButton = -1;
-            if (g_skipMouseDelta)
-            {
-                g_skipMouseDelta = false;
-                recordMouseCameraInput({}, true);
-                return;
-            }
-
-            const HostVec2 delta = hostMouseDelta();
-            recordMouseCameraInput(delta, true);
-            if (!g_mouseStickEnabled.load(std::memory_order_relaxed))
-                return;
-            const float distance = std::hypot(delta.x, delta.y);
-            if (distance <= 0.0f)
-                return;
-            const float frameTime = std::max(hostFrameTime(), 1.0f / 240.0f);
-            const float scale = mouseSensitivity() / (frameTime * 900.0f);
-            const HostVec2 stick = mouseStick({delta.x * scale, delta.y * scale * mouseVerticalSensitivity()});
-            g_mouseRightX = stick.x;
-            g_mouseRightY = stick.y;
-            g_mouseMoved = true;
+            const bool was = g_mouseCapture.held(), held = g_mouseCapture.update(facts);
+            if (held != was)
+                held ? hostCursorDisable() : hostCursorEnable();
+            const float moved = g_mouseCapture.moves() ? hostMouseDelta().x : 0.0f;
+            std::lock_guard<std::mutex> lock(g_mutex);
+            mouseCamera().moved = held ? mouseCamera().moved + moved : 0.0f;
         }
 
         uint32_t rightStickInvert()
@@ -1290,7 +1233,7 @@ namespace ps2_host_input
             return {axisToByte(x), axisToByte(y)};
         }
 
-        // Player n (0-based): controls.ini [Pad<n+1>], plus the mouse as the right stick for player 1 (mouse camera).
+        // Player n (0-based): controls.ini [Pad<n+1>].
         PadInputState readPort(uint32_t player)
         {
             PadInputState state;
@@ -1323,11 +1266,6 @@ namespace ps2_host_input
                 halves[i] = bindingsValue(config.sticks[i]);
             const uint32_t invertRight = config.invertR | rightStickInvert();
             auto [rightX, rightY] = stick(config, halves, RUp, invertRight);
-            if (player == 0u && g_mouseMoved && g_mouseStickEnabled.load(std::memory_order_relaxed))
-            {
-                rightX = (invertRight & kInvertRightX) != 0u ? -g_mouseRightX : g_mouseRightX;
-                rightY = (invertRight & kInvertRightY) != 0u ? -g_mouseRightY : g_mouseRightY;
-            }
             if (player == 0u && ps2x::btnicons::mode() == ps2x::btnicons::Auto)
                 noteLastDevice(config, values, halves);
             std::tie(state.leftX, state.leftY) = leftStick(config, halves);
@@ -1367,9 +1305,25 @@ namespace ps2_host_input
         g_invertRightDefault.store(axes, std::memory_order_relaxed);
     }
 
-    void setMouseCameraEnabled(bool enabled)
+    void setMouseCamera(bool on, int speed)
     {
-        g_mouseCameraEnabled.store(enabled, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g_mutex);
+        mouseCamera().on = on;
+        mouseCamera().speed = std::clamp(speed, kMouseSpeedLeast, kMouseSpeedMost);
+    }
+
+    std::pair<bool, int> mouseCameraSetting()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        return {mouseCamera().on, mouseCamera().speed};
+    }
+
+    float takeMouseTurn()
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        MouseCamera &camera = mouseCamera();
+        camera.asked = std::chrono::steady_clock::now();
+        return std::exchange(camera.moved, 0.0f) * kMouseDegrees * static_cast<float>(camera.speed);
     }
 
     void setFieldCounter(const std::atomic<uint64_t> *counter)
@@ -1409,39 +1363,11 @@ namespace ps2_host_input
         g_state = state;
     }
 
-    void setMouseStickEnabled(bool enabled)
-    {
-        g_mouseStickEnabled.store(enabled, std::memory_order_relaxed);
-    }
-
-    MouseCameraInput consumeMouseCameraInput()
-    {
-        MouseCameraInput input;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            input = g_mouseCameraInput;
-            g_mouseCameraInput.x = 0.0f;
-            g_mouseCameraInput.y = 0.0f;
-            if (std::chrono::steady_clock::now() - g_mouseInputStart > std::chrono::milliseconds(100))
-            {
-                input.x = 0.0f;
-                input.y = 0.0f;
-            }
-        }
-        const uint32_t invert = rightStickInvert();
-        input.x *= mouseSensitivity() * ((invert & kInvertRightX) != 0u ? -1.0f : 1.0f);
-        input.y *= mouseSensitivity() * mouseVerticalSensitivity() * ((invert & kInvertRightY) != 0u ? -1.0f : 1.0f);
-        return input;
-    }
-
     void releaseMouse()
     {
-        if (g_mouseLocked)
+        if (g_mouseCapture.held())
             hostCursorEnable();
-        g_mouseLocked = false;
-        g_ignoredMouseButton = -1;
-        g_mouseMoved = false;
-        recordMouseCameraInput({}, false);
+        g_mouseCapture.release();
     }
 
     void setBlocked(bool blocked)
@@ -1563,6 +1489,10 @@ namespace ps2_host_input
         }
         for (int number = 1; number <= 12; ++number)
             add("F" + std::to_string(number));
+        for (const auto &[name, button] : {std::pair{"Pointer-0/LeftButton", HostMouseButton::Left}, std::pair{"Pointer-0/RightButton", HostMouseButton::Right},
+                                           std::pair{"Pointer-0/MiddleButton", HostMouseButton::Middle}})
+            if (hostMouseDown(button) || hostMousePressed(button))
+                held.emplace_back(name);
         return held;
     }
 
@@ -1594,6 +1524,18 @@ namespace ps2_host_input
     bool windowFocused() { return hostWindowFocused(); }
 
     std::string fastForwardKeyName() { return fastForwardKeySetting(); }
+
+    std::vector<std::string> fastForwardPadNames()
+    {
+        std::vector<std::string> names;
+        if (const auto &pad = fastForwardBindings().pad)
+        {
+            names.emplace_back(kSdlButtonNames[pad->first]);
+            if (pad->second >= 0)
+                names.emplace_back(kSdlButtonNames[pad->second]);
+        }
+        return names;
+    }
 
     void panelClosed()
     {

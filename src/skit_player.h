@@ -23,9 +23,21 @@ namespace toa::skit_player
         None,
         NoGame,  // title screen, loading
         Busy,    // battle, event, another skit, a talk
-        NotHere, // the place where the game itself shows no skits
+        NotHere, // a place where the game itself shows no skits (or, for a movie, the world map)
     };
-    [[nodiscard]] Block blocked(); // any thread; an open camp menu does not count
+    [[nodiscard]] Block blocked(bool movie = false); // any thread; an open camp menu does not count
+
+    // The story's movies, in the story's order (movie_list.h): which one, its name and its length, and whether this player has seen it.
+    // The game keeps no list of its own; the story's progress says it.
+    struct Movie
+    {
+        uint16_t id; // the game's
+        uint16_t seconds;
+        uint32_t step; // the story's progress when it plays: seen once the story is past it; or kAlways, or kAfterTheEnd (only a cleared game has)
+        const char *name;
+    };
+    [[nodiscard]] std::vector<const Movie *> seenMovies(uint32_t &total); // EE thread
+    constexpr uint16_t kMovieBit = 0x1000u; // request(id | kMovieBit) replays a movie: the same rules, in the field only
 
     // EE thread: replay a skit that was seen. It starts at the next frame with free control (the camp menu closed). It is
     // dropped after five seconds without one, on another map, when a menu opens again or a save state is loaded.

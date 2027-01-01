@@ -1,4 +1,5 @@
 #include "gs_hd_font.h"
+#include "gs_hd_outline.h"
 #include "gs_memory.h"
 
 #define XXH_INLINE_ALL
@@ -14,55 +15,10 @@ namespace toa::render
 {
     namespace
     {
-        struct Node
-        {
-            int16_t x, y;
-            uint8_t corner;
-        };
-        struct Range
-        {
-            uint16_t first, count;
-        };
-        struct Place // a letter in a word of the title
-        {
-            float sx, sy, x, y;
-            uint16_t letter;
-        };
-        // How a cell takes its colours from the palette. Ramp (the letters): 2 is the dark outline, the letter goes on from there up to
-        // `white`, 0 is outside. Word (the large words): `dark` letters in a halo of `white`, outside `clear`.
-        enum Kind : uint8_t
-        {
-            Ramp,
-            Word,
-            Frame, // the box's border, opaque: its light and dark brown
-            Plate, // the box's inside: an even fine grain round the palette's middle brown
-            Soft,  // the banner's plate: one colour, its edges fading as the game's do
-            Gold,  // the banner's frame and an arte's icon: its letters are layers, each over the one before, in the palette entries
-            Icon,  // dark, white, clear
-            Status, // a status icon: its layers' entries from kPaints[dark] on, `white` is its tile's
-            Font,   // the dialogue font: `white`, 0 is outside
-            Panel,  // the plates behind the results' numbers: as Icon, from textures of their own
-            Name,   // a word of the title: `dark` round it, `white` in it, `clear` 1: both run from the top (3, 15) to the bottom (1, 7)
-            Layers, // as Status, but not an icon: also a layer of the menu's "New" and of the ornament round a place's name
-            Whole,  // a small texture of the menus: as Status, its layers' entries from kMenuPaints on
-            Button, // the plate of a button on the results screen: an even fading inside a light and a dark edge (kButton)
-        };
-        struct Colours
-        {
-            Kind kind;
-            uint8_t dark, white, clear;
-        };
-        struct Cell
-        {
-            uint64_t hash;
-            uint16_t x, y, width, height;
-            Colours colours;
-            uint16_t letter, letters;
-        };
-#include "gs_hd_font_data.inc"
+        using namespace hd_outline;
         constexpr uint32_t kCellCount = static_cast<uint32_t>(std::size(kCells));
-        constexpr uint32_t firstCell(HdFont::Sheet s) { return s == HdFont::Deco ? kDecoCells : s == HdFont::Title ? kTitleCells : s == HdFont::Panel ? kPanelCells : s == HdFont::Text ? kTextCells : s == HdFont::Box ? kLetterCells : 0u; }
-        constexpr uint32_t endCell(HdFont::Sheet s) { return s == HdFont::Deco ? kCellCount : s == HdFont::Title ? kDecoCells : s == HdFont::Panel ? kTitleCells : s == HdFont::Text ? kPanelCells : s == HdFont::Box ? kTextCells : kLetterCells; }
+        constexpr uint32_t firstCell(HdFont::Sheet s) { return s == HdFont::Print ? kPrintCells : s == HdFont::Deco ? kDecoCells : s == HdFont::Title ? kTitleCells : s == HdFont::Panel ? kPanelCells : s == HdFont::Text ? kTextCells : s == HdFont::Box ? kLetterCells : 0u; }
+        constexpr uint32_t endCell(HdFont::Sheet s) { return s == HdFont::Print ? kCellCount : s == HdFont::Deco ? kPrintCells : s == HdFont::Title ? kDecoCells : s == HdFont::Panel ? kTitleCells : s == HdFont::Text ? kPanelCells : s == HdFont::Box ? kTextCells : kLetterCells; }
         static_assert(kCellCount <= HdFont::kMaxCells);
 
         constexpr float kOutline = 1.05f, kHalo = 2.0f; // texels around a letter, around a large word's letter
@@ -101,54 +57,8 @@ namespace toa::render
         };
         const Grid &grid(HdFont::Sheet s)
         {
-            static const Grid letters(HdFont::Letters), box(HdFont::Box), text(HdFont::Text), panel(HdFont::Panel), title(HdFont::Title), deco(HdFont::Deco);
-            return s == HdFont::Deco ? deco : s == HdFont::Title ? title : s == HdFont::Panel ? panel : s == HdFont::Text ? text : s == HdFont::Box ? box : letters;
-        }
-
-        struct Point
-        {
-            float x, y;
-        };
-
-        // The curve through a contour's nodes as short lines: a smooth node's tangent from its neighbours, a corner's from the span alone.
-        void flatten(const Range &contour, std::vector<Point> &out)
-        {
-            constexpr int kSteps = 8;
-            const Node *n = kNodes + contour.first;
-            const int count = contour.count;
-            const auto at = [&](int i) { const Node &p = n[((i % count) + count) % count]; return Point{p.x / 100.0f, p.y / 100.0f}; };
-            const auto length = [](Point a, Point b) { return std::max(std::hypot(b.x - a.x, b.y - a.y), 1e-6f); };
-            for (int i = 0; i < count; ++i)
-            {
-                const Point a = at(i), b = at(i + 1);
-                const bool smoothA = !n[i].corner, smoothB = !n[(i + 1) % count].corner;
-                if (!smoothA && !smoothB)
-                {
-                    out.push_back(a);
-                    continue;
-                }
-                const float l = length(a, b);
-                const auto tangent = [&](Point p, Point q, Point r)
-                {
-                    const float d1 = length(p, q), d2 = length(q, r), w1 = d2 / (d1 * (d1 + d2)) * l, w2 = d1 / (d2 * (d1 + d2)) * l;
-                    return Point{(q.x - p.x) * w1 + (r.x - q.x) * w2, (q.y - p.y) * w1 + (r.y - q.y) * w2};
-                };
-                Point ma{}, mb{};
-                if (smoothA)
-                    ma = tangent(at(i - 1), a, b);
-                if (smoothB)
-                    mb = tangent(a, b, at(i + 2));
-                if (!smoothA)
-                    ma = {1.5f * (b.x - a.x) - 0.5f * mb.x, 1.5f * (b.y - a.y) - 0.5f * mb.y};
-                if (!smoothB)
-                    mb = {1.5f * (b.x - a.x) - 0.5f * ma.x, 1.5f * (b.y - a.y) - 0.5f * ma.y};
-                for (int k = 0; k < kSteps; ++k)
-                {
-                    const float t = static_cast<float>(k) / kSteps, t2 = t * t, t3 = t2 * t;
-                    const float ha = 2.0f * t3 - 3.0f * t2 + 1.0f, ta = t3 - 2.0f * t2 + t, hb = 3.0f * t2 - 2.0f * t3, tb = t3 - t2;
-                    out.push_back({ha * a.x + ta * ma.x + hb * b.x + tb * mb.x, ha * a.y + ta * ma.y + hb * b.y + tb * mb.y});
-                }
-            }
+            static const Grid letters(HdFont::Letters), box(HdFont::Box), text(HdFont::Text), panel(HdFont::Panel), title(HdFont::Title), deco(HdFont::Deco), print(HdFont::Print);
+            return s == HdFont::Print ? print : s == HdFont::Deco ? deco : s == HdFont::Title ? title : s == HdFont::Panel ? panel : s == HdFont::Text ? text : s == HdFont::Box ? box : letters;
         }
 
         // How much of each sample a cell's letters and their outline cover, `s` samples a texel.
@@ -515,6 +425,25 @@ namespace toa::render
         std::array<Picture, kScales.size()> pictures;
     };
 
+    std::vector<float> HdFont::smallLines(uint32_t scale, std::array<uint32_t, 4> &area)
+    {
+        constexpr uint32_t kSub = 3u;
+        const Cell cell{0u, 0u, 0u, 88u, 15u, {Soft, 0u, 0u, 0u}, kSmallLines, kSmallLinesLetters};
+        area = {kSmallLinesX, kSmallLinesY, cell.width, cell.height};
+        std::vector<float> fill, body, all(static_cast<size_t>(cell.width) * scale * cell.height * scale);
+        for (uint32_t l = 0; l < cell.letters; ++l) // a letter's strokes lie over one another
+        {
+            Cell one = cell;
+            one.letter = static_cast<uint16_t>(cell.letter + l);
+            one.letters = 1u;
+            cover(one, scale * kSub, fill, body);
+            fill = shrink(fill, cell.width * scale, cell.height * scale, kSub);
+            for (size_t i = 0; i < all.size(); ++i)
+                all[i] = std::max(all[i], fill[i]);
+        }
+        return all;
+    }
+
     uint32_t HdFont::cellCount() { return kLetterCells; }
 
     std::vector<uint32_t> HdFont::paint(Sheet sheet, const Cells &have, const uint32_t (&palette)[16], uint32_t scale, uint32_t across)
@@ -525,7 +454,7 @@ namespace toa::render
         for (int i = 0; i < 16; ++i)
             for (int k = 0; k < 4; ++k)
                 pal[i].c[k] = static_cast<float>((palette[i] >> (8 * k)) & 0xFFu);
-        if (sheet == Box || sheet == Panel || sheet == Deco)
+        if (sheet == Box || sheet == Panel || sheet == Deco || sheet == Print)
         {
             paintBox(sheet, across, have, pal, scale, sub, out);
             return out;
@@ -631,7 +560,7 @@ namespace toa::render
             return 0u;
         // Target pixels a texel: a letter's largest side, so a number flattened in one direction keeps the other's detail; the box's smallest,
         // since a narrow piece of its border is drawn long.
-        const bool drawnOver = sheet == Box || sheet == Panel || sheet == Deco;
+        const bool drawnOver = sheet == Box || sheet == Panel || sheet == Deco || sheet == Print;
         float most = drawnOver || button ? 1.0e6f : 0.0f;
         for (uint32_t i = 0; i < count; ++i)
             for (uint32_t k = i + 1u; k < count; ++k)
@@ -698,7 +627,7 @@ namespace toa::render
 
     uint32_t HdFont::kind(const Face &face, uint32_t want)
     {
-        return face.sheet == Box && part(want) == StatusIcon ? 8u : face.sheet == Deco && face.width == 64u ? 7u : static_cast<uint32_t>(face.sheet);
+        return face.sheet == Box && part(want) == StatusIcon ? 9u : face.sheet == Deco && face.width == 64u ? 8u : static_cast<uint32_t>(face.sheet);
     }
 
     bool HdFont::dialogue(const Face &face) { return face.sheet == Text && !face.have[kButtonCell]; } // the plate of a button is no letter
@@ -854,6 +783,20 @@ namespace toa::render
             else if (s == Box && i + 1u == kTextCells && l.have[kLetterCells])
                 break; // the box's texture
         }
+        if (s == Box && l.have[kButtonCell]) // the battle menu's cards, on the button's sheet: their small print, if it has the English words
+        {
+            const auto cell = [&](uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
+            {
+                uint64_t sum = 0xcbf29ce484222325ull;
+                for (uint32_t y = y0; y < y0 + h; ++y)
+                    for (uint32_t x = x0; x < x0 + w; ++x)
+                        sum = (sum ^ (memory.read(GS_PSM_T4, tex0.tbp0, tex0.tbw, x, y) & 0xFu)) * 0x100000001b3ull;
+                return sum;
+            };
+            if (cell(0u, 96u, 64u, 24u) == kPrintWord)
+                for (uint32_t i = firstCell(Print); i < endCell(Print); ++i)
+                    l.have[i] = cell(kCells[i].x, kCells[i].y, kCells[i].width, kCells[i].height) == kCells[i].hash;
+        }
         m_stats.lookUs += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - from).count());
         if (m_looks.size() < 32u)
             return m_looks.emplace_back(l).have;
@@ -906,10 +849,11 @@ namespace toa::render
             if (hash != c.hash)
                 continue;
             // Another palette can bring out another picture in the same texels (the icons' three are told apart by their layers' entries).
+            bool clear = true;
             for (uint32_t k = 0; k < 16u; ++k)
-                if ((kMenuClear[i] >> k & 1u) && palette[k] >> 24u)
-                    return 0u;
-            return static_cast<uint8_t>(i + 1u);
+                clear = clear && (!(kMenuClear[i] >> k & 1u) || !(palette[k] >> 24u));
+            if (clear)
+                return static_cast<uint8_t>(i + 1u);
         }
         return 0u;
     }
@@ -1074,7 +1018,7 @@ namespace toa::render
         if (have.none() && menuSize(tex0))
             return whole();
         if (s == Box && have.any() && !have[kLetterCells])
-            s = Text;
+            s = (have >> kPrintCells).any() && palette[0] >> 24u == 0u ? Print : Text; // the button's plate, on the same sheet, has no clear entry
         if (s == Box)
         {
             // The texture is drawn with one palette for the border and one for the inside (and others for its icons): known by what they leave clear.
@@ -1105,11 +1049,21 @@ namespace toa::render
         {
             const auto alpha = [&](uint32_t i) { return palette[i] >> 24u; };
             const bool label = alpha(0) == 0u && alpha(3) > 100u && alpha(4) == 128u && alpha(12) == 128u, line = alpha(12) == 0u && alpha(3) == 128u && alpha(6) == 128u && alpha(15) == 128u;
-            for (uint32_t i = kDecoCells; i < kCellCount; ++i)
+            for (uint32_t i = kDecoCells; i < kPrintCells; ++i)
                 have[i] = have[i] && (kCells[i].y ? label : line);
+        }
+        else if (s == Print)
+        {
+            bool one = palette[0] >> 24u == 0u; // one colour, denser from entry to entry (the cards' other pieces have their own palettes)
+            for (uint32_t i = 1; i < 16u; ++i)
+                one = one && palette[i] >> 24u > palette[i - 1u] >> 24u && (palette[i] & 0xFFFFFFu) == (palette[0] & 0xFFFFFFu);
+            for (uint32_t i = 0; i < kCellCount; ++i)
+                have[i] = have[i] && one && i >= kPrintCells;
         }
         else if (s == Text)
         {
+            for (uint32_t i = kPrintCells; i < kCellCount; ++i)
+                have.reset(i);
             const bool letters = palette[0] >> 24u == 0u && palette[3] >> 24u > palette[1] >> 24u;
             const bool button = std::all_of(std::begin(palette), std::end(palette), [](uint32_t c) { return c >> 24u == 128u; });
             for (uint32_t i = kTextCells; i < kPanelCells; ++i)
@@ -1123,7 +1077,7 @@ namespace toa::render
                 f->used = field;
                 return f;
             }
-        auto f = face(s, have, palette, s >= Panel ? width(tex0) : kWidth);
+        auto f = face(s, have, palette, s >= Panel && s != Print ? width(tex0) : kWidth);
         f->used = field;
         m_faces.push_back(f);
         ++m_stats.faces;

@@ -794,19 +794,25 @@ void ImGuiManager::RenderOSD()
                                                         IM_COL32(rgb >> 16u, (rgb >> 8u) & 0xFFu, rgb & 0xFFu, 255));
                                 });
     }
-    // The save icon (ps2_save_icon.h): the same rectangles as the other renderers, bottom right; above the port's panel
-    // image (the cutscene skip plate) while that sits in its place.
+    // The save icon (ps2_save_icon.h): the same rectangles as the other renderers, top left; under the message box or
+    // the port's panel image (a quest or achievement card) while one sits in its place.
     if (g_saveIcon.load(std::memory_order_relaxed))
     {
         ps2_save_icon::Clear clear;
         {
             std::lock_guard<std::mutex> lock(g_panelMutex);
-            // only the skip plate: a low image in the bottom-right corner (not the settings panel or the notice card)
+            // only a card: a low image near the top (not the settings panel, the notice or the skip ring)
             const ImVec2 display = ImGui::GetIO().DisplaySize;
-            const int64_t right = int64_t(g_panelX) + g_panelWidth, bottom = int64_t(g_panelY) + g_panelHeight;
-            if (g_panelWidth && g_panelHeight && g_panelY > 0 && g_panelHeight * 10.0f <= display.y &&
-                right <= int64_t(display.x) && right * 10 >= int64_t(display.x) * 9 && bottom * 10 >= int64_t(display.y) * 9)
-                clear = {g_panelY, static_cast<int>(right)};
+            const int64_t bottom = int64_t(g_panelY) + g_panelHeight;
+            if (g_panelWidth && g_panelHeight && g_panelY > 0 && g_panelHeight * 5.0f <= display.y && bottom * 3 <= int64_t(display.y))
+                clear = {static_cast<int>(bottom), g_panelX};
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_osdMutex);
+            const float height = ImGui::GetIO().DisplaySize.y;
+            const int box = static_cast<int>(26.0f + std::max(16.0f, std::floor(height / 36.0f))); // RenderOSD's box, above
+            if (!g_osdTop.empty() && g_osdTopAlpha > 0.0f && clear.bottom < box)
+                clear = {box, 0};
         }
         ImDrawList *list = ImGui::GetForegroundDrawList();
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_saveIconClock).count();

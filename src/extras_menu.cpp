@@ -72,6 +72,14 @@ namespace
         kWindowNew = 0x200u, kDetailNew = 0x400u, // the box under the achievements
     };
 
+    constexpr char kMoviesWord[] =
+#ifdef TOA_REGION_JP
+        "\x83\x80\x81\x5B\x83\x72\x81\x5B";
+#else
+        "Movies";
+#endif
+    static_assert(sizeof kMoviesWord <= kBMoviesSel - kBMoviesWord);
+
     bool g_enabled = true, g_bound = false;
     std::filesystem::path g_disc;
     struct Last { uint32_t tab = kSkits, focus = kTabs; std::array<uint32_t, kTabCount> sel{}, top{}; uint32_t group = 0u; } g_last; // EE thread
@@ -82,20 +90,39 @@ namespace
         std::vector<uint16_t> skits;
         uint32_t skitTotal = 0u;
         std::vector<bgm_player::Track> music;
-        uint32_t count(uint32_t tab) const { return tab == kLog ? log_page::rowCount() : tab == kAch ? ach_page::rowCount() : static_cast<uint32_t>(tab == kSkits ? skits.size() : music.size()); }
+        std::vector<const skit_player::Movie *> movies;
+        uint32_t movieTotal = 0u;
+        uint32_t count(uint32_t tab) const { return tab == kLog ? log_page::rowCount() : tab == kAch ? ach_page::rowCount() : static_cast<uint32_t>(tab == kSkits ? skits.size() : tab == kMovies ? movies.size() : music.size()); }
     } g_entries; // made when the page opens, and after a loaded save state
     void readEntries()
     {
         g_entries.skits = skit_player::seenIds(g_entries.skitTotal);
         g_entries.music = bgm_player::tracks();
+        g_entries.movies = skit_player::seenMovies(g_entries.movieTotal);
         log_page::readRows();
         ach_page::readRows();
     }
-    uint32_t tabCount() { return ach_page::open() ? kTabCount : kTabCount - 1u; }
-    uint32_t tab() { return std::min(get(kBTab), tabCount() - 1u); }
+    bool hasMovies() { return get(kBMovies) != 0u; }
+    uint32_t tabCount() { return 3u + (ach_page::open() ? 1u : 0u) + (hasMovies() ? 1u : 0u); }
+    uint32_t tabAt(uint32_t place) // from the top: skits, music, movies, log, achievements
+    {
+        return !hasMovies() || place < 2u ? place : place == 2u ? static_cast<uint32_t>(kMovies) : place - 1u;
+    }
+    uint32_t placeOf(uint32_t t) { return t == kMovies ? 2u : t + (hasMovies() && t >= kLog ? 1u : 0u); }
+    int16_t tabY(uint32_t t) { return static_cast<int16_t>(kTabY + static_cast<int>(placeOf(t)) * kTabStep); }
+    uint32_t tab()
+    {
+        const uint32_t t = get(kBTab);
+        return t == kMovies ? (hasMovies() ? t : static_cast<uint32_t>(kMusic)) : std::min(t, ach_page::open() ? static_cast<uint32_t>(kAch) : static_cast<uint32_t>(kLog));
+    }
+    uint32_t tabName(uint32_t t)
+    {
+        constexpr Word kNames[] = {kWSkits, kWMusic, kWLog, kWAch};
+        return t == kMovies ? at(kBMoviesWord) : word(kNames[t]);
+    }
     uint32_t count() { return g_entries.count(tab()); }
-    uint32_t selected() { return get(kBSel, tab()); }
-    uint32_t top() { return get(kBTop, tab()); }
+    uint32_t selected() { return rd(rowAt(tab())); }
+    uint32_t top() { return rd(topAt(tab())); }
     uint32_t visible(uint32_t t) { return t == kLog ? log_page::visibleRows() : t == kAch ? ach_page::kRowsShown : kVisible; }
     uint32_t windowOf(uint32_t t) { return t == kLog ? kLogWindow : t == kAch ? kAchList : kList; }
     // Names of music not heard yet would give away the story (heard_tracks).
@@ -108,6 +135,44 @@ namespace
     }
     bool entryPlays(uint32_t i) { return tab() == kMusic && static_cast<uint32_t>(g_entries.music[i].id) == get(kBPlaying); }
 
+    // The movies' names and lengths, one block: a name each kNameBytes, its length behind it.
+    constexpr uint32_t kNameBytes = 0x18u, kMovieBytes = 0x20u;
+    uint32_t movieText(uint32_t r, uint32_t part) // the r-th row on the screen; an empty string: no movie there
+    {
+        const uint32_t i = top() + r;
+        return tab() == kMovies && i < g_entries.movies.size() && get(kBMoviesText) != 0u ? get(kBMoviesText) + i * kMovieBytes + part : kBlock + kBEmpty;
+    }
+    void addMovieTexts(Run &run, R5900Context *ctx)
+    {
+        run.steps.push_back([] { return call(kAlloc, {g_entries.movieTotal * kMovieBytes}); });
+        run.steps.push_back([ctx] {
+            const uint32_t strings = GPR_U32(ctx, 2), bytes = g_entries.movieTotal * kMovieBytes;
+            if (strings == 0u || (strings & kRamMask) + bytes > PS2_RAM_SIZE)
+                return Call{};
+            std::memset(g_ram + (strings & kRamMask), 0, bytes);
+            char *to = reinterpret_cast<char *>(g_ram + (strings & kRamMask));
+            for (const skit_player::Movie *m : g_entries.movies)
+            {
+                std::snprintf(to, kNameBytes, "%s", m->name);
+                std::snprintf(to + kNameBytes, kMovieBytes - kNameBytes, "%u:%02u", m->seconds / 60u % 100u, m->seconds % 60u);
+                to += kMovieBytes;
+            }
+            set(kBMoviesText, strings);
+            return Call{};
+        });
+    }
+    void addMovieRow(Run &run, uint32_t r) // the same steps with a movie and without
+    {
+        constexpr float kRight = kListW - 42.0f;
+        const float y = static_cast<float>(kRow0 + 7 + static_cast<int>(r) * kRowH);
+        addTextAt(run, kList, r, [r] { return movieText(r, 0u); }, kRowTextX, y, {0x11u, 0x14u}, kInk, 250.0f);
+        const auto length = [r] { return movieText(r, kNameBytes); };
+        const uint32_t i = kLengthText + r;
+        run.steps.push_back([=] { return rd8(length()) == 0u ? call(kHideText, {text(kList, i)}) : call(kSetText, {text(kList, i), length(), 0x11u, 0x14u, 1u, 1u}, {kRight, y}); });
+        run.steps.push_back([=] { return rd8(length()) == 0u ? Call{} : call(kPlaceText, {kList, text(kList, i)}, {kRight - rdF(text(kList, i) + kTextWidth), y}); });
+        run.steps.push_back([=] { return rd8(length()) == 0u ? Call{} : call(kTextColour, {text(kList, i), colour(kSoft)}); });
+    }
+
     void clampList(uint32_t t)
     {
         if (t == kLog)
@@ -116,19 +181,22 @@ namespace
             return;
         }
         const uint32_t n = g_entries.count(t), last = n != 0u ? n - 1u : 0u, rows = visible(t);
-        const uint32_t sel = std::min(get(kBSel, t), last);
-        uint32_t first = std::min(get(kBTop, t), n > rows ? n - rows : 0u);
+        const uint32_t sel = std::min(rd(rowAt(t)), last);
+        uint32_t first = std::min(rd(topAt(t)), n > rows ? n - rows : 0u);
         first = sel < first ? sel : sel >= first + rows ? sel - rows + 1u : first;
-        set(kBSel, sel, t);
-        set(kBTop, first, t);
+        wr(rowAt(t), sel);
+        wr(topAt(t), first);
     }
 
     // The line under the panel.
     void writeLine()
     {
         char line[kLineBytes] = "";
-        if (tab() == kSkits)
+        if (tab() == kSkits || tab() == kMovies)
         {
+            const bool movies = tab() == kMovies;
+            const size_t seen = movies ? g_entries.movies.size() : g_entries.skits.size();
+            const uint32_t total = movies ? g_entries.movieTotal : g_entries.skitTotal;
             if (get(kBMessage) != 0u)
                 std::snprintf(line, sizeof line, "%s",
 #ifdef TOA_REGION_JP
@@ -139,9 +207,9 @@ namespace
                 );
             else
 #ifdef TOA_REGION_JP
-                std::snprintf(line, sizeof line, "%zu / %u", g_entries.skits.size(), g_entries.skitTotal);
+                std::snprintf(line, sizeof line, "%zu / %u", seen, total);
 #else
-                std::snprintf(line, sizeof line, "Seen %zu of %u", g_entries.skits.size(), g_entries.skitTotal);
+                std::snprintf(line, sizeof line, "Seen %zu of %u", seen, total);
 #endif
         }
         else if (tab() == kAch)
@@ -182,6 +250,11 @@ namespace
         }
         for (uint32_t r = 0u; r < kVisible; ++r)
         {
+            if (tab() == kMovies)
+            {
+                addMovieRow(run, r);
+                continue;
+            }
             const uint32_t i = top() + r;
             if (i >= count())
                 run.steps.push_back([r] { return call(kHideText, {text(kList, r)}); });
@@ -203,7 +276,7 @@ namespace
     {
         run.steps.push_back([] {
             const bool stops = tab() == kMusic && get(kBFocus) == kEntries && count() != 0u && entryPlays(selected());
-            const Word verb = tab() == kSkits ? kWWatch : stops ? kWStop : kWPlay;
+            const Word verb = tab() == kSkits || tab() == kMovies ? kWWatch : stops ? kWStop : kWPlay;
             const bool log = tab() == kLog, ach = tab() == kAch;
             const std::array<uint32_t, 8> table{word(log || ach ? kIScroll : kIAccept), word(log || ach ? kWScroll : verb), word(kICancel), word(kWReturn), word(kIPage), word(ach ? kWCategory : kWPage), 0u, 0u};
             for (uint32_t i = 0u; i < table.size(); ++i)
@@ -226,6 +299,9 @@ namespace
         }
         if (on != kAchList)
             show(on, true);
+        if (hasMovies() && tab() != kMovies)
+            for (uint32_t r = 0u; r < kVisible; ++r)
+                run.steps.push_back([r] { return call(kHideText, {text(kList, kLengthText + r)}); });
     }
     void addTab(Run &run) // the band over the list and the tab that is open while the cursor is in the list
     {
@@ -234,9 +310,9 @@ namespace
         else if (tab() == kAch)
             ach_page::addTitle(run);
         else
-            addText(run, kList, kBandText, word(tab() == kSkits ? kWSkits : kWMusic), 14.0f, 3.0f, {0x12u, 0x14u}, kCream, false, 200.0f);
-        for (uint32_t t = 0u; t < tabCount(); ++t)
-            run.steps.push_back([t] { return virtualCall(sprite(kPanel, tabLight(t)), get(kBFocus) == kEntries && tab() == t ? 0x18u : 0x1Cu); });
+            addText(run, kList, kBandText, tabName(tab()), 14.0f, 3.0f, {0x12u, 0x14u}, kCream, false, 200.0f);
+        for (uint32_t place = 0u; place < tabCount(); ++place)
+            run.steps.push_back([t = tabAt(place)] { return virtualCall(sprite(kPanel, tabLight(t)), get(kBFocus) == kEntries && tab() == t ? 0x18u : 0x1Cu); });
     }
     void addCursor(Run &run, bool moved, bool atOnce) // moved: from one column to the other
     {
@@ -259,7 +335,7 @@ namespace
                 return virtualCall(kCursor, 0x2Cu, {}, {list ? kListW - 26.0f : static_cast<float>(kTabW), static_cast<float>(list ? kRowH : kTabH)});
             });
         }
-        run.steps.push_back([=] { return call(kCursorTo, {kCursor, list ? selected() - top() : tab(), moved ? 1u : 0u, atOnce ? 1u : 0u}); });
+        run.steps.push_back([=] { return call(kCursorTo, {kCursor, list ? selected() - top() : placeOf(tab()), moved ? 1u : 0u, atOnce ? 1u : 0u}); });
         if (moved)
         {
             run.steps.push_back([list] { return call(kCursorLayer, {kCursor, rd(text(list ? windowOf(tab()) : kPanel, list ? 0u : kTabText) + kTextLayer) + 1u}); });
@@ -294,20 +370,21 @@ namespace
     {
         constexpr std::array<uint8_t, 4> kDark{0x36, 0x26, 0x1C, 0xFF}, kGlow{0x80, 0x80, 0x80, 0x40};
         for (int16_t i = 0; i < static_cast<int16_t>(kAch); ++i) // 0..: the open tab's light
-            t.sprite(32, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(kTabY + i * kTabStep), -2, 0u, kGlow);
+            t.sprite(32, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(tabY(static_cast<uint32_t>(i))), -2, 0u, kGlow);
         for (int16_t i = 0; i < static_cast<int16_t>(kAch); ++i)
-            t.sprite(22, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(kTabY + i * kTabStep), -1, 0u);
+            t.sprite(22, 0, 0, kTabW, kTabH, kTabX, static_cast<float>(tabY(static_cast<uint32_t>(i))), -1, 0u);
         t.box(44, 0.0f, 0.0f, kPanelW, kPanelH, 0, kDark);
         const bool ach = ach_page::open();
-        if (ach)
-        {
-            constexpr float kY = kTabY + static_cast<int>(kAch) * kTabStep;
-            t.sprite(32, 0, 0, kTabW, kTabH, kTabX, kY, -2, 0u, kGlow);
-            t.sprite(22, 0, 0, kTabW, kTabH, kTabX, kY, -1, 0u);
-        }
+        for (const uint32_t last : {static_cast<uint32_t>(kAch), static_cast<uint32_t>(kMovies)})
+            if (last == kAch ? ach : hasMovies())
+            {
+                const float y = tabY(last);
+                t.sprite(32, 0, 0, kTabW, kTabH, kTabX, y, -2, 0u, kGlow);
+                t.sprite(22, 0, 0, kTabW, kTabH, kTabX, y, -1, 0u);
+            }
         t.endSprites();
         texts = t.at;
-        for (uint32_t i = 0u; i < (ach ? kNoticeText + kNoticeTexts : kPanelTexts); ++i)
+        for (uint32_t i = 0u; i < (ach ? kNoticeText + kNoticeTexts : kPanelTexts) + (hasMovies() ? 1u : 0u); ++i)
             t.text(18, 20, -4);
         t.endTexts();
     }
@@ -330,7 +407,7 @@ namespace
         }
         t.endSprites();
         texts = t.at;
-        for (uint32_t i = 0u; i < kListTexts; ++i)
+        for (uint32_t i = 0u; i < kListTexts + (hasMovies() ? kVisible : 0u); ++i)
             t.text(17, 20, -4);
         t.endTexts();
     }
@@ -409,10 +486,11 @@ namespace
     {
         constexpr float kMiddle = kPanelW / 2.0f;
         addText(run, kPanel, 0u, word(kWExtras), kMiddle, 24.0f, {0x18u, 0x1Au}, kCream, true, 180.0f);
-        constexpr Word kTabWords[kTabCount] = {kWSkits, kWMusic, kWLog, kWAch};
-        for (uint32_t t = 0u; t < tabCount(); ++t)
-            addText(run, kPanel, tabText(t), word(kTabWords[t]), kTabX + kTabW / 2.0f,
-                    static_cast<float>(kTabY + static_cast<int>(t) * kTabStep) + kTabH / 2.0f, {0x16u, 0x18u}, kRed, true, 170.0f);
+        for (uint32_t place = 0u; place < tabCount(); ++place)
+        {
+            const uint32_t t = tabAt(place);
+            addText(run, kPanel, tabText(t), tabName(t), kTabX + kTabW / 2.0f, static_cast<float>(tabY(t)) + kTabH / 2.0f, {0x16u, 0x18u}, kRed, true, 170.0f);
+        }
         addWindow(run);
         addTab(run);
         addRows(run);
@@ -469,6 +547,8 @@ namespace
             window(kPanel, &panelTables);
             window(kList, &listTables);
         }
+        if (hasMovies())
+            addMovieTexts(run, ctx);
         log_page::addReset(run, ctx);
         window(kLogWindow, &log_page::tables);
         const bool ach = ach_page::open();
@@ -556,7 +636,7 @@ namespace
             }
             if ((repeat & (kUp | kDown)) == 0u)
                 return 0u;
-            set(kBTab, (t + ((repeat & kUp) != 0u ? tabCount() - 1u : 1u)) % tabCount());
+            set(kBTab, tabAt((placeOf(t) + ((repeat & kUp) != 0u ? tabCount() - 1u : 1u)) % tabCount()));
             set(kBMessage, 0u);
             sound(kSoundMove);
             return kRowsNew | kTabNew | kWindowNew | kLineNew | kHelpNew | kCursorMoves | (tab() == kAch ? kDetailNew : 0u);
@@ -571,10 +651,10 @@ namespace
         {
             if (t == kAch) // only to be read
                 return 0u;
-            if (t == kSkits)
+            if (t == kSkits || t == kMovies)
             {
-                const uint16_t id = g_entries.skits[selected()];
-                if (skit_player::blocked() == skit_player::Block::None && !skit_player::running())
+                const uint32_t id = t == kSkits ? g_entries.skits[selected()] : g_entries.movies[selected()]->id | skit_player::kMovieBit;
+                if (skit_player::blocked(t == kMovies) == skit_player::Block::None && !skit_player::running())
                     return leave(kNone, id);
                 set(kBMessage, kMessageFrames);
                 sound(kSoundCancel);
@@ -609,8 +689,8 @@ namespace
         if (next == sel)
             return 0u;
         if ((repeat & (kPageUp | kPageDown)) != 0u) // the page moves under the cursor
-            set(kBTop, next > sel ? first + (next - sel) : first - std::min(first, sel - next), t);
-        set(kBSel, next, t);
+            wr(topAt(t), next > sel ? first + (next - sel) : first - std::min(first, sel - next));
+        wr(rowAt(t), next);
         clampList(t);
         sound(kSoundMove);
         return (top() != first ? kRowsNew : 0u) | (t == kMusic ? kHelpNew : t == kAch ? kDetailNew : 0u) | kCursorMoves;
@@ -654,7 +734,7 @@ namespace
             run.steps.push_back([=] {
                 bgm_player::leave();
                 if (const uint32_t skit = rd(f + kFSkit); skit != kNone && !skit_player::request(static_cast<uint16_t>(skit)))
-                    std::fprintf(stderr, "[extras] skit %u was not taken\n", skit);
+                    std::fprintf(stderr, "[extras] replay %u was not taken\n", skit);
                 return Call{};
             });
         }
@@ -713,6 +793,7 @@ namespace
         for (const uint32_t w : windows)
             run.steps.push_back([w] { return call(kWindowClose, {w}); });
         ach_page::addClose(run);
+        run.steps.push_back([] { return get(kBMoviesText) != 0u ? call(kFree, {get(kBMoviesText)}) : Call{}; });
         run.steps.push_back([] { return get(kBLogText) != 0u ? call(kFree, {get(kBLogText)}) : Call{}; });
         run.steps.push_back([] { return virtualCall(kCursor, 0xCu); });
         if (talk)
@@ -722,7 +803,7 @@ namespace
             {
                 g_last.tab = tab(), g_last.focus = get(kBFocus);
                 for (uint32_t t = 0u; t < kTabCount; ++t)
-                    g_last.sel[t] = get(kBSel, t), g_last.top[t] = get(kBTop, t);
+                    g_last.sel[t] = rd(rowAt(t)), g_last.top[t] = rd(topAt(t));
                 g_last.group = get(kBAchGroup);
             }
             wr(kPanel, kPanelClass);
@@ -908,19 +989,21 @@ namespace
                 g_loads = ps2x::savestate::loadCount();
                 set(kBAch, talk == 0u && ach_page::available() ? 1u : 0u);
                 set(kBAchGroup, g_last.group);
+                set(kBMovies, talk == 0u ? 1u : 0u);
+                std::memcpy(g_ram + (at(kBMoviesWord) & kRamMask), kMoviesWord, sizeof kMoviesWord);
                 set(kBTab, talk != 0u ? static_cast<uint32_t>(kLog) : g_last.tab);
                 set(kBFocus, talk != 0u ? static_cast<uint32_t>(kEntries) : g_last.focus);
                 set(kBPlaying, kNone);
                 for (uint32_t t = 0u; t < kTabCount; ++t)
                 {
-                    set(kBSel, g_last.sel[t], t), set(kBTop, t == kLog ? kNone : g_last.top[t], t); // the log opens at its end
+                    wr(rowAt(t), g_last.sel[t]), wr(topAt(t), t == kLog ? kNone : g_last.top[t]); // the log opens at its end
                     clampList(t);
                 }
                 if (count() == 0u && talk == 0u)
                     set(kBFocus, kTabs);
                 set(kBState, kMagic);
-                std::fprintf(stderr, "[extras] page open: %zu of %u skits, %zu tracks\n", g_entries.skits.size(), g_entries.skitTotal,
-                             g_entries.music.size());
+                std::fprintf(stderr, "[extras] page open: %zu of %u skits, %zu tracks, %zu movies\n", g_entries.skits.size(), g_entries.skitTotal,
+                             g_entries.music.size(), g_entries.movies.size());
                 start(rdram, ctx, runtime, kRunOpen, 0u, GPR_U32(ctx, 5));
                 return;
             }

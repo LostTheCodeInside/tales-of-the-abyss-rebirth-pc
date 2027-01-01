@@ -1,6 +1,6 @@
 #pragma once
 // The save icon: while a state file is written (ps2x::savestate::saveIconVisible), a small fonstone turning in the
-// window's bottom-right corner, a white line running round it. One layout for every renderer (native, PCSX2 GS,
+// window's top-left corner, a white line running round it. One layout for every renderer (native, PCSX2 GS,
 // built-in): layout() turns the window size and the time into filled rectangles, each with its colour and opacity (the
 // edges and the shadow are smooth in the opacities); the renderers only fill rectangles. Header only, no dependencies
 // (the PCSX2 GS library includes it too). The boot notice draws the same stone() on its card (src/overlay/panel_raster.cpp).
@@ -196,14 +196,15 @@ namespace ps2_save_icon
         }
     }
 
-    // A box in the bottom-right corner the icon keeps clear of (the cutscene skip plate), in window pixels; right = 0:
-    // none. While the icon's place overlaps it, the icon sits just above it instead, right edges aligned.
+    // A box at the top the icon keeps clear of (a quest or achievement card, the save state's message), in window
+    // pixels: its lower edge and its left one; bottom = 0: none. While the icon's place overlaps it, the icon sits just
+    // under it instead.
     struct Clear
     {
-        int top = 0, right = 0;
+        int bottom = 0, left = 0;
     };
 
-    // The save icon in the window's bottom-right corner. seconds: any clock in seconds.
+    // The save icon in the window's top-left corner. seconds: any clock in seconds.
     template <typename Emit>
     void layout(int width, int height, double seconds, Emit &&emit, Clear clear = {})
     {
@@ -213,27 +214,25 @@ namespace ps2_save_icon
         const double radius = std::round(unit * 0.022);                 // the place: 73 px from both edges at 1080
         const float size = static_cast<float>(unit * kSize); // the line's circle: 52 px at 1080
         const int margin = static_cast<int>(std::lround(unit * 0.045)); // clear of the edge and of TV overscan
-        double cx = width - margin - radius, cy = height - margin - radius;
-        if (clear.right > 0 && clear.right <= width && clear.top > 0 && clear.top < height)
+        const double cx = margin + radius;
+        double cy = margin + radius;
+        if (clear.bottom > 0 && clear.bottom < height)
         {
             const double reach = std::ceil(size * 0.48); // centre to the outer edge, shadow included
             const double gap = std::round(height * (12.0 / 1080.0));
-            if (cy + reach > clear.top && cx - reach < clear.right && clear.top - gap - 2 * reach >= 0)
-            {
-                cx = clear.right - reach;
-                cy = clear.top - gap - reach;
-            }
+            if (cy - reach < clear.bottom && cx + reach > clear.left && clear.bottom + gap + 2 * reach <= height)
+                cy = clear.bottom + gap + reach;
         }
         stone(static_cast<int>(cx), static_cast<int>(cy), size, seconds, emit);
     }
 
-    // The native renderer's box to keep clear of (the overlay writes it, the present reads it; same process): top,
-    // right, and the area they belong to, 16 bits each; 0 = none. A box of another area size is ignored.
+    // The native renderer's box to keep clear of (the overlay writes it, the present reads it; same process): bottom,
+    // left, and the area they belong to, 16 bits each; 0 = none. A box of another area size is ignored.
     inline std::atomic<uint64_t> g_nativeClear{0};
-    inline void setNativeClear(uint32_t top, uint32_t right, uint32_t areaWidth, uint32_t areaHeight)
+    inline void setNativeClear(uint32_t bottom, uint32_t left, uint32_t areaWidth, uint32_t areaHeight)
     {
-        const bool ok = right && top && areaWidth <= 0xFFFFu && areaHeight <= 0xFFFFu && top <= 0xFFFFu && right <= 0xFFFFu;
-        g_nativeClear.store(ok ? (uint64_t(top) << 48u) | (uint64_t(right) << 32u) | (uint64_t(areaWidth) << 16u) | areaHeight : 0u,
+        const bool ok = bottom && areaWidth <= 0xFFFFu && areaHeight <= 0xFFFFu && bottom <= 0xFFFFu && left <= 0xFFFFu;
+        g_nativeClear.store(ok ? (uint64_t(bottom) << 48u) | (uint64_t(left) << 32u) | (uint64_t(areaWidth) << 16u) | areaHeight : 0u,
                             std::memory_order_relaxed);
     }
     inline Clear nativeClear(uint32_t areaWidth, uint32_t areaHeight)

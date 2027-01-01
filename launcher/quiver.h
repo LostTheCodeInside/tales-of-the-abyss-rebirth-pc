@@ -4,8 +4,19 @@
 // files), and the Tools page says so, with the release page.
 #pragma once
 
+#include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
+
+namespace toa::recomp
+{
+    inline bool managed()
+    {
+        const char *value = std::getenv("RECOMPLAUNCHER");
+        return value && std::string_view(value) == "1";
+    }
+}
 
 namespace toa::quiver
 {

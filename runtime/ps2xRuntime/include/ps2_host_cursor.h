@@ -47,5 +47,7 @@ void hostCursorTick(bool keepVisible);
 void hostCursorRelease();
 // Keeps the pointer visible at the next tick: called at every frame in which a window of ours that takes the mouse is drawn.
 void hostCursorKeep();
+// Such a window was there at the last tick.
+bool hostCursorKept();
 // The pointer is hidden by the rule now: ImGui's back end must leave it alone (it shows it at every frame of its own).
 bool hostCursorHidden();

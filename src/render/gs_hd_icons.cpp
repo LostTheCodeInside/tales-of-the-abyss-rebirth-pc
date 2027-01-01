@@ -1,5 +1,7 @@
 #include "gs_hd_icons.h"
 
+#include "gs_tex_upscale.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -132,17 +134,52 @@ namespace toa::render
                 if (!g)
                     g = glyphStrokes('-');
                 const float ox = left + static_cast<float>(i) * advance;
-                bool have = false;
-                Vec last{};
+                std::vector<Vec> line; // one stroke, in font units
+                const auto add = [&](Vec from, Vec to) {
+                    const Vec f{ox + from.x * k, top + from.y * k}, t{ox + to.x * k, top + to.y * k};
+                    out.segs.push_back({f, t});
+                    out.x0 = std::min(out.x0, std::min(f.x, t.x));
+                    out.y0 = std::min(out.y0, std::min(f.y, t.y));
+                    out.x1 = std::max(out.x1, std::max(f.x, t.x));
+                    out.y1 = std::max(out.y1, std::max(f.y, t.y));
+                };
+                const auto stroke = [&] {
+                    if (line.size() == 1u)
+                        add(line[0], line[0]); // alone: a dot
+                    for (size_t j = 1; j < line.size(); ++j)
+                    {
+                        const Vec u = line[j - 1u], v = line[j];
+                        const float dx = std::fabs(v.x - u.x), dy = std::fabs(v.y - u.y);
+                        const bool before = j > 1u, after = j + 1u < line.size();
+                        // A cut corner between two straight sides is drawn round. Sides: along x (1), along y (2), neither (0).
+                        const auto side = [](Vec e, Vec f) { return e.y == f.y ? 1 : e.x == f.x ? 2 : 0; };
+                        int in = before ? side(line[j - 2u], u) : 0, next = after ? side(v, line[j + 1u]) : 0;
+                        if (dx <= 1.01f && !before)
+                            in = next ? 3 - next : 0;
+                        if (dx <= 1.01f && !after)
+                            next = in ? 3 - in : 0;
+                        if (std::fabs(dx - dy) > 0.01f || dx == 0.0f || dx > 1.51f || in == 0 || next == 0 || in == next)
+                        {
+                            add(u, v);
+                            continue;
+                        }
+                        const Vec corner = in == 1 ? Vec{v.x, u.y} : Vec{u.x, v.y}, o{u.x + v.x - corner.x, u.y + v.y - corner.y};
+                        Vec from = u;
+                        for (int q = 1; q <= 4; ++q)
+                        {
+                            const float turn = 0.39269908f * static_cast<float>(q), c = std::cos(turn), z = std::sin(turn);
+                            const Vec to = q == 4 ? v : Vec{o.x + (u.x - o.x) * c + (v.x - o.x) * z, o.y + (u.y - o.y) * c + (v.y - o.y) * z};
+                            add(from, to);
+                            from = to;
+                        }
+                    }
+                    line.clear();
+                };
                 while (*g)
                 {
                     if (*g == '|')
-                    {
-                        have = false;
-                        ++g;
-                        continue;
-                    }
-                    if (*g == ' ')
+                        stroke();
+                    if (*g == '|' || *g == ' ')
                     {
                         ++g;
                         continue;
@@ -150,18 +187,9 @@ namespace toa::render
                     const float x = number(g);
                     if (*g == ',')
                         ++g;
-                    const float y = number(g);
-                    const Vec p{ox + x * k, top + y * k};
-                    if (!have)
-                        last = p; // a stroke's first point (alone: a dot)
-                    out.segs.push_back({last, p});
-                    last = p;
-                    have = true;
-                    out.x0 = std::min(out.x0, p.x);
-                    out.y0 = std::min(out.y0, p.y);
-                    out.x1 = std::max(out.x1, p.x);
-                    out.y1 = std::max(out.y1, p.y);
+                    line.push_back({x, number(g)});
                 }
+                stroke();
             }
             return out;
         }
@@ -540,5 +568,115 @@ namespace toa::render
         }
         c.take(out);
         return true;
+    }
+
+    void paintMapMarks(const uint8_t *map, const uint32_t (&palette)[16], std::vector<uint32_t> &out)
+    {
+        std::vector<uint32_t> texels(128u * 64u), twice;
+        for (size_t i = 0; i < texels.size(); ++i)
+            texels[i] = palette[map[i] & 15u];
+        texUpscale2x(TexUpscaleMode::Xbrz2, texels.data(), 128u, 64u, 0u, twice);
+        texUpscale2x(TexUpscaleMode::Xbrz2, twice.data(), 256u, 128u, 0u, out);
+        // The dot, 6 x 6 texels at the sheet's corner: a disc with its rim, in the same entries (3 the rim, 2 a shade at its inside, 1 the middle).
+        for (uint32_t y = 0; y < 28u; ++y)
+            for (uint32_t x = 0; x < 28u; ++x)
+            {
+                constexpr uint32_t kSub = 4u;
+                float sum[4] = {}, inside = 0.0f;
+                for (uint32_t i = 0; i < kSub * kSub; ++i)
+                {
+                    const float dx = (static_cast<float>(x) + (static_cast<float>(i % kSub) + 0.5f) / kSub) / 4.0f - 3.0f, dy = (static_cast<float>(y) + (static_cast<float>(i / kSub) + 0.5f) / kSub) / 4.0f - 3.0f;
+                    const float r = std::sqrt(dx * dx + dy * dy);
+                    inside += r < 3.05f ? 1.0f : 0.0f;
+                    const uint32_t c = palette[r < 1.95f ? 1u : r < 2.2f ? 2u : 3u];
+                    for (uint32_t k = 0; k < 4u; ++k)
+                        sum[k] += static_cast<float>((c >> (8u * k)) & 0xFFu);
+                }
+                uint32_t texel = 0;
+                for (uint32_t k = 0; k < 4u; ++k)
+                    texel |= static_cast<uint32_t>(sum[k] / (kSub * kSub) * (k == 3u ? inside / (kSub * kSub) : 1.0f) + 0.5f) << (8u * k);
+                out[static_cast<size_t>(y) * 512u + x] = texel;
+            }
+    }
+
+    void paintHdDpad(uint32_t scale, const uint32_t (&palette)[16], std::vector<uint32_t> &out)
+    {
+        // Entries of its CLUT: 3 outline, 7 face, 12 light edge, 8 shade, 15 a lit arm. Four arms (up, left, right, down), each to a point near the middle, a gap between them.
+        static constexpr Vec kArm[4][5] = {{{6.0f, 0.0f}, {15.0f, 0.0f}, {15.0f, 7.2f}, {10.5f, 11.7f}, {6.0f, 7.2f}},
+                                           {{0.0f, 7.0f}, {5.2f, 7.0f}, {10.2f, 12.0f}, {5.2f, 17.0f}, {0.0f, 17.0f}},
+                                           {{21.0f, 7.0f}, {15.8f, 7.0f}, {10.8f, 12.0f}, {15.8f, 17.0f}, {21.0f, 17.0f}},
+                                           {{6.0f, 24.0f}, {15.0f, 24.0f}, {15.0f, 16.8f}, {10.5f, 12.3f}, {6.0f, 16.8f}}};
+        // The light along an arm's edge, inside its outline: two lines each.
+        static constexpr Seg kLight[4][2] = {{{{7.5f, 2.0f}, {7.5f, 6.4f}}, {{7.5f, 6.4f}, {9.0f, 7.9f}}},
+                                             {{{1.5f, 9.0f}, {1.5f, 14.5f}}, {{1.5f, 14.5f}, {5.0f, 14.5f}}},
+                                             {{{19.5f, 9.0f}, {19.5f, 14.5f}}, {{19.5f, 14.5f}, {16.0f, 14.5f}}},
+                                             {{{7.5f, 17.6f}, {7.5f, 21.5f}}, {{7.5f, 21.5f}, {13.2f, 21.5f}}}};
+        static constexpr uint32_t kUp = 1u, kLeft = 2u, kRight = 4u, kDown = 8u;
+        static constexpr uint32_t kLit[6] = {0u, kLeft | kRight, kUp, kLeft, kDown, kRight};
+        Canvas c(128u, 64u, scale, palette);
+        for (uint32_t k = 0; k < 6u; ++k)
+        {
+            const float x = 32.0f * static_cast<float>(k & 3u), y = 32.0f * static_cast<float>(k >> 2u);
+            c.cell(x, y, x + 32.0f, y + 32.0f);
+            for (uint32_t a = 0; a < 4u; ++a)
+            {
+                const Vec *v = kArm[a];
+                const bool lit = (kLit[k] >> a & 1u) != 0u;
+                constexpr float kRound = 1.4f; // the corners
+                float mx = 0.0f, my = 0.0f;
+                for (int i = 0; i < 5; ++i)
+                {
+                    mx += v[i].x / 5.0f;
+                    my += v[i].y / 5.0f;
+                }
+                // Rounded: the arm cut by a distance, and a disc over what is left.
+                // Its corners once for both ins: worked out for every point they were most of the pad's time (18 ms at 3x), on the GS thread.
+                Vec corners[2][5];
+                for (int in = 0; in < 2; ++in)
+                {
+                    Vec *q = corners[in];
+                    float half[5][3]; // each side's line, moved in by `in` + the round
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        const Vec &f = v[i], &g = v[(i + 1) % 5];
+                        float nx = g.y - f.y, ny = f.x - g.x;
+                        const float l = std::sqrt(nx * nx + ny * ny), d = (mx - f.x) * nx + (my - f.y) * ny;
+                        nx /= d > 0.0f ? l : -l; // to the inside
+                        ny /= d > 0.0f ? l : -l;
+                        half[i][0] = nx;
+                        half[i][1] = ny;
+                        half[i][2] = nx * f.x + ny * f.y + static_cast<float>(in) + kRound;
+                    }
+                    for (int i = 0; i < 5; ++i)
+                    {
+                        const float *e = half[i], *f = half[(i + 1) % 5], det = e[0] * f[1] - e[1] * f[0];
+                        q[i] = {(e[2] * f[1] - e[1] * f[2]) / det, (e[0] * f[2] - e[2] * f[0]) / det};
+                    }
+                }
+                float x0 = 21.0f, y0 = 24.0f, x1 = 0.0f, y1 = 0.0f; // nothing of it lies further out than a texel
+                for (const Vec &e : kArm[a])
+                {
+                    x0 = std::min(x0, std::max(e.x - 1.0f, 0.0f));
+                    y0 = std::min(y0, std::max(e.y - 1.0f, 0.0f));
+                    x1 = std::max(x1, std::min(e.x + 1.0f, 21.0f));
+                    y1 = std::max(y1, std::min(e.y + 1.0f, 24.0f));
+                }
+                const auto arm = [&](Vec p, int in) { return polyDist(p, corners[in], 5) - kRound; };
+                c.fill(3u, x0, y0, x1, y1, [&](Vec p) { return arm(p, 0); });
+                // the outline is a texel wide, two along the bottom
+                const auto face = [&](Vec p) { return std::max(arm(p, 1), a ? arm({p.x, p.y + 1.0f}, 1) : -1.0e9f); };
+                if (lit)
+                {
+                    c.fill(8u, x0, y0, x1, y1, face);
+                    c.fill(15u, x0, y0, x1, y1, [&](Vec p) { return std::max(face(p), arm({p.x, p.y + (a ? 1.6f : 0.6f)}, 1)); });
+                    continue;
+                }
+                c.fill(7u, x0, y0, x1, y1, face);
+                c.fill(12u, x0, y0, x1, y1, [&](Vec p) {
+                    return std::max(face(p), std::min(segDist(p, kLight[a][0].a, kLight[a][0].b), segDist(p, kLight[a][1].a, kLight[a][1].b)) - 0.45f);
+                });
+            }
+        }
+        c.take(out);
     }
 }

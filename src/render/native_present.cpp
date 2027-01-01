@@ -163,6 +163,12 @@ namespace toa::render
             command.vertexOffset = static_cast<uint32_t>(list->vertices.size());
             list->commands.push_back(command);
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            ps2_save_icon::Clear clear = ps2_save_icon::nativeClear(areaWidth, areaHeight);
+            std::string message;
+            float messageAlpha = 0.0f;
+            if (ps2x::savestate::overlayMessage(message, messageAlpha)) // the save state's message, top left (ps2_runtime.cpp)
+                if (const int bottom = 28 + std::max(18, static_cast<int>(areaHeight) / 30); clear.bottom < bottom)
+                    clear = {bottom, 0};
             ps2_save_icon::layout(static_cast<int>(areaWidth), static_cast<int>(areaHeight), seconds,
                                   [&](int x0, int y0, int x1, int y1, uint32_t rgb, float alpha)
                                   {
@@ -171,35 +177,40 @@ namespace toa::render
                                       addRect(*list, ox + static_cast<float>(x0) * sx, oy + static_cast<float>(y0) * sy,
                                               ox + static_cast<float>(x1) * sx, oy + static_cast<float>(y1) * sy, color);
                                   },
-                                  ps2_save_icon::nativeClear(areaWidth, areaHeight));
+                                  clear);
             if (list->commands.back().vertexOffset + 65536u < list->vertices.size() + 1u || !overlayValid(*list))
                 return host;
             return list;
         }
 
         // overlay-1212: the settings panel's list and the area the presents report while it is on.
-        std::atomic<bool> g_panelOn{false};
-        std::atomic<uint64_t> g_panelArea{0}; // width << 32 | height of the last present while on
-        std::mutex g_panelMutex;
-        std::shared_ptr<const OverlayList> g_panel;                   // guarded by g_panelMutex
-        std::shared_ptr<const OverlayList> g_panelHost, g_panelMerged; // the cached merge (guarded by g_panelMutex)
-        std::shared_ptr<const OverlayList> g_panelUsed;
+        // The small map (area_map.h) has the same, under the panel's.
+        struct Layer
+        {
+            std::atomic<bool> on{false};
+            std::atomic<uint64_t> area{0}; // width << 32 | height of the last present while on
+            std::mutex mutex;
+            std::shared_ptr<const OverlayList> list;         // guarded by mutex
+            std::shared_ptr<const OverlayList> host, merged; // the cached merge (guarded by mutex)
+            std::shared_ptr<const OverlayList> used;
+        };
+        Layer g_panelLayer, g_mapLayer;
 
         // host + panel: the panel's commands appended, its pixel coordinates mapped into the host's display units.
-        std::shared_ptr<const OverlayList> withPanel(const std::shared_ptr<const OverlayList> &host, uint32_t areaWidth,
+        std::shared_ptr<const OverlayList> withLayer(Layer &layer, const std::shared_ptr<const OverlayList> &host, uint32_t areaWidth,
                                                      uint32_t areaHeight)
         {
-            std::lock_guard<std::mutex> lock(g_panelMutex);
-            const std::shared_ptr<const OverlayList> panel = g_panel;
+            std::lock_guard<std::mutex> lock(layer.mutex);
+            const std::shared_ptr<const OverlayList> panel = layer.list;
             if (!panel || panel->commands.empty())
                 return host;
-            if (g_panelMerged && g_panelHost == host && g_panelUsed == panel)
-                return g_panelMerged;
+            if (layer.merged && layer.host == host && layer.used == panel)
+                return layer.merged;
             if (!host)
             {
-                g_panelHost = host;
-                g_panelUsed = panel;
-                g_panelMerged = panel;
+                layer.host = host;
+                layer.used = panel;
+                layer.merged = panel;
                 return panel;
             }
             auto list = std::make_shared<OverlayList>(*host);
@@ -241,10 +252,35 @@ namespace toa::render
             }
             if (!overlayValid(*list))
                 return host;
-            g_panelHost = host;
-            g_panelUsed = panel;
-            g_panelMerged = std::move(list);
-            return g_panelMerged;
+            layer.host = host;
+            layer.used = panel;
+            layer.merged = std::move(list);
+            return layer.merged;
+        }
+
+        void layerSet(Layer &layer, bool on)
+        {
+            if (!on)
+            {
+                std::shared_ptr<const OverlayList> a, b, c, d; // released outside the lock
+                {
+                    std::lock_guard<std::mutex> lock(layer.mutex);
+                    a.swap(layer.list);
+                    b.swap(layer.host);
+                    c.swap(layer.merged);
+                    d.swap(layer.used);
+                }
+                layer.area.store(0, std::memory_order_relaxed);
+            }
+            layer.on.store(on, std::memory_order_relaxed);
+        }
+
+        bool layerArea(const Layer &layer, uint32_t &width, uint32_t &height)
+        {
+            const uint64_t area = layer.area.load(std::memory_order_relaxed);
+            width = static_cast<uint32_t>(area >> 32);
+            height = static_cast<uint32_t>(area);
+            return width && height;
         }
 
         // The overlay of a present: the host's latest list, the settings panel while it is up, and the FPS line while
@@ -254,11 +290,16 @@ namespace toa::render
             std::shared_ptr<const OverlayList> host = overlayLatest();
             presentCarriesPanel() = false;
             warpShowPostedViaThread() = false;
-            if (g_panelOn.load(std::memory_order_relaxed) && areaWidth && areaHeight)
+            if (g_mapLayer.on.load(std::memory_order_relaxed) && areaWidth && areaHeight)
             {
-                g_panelArea.store((uint64_t(areaWidth) << 32) | areaHeight, std::memory_order_relaxed);
+                g_mapLayer.area.store((uint64_t(areaWidth) << 32) | areaHeight, std::memory_order_relaxed);
+                host = withLayer(g_mapLayer, host, areaWidth, areaHeight);
+            }
+            if (g_panelLayer.on.load(std::memory_order_relaxed) && areaWidth && areaHeight)
+            {
+                g_panelLayer.area.store((uint64_t(areaWidth) << 32) | areaHeight, std::memory_order_relaxed);
                 const std::shared_ptr<const OverlayList> before = host;
-                host = withPanel(host, areaWidth, areaHeight);
+                host = withLayer(g_panelLayer, host, areaWidth, areaHeight);
                 presentCarriesPanel() = host != before; // the panel's list went in
             }
             const char *text = ps2_host_display::fpsOverlayText();
@@ -308,7 +349,7 @@ namespace toa::render
         }
 
         // PS2X_ASPECT (toa.ini [Display] Aspect), read as gs_pcsx2_backend.cpp reads it for PCSX2's GS: "stretch" fills
-        // the window, "16:9", anything else 4:3. Unset: the display state as before (4:3). Read once, at the first
+        // the window, wide modes use their own ratio, anything else 4:3. Unset keeps 4:3. Read once at first
         // attach; the fit below reads g_stretch on the GS thread.
         std::atomic<bool> g_stretch{false};
         void applyAspectEnv()
@@ -446,28 +487,23 @@ namespace toa::render
         return g_overlay;
     }
 
-    void panelSet(bool on)
-    {
-        if (!on)
-        {
-            std::shared_ptr<const OverlayList> a, b, c, d; // released outside the lock
-            {
-                std::lock_guard<std::mutex> lock(g_panelMutex);
-                a.swap(g_panel);
-                b.swap(g_panelHost);
-                c.swap(g_panelMerged);
-                d.swap(g_panelUsed);
-            }
-            g_panelArea.store(0, std::memory_order_relaxed);
-        }
-        g_panelOn.store(on, std::memory_order_relaxed);
-    }
+    void panelSet(bool on) { layerSet(g_panelLayer, on); }
 
     void panelSubmit(std::shared_ptr<const OverlayList> list)
     {
-        std::lock_guard<std::mutex> lock(g_panelMutex);
-        g_panel.swap(list);
+        std::lock_guard<std::mutex> lock(g_panelLayer.mutex);
+        g_panelLayer.list.swap(list);
     }
+
+    void mapSet(bool on) { layerSet(g_mapLayer, on); }
+
+    void mapSubmit(std::shared_ptr<const OverlayList> list)
+    {
+        std::lock_guard<std::mutex> lock(g_mapLayer.mutex);
+        g_mapLayer.list.swap(list);
+    }
+
+    bool mapArea(uint32_t &width, uint32_t &height) { return layerArea(g_mapLayer, width, height); }
 
     uint64_t panelShownCount()
     {
@@ -478,10 +514,7 @@ namespace toa::render
 
     bool panelArea(uint32_t &width, uint32_t &height)
     {
-        const uint64_t area = g_panelArea.load(std::memory_order_relaxed);
-        width = static_cast<uint32_t>(area >> 32);
-        height = static_cast<uint32_t>(area);
-        return width && height;
+        return layerArea(g_panelLayer, width, height);
     }
 
     bool NativePresenter::representLast()

@@ -359,6 +359,12 @@ namespace ps2_audio_sink
             return std::max(most != 0u ? std::min(up, most) : up, least);
         }
 
+        // `frames` at 48 kHz as the same time at `rate`, rounded up; a rate up to 48 kHz keeps the frames.
+        uint32_t periodAtRate(uint32_t frames, uint32_t rate)
+        {
+            return rate > 48000u ? static_cast<uint32_t>((static_cast<uint64_t>(frames) * rate + 47999u) / 48000u) : frames;
+        }
+
         // One device with `periodFrames` asked; false + why. The device is started.
         bool tryOpen(State &s, ma_uint32 periodFrames, std::string &why)
         {
@@ -415,8 +421,19 @@ namespace ps2_audio_sink
         s.contextReady = true;
         ma_log_callback callback = ma_log_callback_init(&logCallback, &s);
         ma_log_register_callback(ma_context_get_log(&s.context), callback);
-        const ma_uint32 asked = static_cast<ma_uint32>(envLong("PS2X_AUDIO_PERIOD_FRAMES", 240, 16, 960));
+        ma_uint32 asked = static_cast<ma_uint32>(envLong("PS2X_AUDIO_PERIOD_FRAMES", 240, 16, 960));
         bool opened = tryOpen(s, asked, why);
+        // 240 frames are 5 ms at 48 kHz, but 2.5 ms at 96 kHz: too short for the refill, the sound pops (GitHub issue 63). Above
+        // 48 kHz 10 ms are asked for, Windows' usual period: proven on a real device. A period set by hand stays as it is.
+        const ma_uint32 deviceRate = opened ? s.device.playback.internalSampleRate : 0u;
+        if (deviceRate > 48000u && std::getenv("PS2X_AUDIO_PERIOD_FRAMES") == nullptr)
+        {
+            asked = periodAtRate(480u, deviceRate);
+            std::fprintf(stderr, "[audio] lowlat sink: the device runs at %u Hz, asking for %u frames\n", deviceRate, asked);
+            ma_device_uninit(&s.device);
+            s.deviceReady = false;
+            opened = tryOpen(s, asked, why) || tryOpen(s, 240u, why);
+        }
         // WASAPI takes IAudioClient3's low-latency shared mode only when the asked period is at least the driver's minimum
         // rounded to its fundamental period (miniaudio rounds a request down to a multiple and does not try when that is
         // below the request: 240 frames on a driver with a 32-frame fundamental period, 7.5 steps, silently falls back to

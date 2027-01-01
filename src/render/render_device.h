@@ -91,6 +91,8 @@ namespace toa::render
             Ct24 = 1u << 4,    // 24-bit frame buffer: the stored alpha stays
             Early = 1u << 5,   // PipelineKey::add: a pixel that adds nothing ends before its texture is read (PS2X_NATIVE_ADD_EARLY)
             Weak = 1u << 6,    // with Early: MODULATE with the texture's alpha, no fog: the vertex colour and alpha say so too
+            Plant = 1u << 20,     // PS2X_NATIVE_SOFT_PLANTS: a cut-out picture of 3D geometry drawn without a filter, its contour and colour filtered (shaders of their own)
+            PlantHard = 1u << 21, // with Plant: the draw writes Z, whole pixels only
             Bounds = 1u << 7,  // with Weak: and Texture::bounds; its cells are 1 << bits 10-13 texels wide and 1 << bits 14-17 high
         };
     }
@@ -142,12 +144,13 @@ namespace toa::render
         uint8_t shadow = 0; // exact, light-hd-1224 (shadowSupported, gs_shadow.hlsl): 1 a character into the shadow mask, 2 its shadow on the ground
         bool add = false;   // exact: only adds to the colour, no alpha or Z write (GSRenderer::addsOnly); the device may blend it itself (addBlendSupported)
         bool lean = false;  // add: the shader made for most of these draws (Vulkan, PS2X_NATIVE_ADD_LEAN; the device sets it)
+        bool plant = false; // the shader with the filter of ExactFlag::Plant (Vulkan; the device sets it)
         uint8_t cull = 0;   // level B (Vulkan): 0 both sides drawn, 1 only triangles that turn clockwise on the screen, 2 only the others
         bool cut = false;   // level B (Vulkan): vs_vu1_cut, a triangle list cut at the near plane
 
         uint32_t packed() const
         {
-            const uint32_t vertex = (vu1 ? 1u << 17 : 0u) | static_cast<uint32_t>(cull & 3u) << 19 | (cut ? 1u << 21 : 0u);
+            const uint32_t vertex = (vu1 ? 1u << 17 : 0u) | static_cast<uint32_t>(cull & 3u) << 19 | (cut ? 1u << 21 : 0u) | (plant ? 1u << 26 : 0u);
             if (exact)
                 return 1u << 16 | vertex | (own ? 1u << 18 : 0u) | (add ? 1u << 22 : 0u) | (lean ? 1u << 23 : 0u) | static_cast<uint32_t>(shadow) << 24;
             return (blend ? 1u : 0u) | (static_cast<uint32_t>(src) << 1) | (static_cast<uint32_t>(dst) << 4) |

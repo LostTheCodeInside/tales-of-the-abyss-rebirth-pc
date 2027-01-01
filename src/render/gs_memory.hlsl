@@ -199,7 +199,6 @@ uint readGs(uint psm, uint block, uint bw, uint x, uint y)
 {
     switch (psm)
     {
-    case PSM_CT32: return load32(addr32(block, bw, x, y, 0u));
     case PSM_CT24: return load32(addr32(block, bw, x, y, 0u)) & 0x00FFFFFFu;
     case PSM_CT16:
     case PSM_CT16S:
@@ -220,7 +219,7 @@ uint readGs(uint psm, uint block, uint bw, uint x, uint y)
     case PSM_T8H: return load32(addr32(block, bw, x, y, 0u)) >> 24;
     case PSM_T4HL: return (load32(addr32(block, bw, x, y, 0u)) >> 24) & 0xFu;
     case PSM_T4HH: return load32(addr32(block, bw, x, y, 0u)) >> 28;
-    default: return 0u;
+    default: return load32(addr32(block, bw, x, y, 0u)); // CT32: no other format gets here, so none is told apart from it
     }
 }
 
@@ -268,7 +267,8 @@ void cs_decode(uint3 id : SV_DispatchThreadID)
 #ifdef DEPTH_MASK // PS2X_NATIVE_DEPTH_MASK (gs_depth_mask.h): a 16-bit depth's high byte through the palette
     const uint c = mem.Load(pc.palette + ((raw >> 8) & 0xFFu) * 4u);
 #else
-    uint c = raw;
+    uint c = raw; // CT32, Z32 and Z24 as they are. No colour for other formats (gpuDecode lets none through):
+                  // GitHub issue 59, where CT32 came out in it on one card
     if (psm == PSM_T8 || psm == PSM_T4 || psm == PSM_T8H || psm == PSM_T4HL || psm == PSM_T4HH)
         c = mem.Load(pc.palette + (raw & 0xFFu) * 4u);
     else if (psm == PSM_CT16 || psm == PSM_CT16S)
@@ -281,8 +281,6 @@ void cs_decode(uint3 id : SV_DispatchThreadID)
         c = rgba5551(raw); // as the port's GS: no TEXA for Z formats
     else if (psm == PSM_CT24)
         c = raw | ((aem && raw == 0u ? 0u : ta0) << 24);
-    else if (psm != PSM_CT32 && psm != PSM_Z32 && psm != PSM_Z24)
-        c = 0xFFFF00FFu;
 #endif
     const float4 v = float4(c & 0xFFu, (c >> 8) & 0xFFu, (c >> 16) & 0xFFu, c >> 24) / 255.0;
     // scale-native: a texture made at the targets' scale gets each texel as scale x scale pixels (1: as before).

@@ -50,7 +50,7 @@ Skin abyssSkin() {
     return k;
 }
 
-// The tabs' fonons, with the hue and chroma of the launcher's page of that fonon: Display is written in Light (6), Audio in
+// The tabs' fonons, with the hue and chroma of the launcher's page of that fonon: Screen and Graphics share Light (6), Audio in
 // Water (4), Game in Earth (2, the launcher's Settings), Side quests in Wind (3).
 struct Fonon {
     int line;
@@ -59,8 +59,12 @@ struct Fonon {
 };
 constexpr Fonon kFonons[4] = {{6, "Light", 98, 0.022, 0.91, 0.1}, {4, "Water", 246, 0.056, 0.8, 0.1}, {2, "Earth", 62, 0.042, 0.79, 0.105}, {3, "Wind", 164, 0.042, 0.82, 0.12}};
 
+const Fonon &tabFonon(int tab) {
+    return kFonons[std::clamp(tab - 1, 0, 3)];
+}
+
 Skin scoreSkin(int tab) {
-    const Fonon &f = kFonons[std::clamp(tab, 0, 3)];
+    const Fonon &f = tabFonon(tab);
     const double h = f.hue, g = f.ground;
     Skin k;
     k.fonon = f.line;
@@ -392,7 +396,7 @@ float renderLook(Canvas &cv, const PanelModel &m, const Skin &k, float s) {
         }
         if (!k.abyss) { // the fonon's name at the end of the lines
             TextStyle fs{18 * s};
-            const std::vector<uint32_t> t = decode(kFonons[std::clamp(m.tab, 0, 3)].name);
+            const std::vector<uint32_t> t = decode(tabFonon(m.tab).name);
             const float w = textWidth(t, fs), fx = right - w;
             if (fx - 12 * s > x) {
                 fillRRect(cv, {fx - 10 * s, cy - 22 * s, fx + w + 10 * s, cy + 22 * s}, 0.5f, k.ground);
@@ -441,8 +445,8 @@ float renderLook(Canvas &cv, const PanelModel &m, const Skin &k, float s) {
     }
     y = std::max(y + (m.info.empty() ? 0.0f : kInfoH * s), m.minRowsBottom * s);
     if (!m.info.empty()) {
-        if (m.alert)
-            drawAlert(cv, left, y - kInfoH * s + kInfoBase * s, m.info, inner, s, k.warn);
+        if (m.alert || bindTab(m))
+            drawInfo(cv, left, y - kInfoH * s + kInfoBase * s, m.info, inner, (m.alert ? 20.0f : kInfoSize) * s, m.alert ? k.warn : k.soft);
         else {
             TextStyle ist{kInfoSize * s};
             drawText(cv, left, y - kInfoH * s + kInfoBase * s, fitText(m.info, ist, inner), ist, k.soft);

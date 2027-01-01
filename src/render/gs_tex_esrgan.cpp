@@ -6,6 +6,7 @@
 #include "gs_esrgan_shuffle_cs_spirv.h"
 
 #include <vulkan/vulkan.h>
+#include "vk/vk_queue_request.h" // nvcrash-1227
 #endif
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -198,17 +200,23 @@ namespace toa::render
         VkFence fence = VK_NULL_HANDLE;
         std::string name, error;
         bool broken = false;
+        bool shared = false; // the device is the kept one (openDevice)
+        VkQueueRequest request;
         bool paceStopped = false;     // the last run stopped at its pace's word
         double msPerUnit = 1.0e-7;    // paced runner: GPU ms per (row x column x in x out channel) of a convolution, mean
         bool hung = false; // a fence wait timed out: the work may still run, so nothing of the device is touched again
 
         ~Impl()
         {
+            if (shared && (hung || broken))
+                giveUp();
             if (hung)
                 return; // leak the device, instance and loader rather than hang the exit in vkDeviceWaitIdle
             if (device)
             {
+                std::unique_lock<std::mutex> lk(keeper().queueMu);
                 vkDeviceWaitIdle(device);
+                lk.unlock();
                 if (fence) vkDestroyFence(device, fence, nullptr);
                 if (commandPool) vkDestroyCommandPool(device, commandPool, nullptr);
                 if (pool) vkDestroyDescriptorPool(device, pool, nullptr);
@@ -223,8 +231,11 @@ namespace toa::render
                     if (b->buffer) vkDestroyBuffer(device, b->buffer, nullptr);
                     if (b->memory) vkFreeMemory(device, b->memory, nullptr);
                 }
-                vkDestroyDevice(device, nullptr);
+                if (!shared)
+                    vkDestroyDevice(device, nullptr);
             }
+            if (shared)
+                return; // the device, the instance and the loader stay
             if (instance)
                 vkDestroyInstance(instance, nullptr);
 #ifdef _WIN32
@@ -307,7 +318,80 @@ namespace toa::render
             return true;
         }
 
-        bool init()
+        // The kept device: `kept` holds nothing but the loader, the instance and the device.
+        struct Keeper
+        {
+            std::mutex mu;
+            std::mutex queueMu; // the kept device has one queue: submits and idle waits of two networks (a renderer made again) take turns
+            Impl *kept = nullptr;
+            bool tried = false;
+            std::string why;
+        };
+        static Keeper &keeper()
+        {
+            static Keeper *const k = new Keeper; // never freed, as the device
+            return *k;
+        }
+
+        // The renderer asks in front of its own device; without a renderer (the texture bake tool, other systems) the first network does.
+        static void openKept(bool wanted, bool renderer)
+        {
+            Keeper &k = keeper();
+            std::lock_guard<std::mutex> lk(k.mu);
+            if (k.tried)
+                return;
+            k.tried = true;
+            if (!wanted)
+            {
+                k.why = "AI textures were off at the start: on from the next start of the game";
+                return;
+            }
+            const auto from = std::chrono::steady_clock::now();
+            Impl *const made = new Impl; // not freed when it fails either: its queue request may be in an overlay's hands
+            if (made->makeDevice())
+                k.kept = made;
+            else
+                k.why = made->error;
+            if (renderer)
+                std::fprintf(stderr, "[tex-upscale] network device before the renderer's: %s, %.0f ms\n", k.kept ? made->name.c_str() : k.why.c_str(),
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count());
+        }
+
+        void giveUp() // the GPU work of this device failed or hangs: no network any more in this run, as no second device is made
+        {
+            Keeper &k = keeper();
+            std::lock_guard<std::mutex> lk(k.mu);
+            k.kept = nullptr;
+            k.why = "the network's device failed before in this run";
+        }
+
+        bool takeKept()
+        {
+            openKept(true, false);
+            Keeper &k = keeper();
+            std::lock_guard<std::mutex> lk(k.mu);
+            if (!k.kept)
+                return fail(k.why.c_str());
+            const Impl &from = *k.kept;
+            library = from.library;
+            getInstanceProcAddr = from.getInstanceProcAddr;
+#define TOA_ESR_COPY(name) name = from.name;
+            TOA_ESR_GLOBAL(TOA_ESR_COPY)
+            TOA_ESR_INSTANCE(TOA_ESR_COPY)
+            TOA_ESR_DEVICE(TOA_ESR_COPY)
+#undef TOA_ESR_COPY
+            instance = from.instance;
+            physical = from.physical;
+            device = from.device;
+            queue = from.queue;
+            family = from.family;
+            memory = from.memory;
+            name = from.name;
+            shared = true;
+            return true;
+        }
+
+        bool makeDevice()
         {
             if (!load())
                 return false;
@@ -356,20 +440,23 @@ namespace toa::render
                 return fail("no Vulkan device with a compute queue");
             physical = all[static_cast<size_t>(best)];
             vkGetPhysicalDeviceMemoryProperties(physical, &memory);
-            const float priority = 0.0f;
-            VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
-            qi.queueFamilyIndex = family;
-            qi.queueCount = 1;
-            qi.pQueuePriorities = &priority;
             VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
             dci.queueCreateInfoCount = 1;
-            dci.pQueueCreateInfos = &qi;
+            dci.pQueueCreateInfos = request.set(family, 1, 0.0f);
             if ((r = vkCreateDevice(physical, &dci, nullptr, &device)) != VK_SUCCESS)
                 return fail("vkCreateDevice", r);
 #define TOA_ESR_LOAD(name) name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));
             TOA_ESR_DEVICE(TOA_ESR_LOAD)
 #undef TOA_ESR_LOAD
             vkGetDeviceQueue(device, family, 0, &queue);
+            return true;
+        }
+
+        bool init()
+        {
+            VkResult r = VK_SUCCESS;
+            if (!takeKept())
+                return false;
 
             const VkDeviceSize side2 = VkDeviceSize{side} * side * sizeof(float);
             if (!makeBuffer(weights, VkDeviceSize{kEsrganFloats} * sizeof(float), false) || !makeBuffer(actA, 64u * side2, false) ||
@@ -499,7 +586,11 @@ namespace toa::render
             VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             sub.commandBufferCount = 1;
             sub.pCommandBuffers = &cmd;
-            if ((r = vkQueueSubmit(queue, 1, &sub, fence)) != VK_SUCCESS)
+            {
+                std::lock_guard<std::mutex> lk(keeper().queueMu);
+                r = vkQueueSubmit(queue, 1, &sub, fence);
+            }
+            if (r != VK_SUCCESS)
                 return fail("vkQueueSubmit", r);
             r = vkWaitForFences(device, 1, &fence, VK_TRUE, waitNs); // a hung device stops the mode
             if (r == VK_TIMEOUT)
@@ -702,6 +793,14 @@ namespace toa::render
     EsrganNet::EsrganNet(std::unique_ptr<Impl> impl) : m_impl(std::move(impl)) {}
     EsrganNet::~EsrganNet() = default;
     const std::string &EsrganNet::device() const { return m_impl->name; }
+
+    void EsrganNet::openDevice(bool wanted)
+    {
+        (void)wanted;
+#if TOA_ESRGAN_VULKAN
+        Impl::openKept(wanted, true);
+#endif
+    }
 
     std::unique_ptr<EsrganNet> EsrganNet::create(const std::string &path, std::string &why, uint32_t tile)
     {

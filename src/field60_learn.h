@@ -378,15 +378,17 @@ inline void lock(State &s, uint32_t map)
 
 // l27: a 60-tick window's CPU ratio (EE CPU per tick at 60 / the 30-tick CPU it stepped up with): the map's value moves
 // toward it (its first sets it) and the default follows. True when the entry is new or stamped in an earlier session.
-inline bool learnCpu(State &s, uint32_t map, double observed)
+// most (wmguard-0101): what the ratio counts as at most, field60_rules.h kWorldCpuMax for the world map.
+inline bool learnCpu(State &s, uint32_t map, double observed, double most = kCpuRatioMax)
 {
     if (!std::isfinite(observed) || observed <= 0.0)
         return false;
-    const double o = clampCpu(observed);
+    const double o = std::min(clampCpu(observed), most);
     const auto had = s.maps.find(map);
     const bool fresh = had == s.maps.end() || had->second.session != s.session;
     State::MapInfo &m = s.maps[map];
-    m.cpu = m.cpu < 0.0 ? o : clampCpu(m.cpu + kCpuWeight * (o - m.cpu));
+    const double from = std::min(m.cpu, most);
+    m.cpu = m.cpu < 0.0 ? o : clampCpu(from + kCpuWeight * (o - from));
     m.session = s.session;
     capMaps(s);
     cpuMean(s);
@@ -394,11 +396,11 @@ inline bool learnCpu(State &s, uint32_t map, double observed)
 }
 
 // l27: the CPU ratio for `map`: its own, else the default. `known` says which.
-inline double cpuFor(const State &s, uint32_t map, bool &known)
+inline double cpuFor(const State &s, uint32_t map, bool &known, double most = kCpuRatioMax)
 {
     const auto it = s.maps.find(map);
     known = it != s.maps.end() && it->second.cpu > 0.0;
-    return known ? it->second.cpu : clampCpu(s.cpuDef);
+    return std::min(known ? it->second.cpu : clampCpu(s.cpuDef), most);
 }
 
 // entry60: the EE need of clean 60 windows on `map`: the first sets it, later ones move it. True when it is new or was last
@@ -466,14 +468,17 @@ inline double joinFor(const State &s, uint32_t map, bool &known)
 
 // A 60-tick window's measured IOP join wait per frame: the map's value and the default move toward it.
 // True when the map entry is new or was last stamped in an earlier session (the caller saves the file then).
-inline bool learnJoin(State &s, uint32_t map, double ms)
+// up (wmguard-0101): the most it may rise by. One second with the sound processor blocked (6.5 ms where 95 % of the seconds are under 2.3) moved the world map's from 0.90 to 2.59, and a
+// map held at 30 has no window at 60 to take it back: a fall-back's window raises it by kJoinFallUp at most.
+constexpr double kJoinFallUp = 0.3;
+inline bool learnJoin(State &s, uint32_t map, double ms, double up = kJoinMax)
 {
     if (!std::isfinite(ms) || ms < 0.0 || ms > kJoinMax)
         return false;
     const auto had = s.maps.find(map);
     const bool fresh = had == s.maps.end() || had->second.session != s.session;
     State::MapInfo &m = s.maps[map];
-    m.join = m.join < 0.0 ? ms : m.join + kJoinWeight * (ms - m.join);
+    m.join = m.join >= 0.0 ? m.join + std::min(up, kJoinWeight * (ms - m.join)) : s.joinDef > 0.0 ? std::min(ms, s.joinDef + up) : ms;
     m.session = s.session;
     capMaps(s);
     joinMean(s);

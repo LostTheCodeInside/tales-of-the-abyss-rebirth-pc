@@ -183,6 +183,8 @@ namespace toa::render
         void submit(const GSPrimitiveBatch &batch);
         // addearly-1225 (PS2X_NATIVE_ADD_EARLY=0: as before): the additive draws' pixels that add nothing end before their texture is read.
         void setAddEarly(bool on) { m_addEarly = on; }
+        void setSoftPlants(bool on) { m_softPlants = on; } // PS2X_NATIVE_SOFT_PLANTS (GS_ANISO shaders only): cut-out pictures without a filter are filtered above 1x
+        void setSoftLight(bool on) { m_softLight = on; } // PS2X_NATIVE_SOFT_LIGHT: unfiltered light of 3D draws is filtered above 1x
         // addbox-1225 (PS2X_NATIVE_ADD_BOX=0: as before): their large triangles are cut to the part that can add something (gs_add_boxes.h).
         void setAddBox(bool on) { m_addBox = on; }
         // lines-1222 (PS2X_NATIVE_LINES=0: left out, as before): lines and points are drawn as quads one GS pixel wide, so they grow with the scale.
@@ -709,6 +711,10 @@ namespace toa::render
         bool m_addBlend = false; // Device::addBlendSupported
         bool addsOnly(const GSDrawState &st) const;
         bool m_addEarly = false; // setAddEarly
+        bool m_softPlants = false; // setSoftPlants
+        uint64_t m_softPlantDraws = 0; // exit line
+        bool m_softLight = false; // setSoftLight
+        uint64_t m_softLightDraws = 0; // exit line
         bool m_addBox = false;   // setAddBox
         std::vector<AddTriangle> m_addTriangles; // of the batch being built; flush() empties it
         AddRuns m_addRuns;
@@ -975,6 +981,7 @@ namespace toa::render
         // only, T y only); a Gouraud sprite with two colours stays one quad. A covered triangle is cut at those centres into up to
         // 3 x 3 cells (convex polygons, fanned), S and T on its plane at the position clamped into the centres' range.
         bool m_spriteCover = false;
+        bool m_wideView = false;  // the game's 2D is drawn narrower than the picture (src/widescreen.h)
         bool m_coverThin = false; // the wide view is on: a stroke that covers no GS pixel centre keeps its own edges
         bool m_ownLetters = false; // the wide view is wider than 16:9: letters keep their own edges
         uint64_t m_coverSprites = 0, m_coverEmpty = 0, m_coverLeft = 0, m_coverTriangles = 0, m_coverBands = 0;
@@ -1118,6 +1125,7 @@ namespace toa::render
         // Once per primitive of a texture of the font's shape: the letter and the size of its picture (HdFont::wanted).
         uint32_t fontWanted(const GSPrimitiveBatch &batch);
         // An HP, TP or Over Limit bar's outline and strokes (HdFont::bar): the corners they get, x, s, y, t. False: not one, or strokes without an outline.
+        bool tagString(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[6][4]) const;
         bool barPicture(const GSPrimitiveBatch &batch, float ox, float oy, float (&corner)[3][4]);
         struct BarPiece
         {
@@ -1133,7 +1141,7 @@ namespace toa::render
         std::shared_ptr<HdFont::Face> m_font;   // texture()'s, of the kept draw; null: no letters of ours
         uint32_t m_fontScale = 0;               // the kept draw's: one picture's scale, or 0 (the game's own texels)
         uint64_t m_fontStale = 0, m_fontDraws = 0, m_fontLater = 0, m_fontOld = 0;
-        uint64_t m_fontKinds[9] = {}; // the draws by what they show: the sheets, "New", the status icons
+        uint64_t m_fontKinds[10] = {}; // the draws by what they show: the sheets, "New", the status icons
         uint32_t m_fontKind = 0;      // the kept draw's
         // Edge smoothing keeps off text, HUD and menus: per frame buffer, the cells (32 x 28 to the picture) its 2D draws touch.
         struct UiCells
@@ -1218,6 +1226,14 @@ namespace toa::render
         std::vector<texpack::Result> m_packWaiting;              // results over the field's upload cap: next field
         void packLine(bool final);
         std::vector<HdIconHash> m_hdIconHashes;
+        struct HdSheet // a 128 x 64 icon sheet painted in one palette
+        {
+            uint64_t hash = 0;
+            uint32_t scale = 0;
+            std::array<uint32_t, 16> palette{};
+            std::vector<uint32_t> texels;
+        };
+        std::vector<HdSheet> m_hdSheets; // at most 8
         const void *m_hdIconTable = nullptr;
         std::array<uint32_t, 12> m_hdIconLabels{};
         uint64_t m_hdIconChecked = 0, m_hdIconStale = 0, m_hdIconFailed = 0, m_hdIconDraws = 0, m_hdIconPx = 0, m_hdIconRepeat = 0;

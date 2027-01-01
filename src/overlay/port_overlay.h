@@ -17,15 +17,16 @@ namespace toa::overlay
         bool sharp = true;          // PS2X_NATIVE_PRESENT_SHARP as resolved
         std::string theme;          // toa.ini [Launcher] Theme: abyss / score give the panel that look, anything else the plain one
         std::string texUpscale;     // PS2X_NATIVE_TEX_UPSCALE as resolved (off, xbrz2, hybrid2, esrgan)
-        // Settings the environment gave before toa.ini (they win at every start; the panel still writes toa.ini).
         // Show the autosave notice at boot (every start while Autosave is on; TOA_AUTOSAVE_NOTICE=0 never, 1 always).
         bool autosaveNotice = false;
         // The notice says instead why there are no autosaves: slot 50 holds another save.
         bool autosaveSlotTaken = false;
         // [Game] AutosaveIcon: off = the notice does not speak of an icon.
         bool autosaveIcon = true;
-        bool envFrameRate = false, envScale = false, envTexUpscale = false, envSharp = false, envFps = false, envRenderer = false,
-             envWidescreen = false;
+        // Before toa.ini defaults. Forced rows are read-only. Keep both backends until fallback is resolved.
+        bool envFrameRate = false, envTexUpscale = false, envSharp = false, envFps = false, envRenderer = false;
+        std::string envScale, envWidescreen, envAspect, envField60, envVsync, envFxaa, envFilter, envHdText;
+        std::string envNativeAniso, envPcsxAniso, envNativePack, envPcsxPack;
         bool envPad = false; // PS2X_PAD1...: player 1's bindings are not toa.ini's, the Controls tab changes nothing
     };
     // Registers the panel with the runtime; nothing else happens until it is opened. PS2X_PORT_PANEL=0 leaves it out.

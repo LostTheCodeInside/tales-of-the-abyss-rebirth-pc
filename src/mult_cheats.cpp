@@ -11,7 +11,6 @@
 
 void sub_002301B0_0x2301b0(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 void sub_00289C40_0x289c40(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
-void sub_002BB140_0x2bb140(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
 
 // How a battle win pays out (battle overlay, sub_00694390). The result struct in $s4 is filled from the defeated enemies,
 // then the Grade Shop's items change it in place (1/2, 2x and 10x EXP, 2x Gald), then three things read it:
@@ -27,12 +26,6 @@ void sub_002BB140_0x2bb140(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtim
 //
 // Both act only on that one call: $ra is the call's return address and the call's own word is in RAM (the overlays share
 // one address range). Every other caller (Grade Shop, scripts, a loaded state's resume points) runs unchanged.
-//
-// No encounters: sub_002BB140(symbol) is the contact test of an enemy walking in a town or dungeon (called once per field
-// from 0x2BC9A4, result unused). On contact it starts the map script event in symbol +0x86C. The ordinary ones all name
-// event 2499, the same battle script in every map; an enemy of the story has 2498 or 2497, an event of its own map (disc
-// scan 2026-12-15, 635 scripts; on the Japanese disc in the same maps). Only 2499 is left out, the way the game skips
-// the test during the grace time after a battle. Battles that scripts start themselves never come through here.
 namespace toa::cheats
 {
 namespace
@@ -53,9 +46,6 @@ namespace
     // A record's EXP has no limit in the game and is a signed word. Level 105 needs about 3,000,000.
     constexpr int32_t kMaxRecordExp = 1000000000;
     constexpr uint32_t kMaxWinLines = 64u;
-
-    constexpr uint32_t kSymbolContact = TOA_A(0x2BB140u), kSymbolSize = 0x898u, kSymbolEvent = 0x86Cu;
-    constexpr int32_t kOrdinaryEvent = 2499;
 
     int g_exp = 1, g_gald = 1, g_arte = 1;
     uint32_t g_winLines = 0u;
@@ -134,18 +124,6 @@ namespace
         sub_00289C40_0x289c40(rdram, ctx, runtime);
     }
 
-    void symbolContact(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
-    {
-        const uint32_t symbol = GPR_U32(ctx, 4) & 0x1FFFFFFFu;
-        if (ctx->pc == kSymbolContact && inRam(symbol, kSymbolSize) && rd(rdram, symbol + kSymbolEvent) == kOrdinaryEvent)
-        {
-            SET_GPR_U32(ctx, 2, 0u); // "no contact"
-            ctx->pc = GPR_U32(ctx, 31);
-            return;
-        }
-        sub_002BB140_0x2bb140(rdram, ctx, runtime);
-    }
-
     int factor(const std::map<std::string, std::string> &section, const char *key)
     {
         const auto it = section.find(key);
@@ -170,21 +148,5 @@ bool installMultipliers(PS2Runtime &runtime, const std::map<std::string, std::st
     std::fprintf(stderr, "[cheats] multipliers: exp x%d, gald x%d, arte usage x%d%s\n", g_exp, g_gald, g_arte,
                  win && arte ? "" : " (could not bind every one: the game's own numbers stay there)");
     return true;
-}
-
-bool installNoEncounters(PS2Runtime &runtime, const std::map<std::string, std::string> &section)
-{
-    const char *key = TOA_S("NoEncounters");
-    const auto it = section.find(key);
-    if (it == section.end() || it->second.empty() || it->second == "0")
-        return false;
-    if (it->second != "1")
-    {
-        std::fprintf(stderr, "[cheats] toa.ini [Cheats] %s is not 0 or 1: 0 used\n", key);
-        return false;
-    }
-    const bool bound = runtime.replaceFunction(kSymbolContact, &symbolContact);
-    std::fprintf(stderr, "[cheats] no encounters in towns and dungeons%s\n", bound ? "" : " (could not bind it: off)");
-    return bound;
 }
 }

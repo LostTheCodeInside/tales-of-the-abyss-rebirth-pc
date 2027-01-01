@@ -1550,6 +1550,9 @@ bool PS2Runtime::initialize(const char *title)
             window.width = HOST_WINDOW_WIDTH;
             window.height = HOST_WINDOW_HEIGHT;
             window.resizable = true;
+#if defined(__linux__) || defined(_WIN32)
+            window.startBorderless = ps2_host_display::startFullscreen;
+#endif
             window.alwaysRun = true;
             window.vsync = ps2_host_display::vsyncEnabled();
             hostWindowOpen(window); // also turns the library's exit key off
@@ -1560,7 +1563,8 @@ bool PS2Runtime::initialize(const char *title)
         {
             if (ps2_host_display::screenMode == ps2_host_display::ScreenMode::Exclusive)
                 ps2_host_display::exclusiveFullscreenNote();
-            hostWindowToggleBorderless();
+            if (!hostWindowBorderless()) // raylib, or SDL did not enter full screen at creation
+                hostWindowToggleBorderless();
         }
         openHostAudio(m_audioBackend);
         const bool sdl3Window = hostBackendActive() == HostWindowBackend::Sdl3;
@@ -4109,9 +4113,15 @@ void PS2Runtime::run()
         {
             static const auto iconClock = std::chrono::steady_clock::now();
             const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - iconClock).count();
+            std::string message;
+            float messageAlpha = 0.0f;
+            ps2_save_icon::Clear clear;
+            if (ps2x::savestate::overlayMessage(message, messageAlpha))
+                clear.bottom = 28 + std::max(18, hostWindowHeight() / 30); // the message's box above
             ps2_save_icon::layout(hostWindowWidth(), hostWindowHeight(), seconds,
                                   [](int x0, int y0, int x1, int y1, uint32_t rgb, float alpha)
-                                  { hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, hostRgb(rgb), alpha); });
+                                  { hostLegacyDrawRect(x0, y0, x1 - x0, y1 - y0, hostRgb(rgb), alpha); },
+                                  clear);
         }
         }
         const auto swapStart = tracingFrames ? PresentClock::now() : presentStart;
@@ -4158,7 +4168,15 @@ void PS2Runtime::run()
                           << std::endl;
             }
         }
-        if (hostKeyPressed(HostKey::F11))
+#endif
+        ps2_host_input::sample();
+        // overlay-1212: the in-game settings panel (F1, or SELECT + START held); while it is up the game is held and the
+        // keys below that act on the game wait.
+        const ps2x::hold::PanelResult panel = ps2x::hold::panelFrame(fpsOverlay.visible);
+#if !defined(PLATFORM_VITA)
+        // Both controls use one host transition. A panel target wins over a simultaneous F11.
+        const bool f11 = hostKeyPressed(HostKey::F11);
+        if (panel.borderless >= 0 ? (panel.borderless != 0) != hostWindowBorderless() : f11)
         {
             ps2_host_input::releaseMouse();
             const bool leavingFullscreen = hostWindowBorderless();
@@ -4173,10 +4191,6 @@ void PS2Runtime::run()
                 hostWindowMaximize();
         }
 #endif
-        ps2_host_input::sample();
-        // overlay-1212: the in-game settings panel (F1, or SELECT + START held); while it is up the game is held and the
-        // keys below that act on the game wait.
-        const ps2x::hold::PanelResult panel = ps2x::hold::panelFrame(fpsOverlay.visible);
         panelOpen = panel.open;
         panelMoves = panel.moves;
         if (panel.fps >= 0 && fpsOverlay.visible != (panel.fps != 0))

@@ -71,7 +71,15 @@ const KEY_LABELS = {
   PageDown: 'Page Down', Comma: ',', Minus: '-', Period: '.', Slash: '/', Semicolon: ';', Equal: '=',
   BracketLeft: '[', Backslash: '\\', BracketRight: ']', Apostrophe: "'", QuoteLeft: '`', Escape: 'Esc',
   NumLock: 'Num Lock', ScrollLock: 'Scroll Lock', Print: 'Print Screen', Backspace: 'Backspace',
+  'Pointer-0/LeftButton': 'Left mouse button', 'Pointer-0/RightButton': 'Right mouse button', 'Pointer-0/MiddleButton': 'Middle mouse button',
 };
+
+// The mouse buttons stand beside the keys, by their whole binding. MouseEvent.button -> the binding; null for the side buttons.
+const MOUSE_BUTTONS = ['Pointer-0/LeftButton', 'Pointer-0/MiddleButton', 'Pointer-0/RightButton'];
+export function mouseFromEvent(event) { return MOUSE_BUTTONS[event.button] ?? null; }
+export function mouseButton(text) {
+  return MOUSE_BUTTONS.find((item) => item.toLowerCase() === text.toLowerCase());
+}
 
 export function keyLabel(name) {
   if (KEY_LABELS[name]) return KEY_LABELS[name];
@@ -87,6 +95,13 @@ const STANDARD_BUTTONS = [
   'FaceSouth', 'FaceEast', 'FaceWest', 'FaceNorth', 'LeftShoulder', 'RightShoulder', '+LeftTrigger', '+RightTrigger',
   'Back', 'Start', 'LeftStick', 'RightStick', 'DPadUp', 'DPadDown', 'DPadLeft', 'DPadRight', 'Guide',
 ];
+// Hand-written SDL names are case insensitive, while live button sets and labels use canonical case.
+const FF_BUTTONS = [...STANDARD_BUTTONS.filter((name) => !name.startsWith('+')),
+  'Misc1', 'Paddle1', 'Paddle2', 'Paddle3', 'Paddle4', 'Touchpad'];
+export function fastPadName(value) {
+  return FF_BUTTONS.find((name) => name.toLowerCase() === value.toLowerCase()) ?? value;
+}
+
 const STANDARD_AXES = ['LeftX', 'LeftY', 'RightX', 'RightY'];
 
 // Which controls of a pad are held now: a Set of SDL names ("FaceSouth", "-LeftY").
@@ -149,7 +164,7 @@ export function padLabel(element, family) {
 }
 
 // "Keyboard/Down;SDL-0/FaceSouth" -> {keys: ['Down'], pad: ['FaceSouth'], device: 0, other: []}; chords ("a & b")
-// and pointer bindings stay as they are in other.
+// stay as they are in other. The mouse buttons are in keys.
 export function parseBinding(text) {
   const result = { keys: [], pad: [], device: 0, other: [] };
   for (const part of (text ?? '').split(';').map((item) => item.trim()).filter(Boolean)) {
@@ -157,6 +172,7 @@ export function parseBinding(text) {
     const sdl = /^sdl-([0-7])\/(.+)$/i.exec(part);
     if (part.includes('&')) result.other.push(part);
     else if (keyboard) result.keys.push(keyboard[1]);
+    else if (mouseButton(part)) result.keys.push(mouseButton(part));
     else if (sdl) {
       result.device = Number(sdl[1]);
       result.pad.push(sdl[2]);
@@ -166,7 +182,7 @@ export function parseBinding(text) {
 }
 
 export function formatBinding({ keys, pad, device, other }) {
-  return [...keys.map((key) => `Keyboard/${key}`), ...pad.map((element) => `SDL-${device}/${element}`), ...other].join(';');
+  return [...keys.map((key) => (mouseButton(key) ? key : `Keyboard/${key}`)), ...pad.map((element) => `SDL-${device}/${element}`), ...other].join(';');
 }
 
 // A game binding wins even if the key or button is part of a chord.

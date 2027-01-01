@@ -1,4 +1,4 @@
-// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:9 | 21:9 | 43:18 | 32:9, default off) and the census probe
+// widescreen-1212: Hor+ wide view (PS2X_WIDESCREEN = off | 16:10 | 16:9 | 21:9 | 43:18 | 32:9, default off) and the census probe
 // (PS2X_WIDESCREEN_PROBE=1). Header-only, included once by main.cpp.
 //
 // S1 camera: the game's per-frame camera setup sub_0032DF90 sets the main RwCamera's view window from a horizontal FOV
@@ -6,7 +6,7 @@
 // widens x by k = aspect / (4/3) (and its reciprocal at +0x70) when the call comes from an allow-listed site and the
 // camera is the main one (*(g_Sys + 0x74)). RW builds the viewMatrix and the frustum planes from these two floats at the
 // next BeginUpdate, so the 3D picture and the culling widen together; the picture lands anamorphic in the same frame and
-// the stretch present (PS2X_ASPECT=stretch, forced) fills the window. The two narrow passes (3D models at fixed screen
+// the presenter fits it to the window at the chosen ratio. The two narrow passes (3D models at fixed screen
 // spots, sub_002B4910 / sub_002B5E90) are widened too: with x * k their models come out at their 4:3 size and place,
 // like the squeezed 2D.
 //
@@ -43,6 +43,8 @@
 #include <cstdint>
 #include "whole_call.h"
 #include "wide_rooms.h"
+#include "wide_hide.h"
+#include "wide_map_page.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -475,6 +477,13 @@ namespace detail
             if (i != 3u && READ32(ADD32(cam, 0x20u + 4u * i)) != g_shWide[i]) // word 3 = RwMatrix flags (not read by the workers)
                 return false;
         return true;
+    }
+
+    inline void actorPicture(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t cam)
+    {
+        const bool wide = g_kNow > 1.0f && toa::wide_hide::ram(cam, 0x84) && g_vwValid && cam == g_vwCam && g_recipWide != g_recip43 &&
+                          shadowMatches(rdram, ctx, runtime, cam);
+        toa::wide_hide::picture(rdram, cam, g_kNow, wide ? g_shCol43 : nullptr);
     }
 
     // The builders (camera): every float it writes is stored before its one call (RwMatrixUpdate for
@@ -961,7 +970,8 @@ namespace detail
         const float c = 0.5f * static_cast<float>(w);
         // A call wholly outside the 4:3 frame is something the game keeps out of sight (labels parked off the screen):
         // squeezed, it would land in the wide side bands. It is drawn where the game put it, and the frame cuts it off.
-        const bool wide = battleChange(rdram, ctx, runtime, verts, n) || heatHaze(rdram, ctx, runtime, verts) || hi - lo >= 0.95f * static_cast<float>(w) || hi <= 0.0f || lo >= static_cast<float>(w);
+        // Not so the map page's Zoom view (wide_map_page.h): its map fills the wide picture, its names and marks belong there.
+        const bool wide = battleChange(rdram, ctx, runtime, verts, n) || heatHaze(rdram, ctx, runtime, verts) || hi - lo >= 0.95f * static_cast<float>(w) || ((hi <= 0.0f || lo >= static_cast<float>(w)) && !toa::wide_map_page::owns(rdram, verts));
         const uint32_t gen = rec->gen;
         if (wide)
             rec->used = false;
@@ -1085,7 +1095,8 @@ namespace detail
         if (ctx->pc == kFrameEnd)
         {
             trace("FE%u ", 0u);
-            toa::wide_rooms::frameEnd();
+            toa::wide_rooms::frameEnd(rdram);
+            toa::wide_hide::frameEnd(rdram);
         }
         sub_0032DEF0_0x32def0(rdram, ctx, runtime);
         if (g_k > 1.0f)
@@ -1383,7 +1394,10 @@ inline void install(PS2Runtime &runtime)
     }
     if (g_k != 1.0f)
     {
-        bound = toa::wide_rooms::install(runtime, g_k) && bound;
+        if (!toa::wide_map_page::install(runtime, &toa::wide_map_page::hide<g_kNow>))
+            std::fprintf(stderr, "[widescreen] the World Map page's names and marks are not bound: they end at the 4:3 picture's edge\n");
+        const bool observe = bound && toa::wide_hide::install(runtime);
+        bound = toa::wide_rooms::install(runtime, g_k, observe ? &actorPicture : nullptr) && bound;
         const char *sky = std::getenv("PS2X_WINDOW_SKY");
         if (!sky || (std::strcmp(sky, "0") && std::strcmp(sky, "off")))
         {

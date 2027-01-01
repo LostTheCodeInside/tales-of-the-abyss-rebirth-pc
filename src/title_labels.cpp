@@ -17,6 +17,7 @@
 //    T of SOUND TEST: its bar moved to mid cap height, its stem's bottom end below and mirrored above;
 //  - "LOAD GAME" = L (the E of NEW GAME without its top and middle arms, the cut outlined with index 2 / 1), O of
 //    CONTINUE, A of NEW GAME, D of GAME RECORD, then GAME of NEW GAME; gaps 2, 2, 1 and a word gap 10 / 8;
+//  - "EXTRAS" = E and A of NEW GAME, T and S of SOUND TEST, R of GAME RECORD and an X shaded like E;
 //  - every label is centred on x = 128 like the retail ones.
 namespace toa::title_labels
 {
@@ -113,8 +114,8 @@ namespace
         for (const auto &[p, v] : g)
             if (v >= th)
             {
-                b.x0 = std::min(b.x0, p.first), b.x1 = std::max(b.x1, p.first);
-                b.y0 = std::min(b.y0, p.second), b.y1 = std::max(b.y1, p.second);
+                b.x0 = (std::min)(b.x0, p.first), b.x1 = (std::max)(b.x1, p.first);
+                b.y0 = (std::min)(b.y0, p.second), b.y1 = (std::max)(b.y1, p.second);
             }
         return b;
     }
@@ -171,7 +172,7 @@ namespace
         int stemR = 1 << 30;
         for (const auto &[y, span] : rows)
             if (span.first >= 0)
-                stemR = std::min(stemR, span.second);
+                stemR = (std::min)(stemR, span.second);
         std::vector<int> bottom;
         const double limit = (b.y0 + b.y1) / 2.0 + (b.y1 - b.y0) / 4.0;
         for (const auto &[y, span] : rows)
@@ -190,14 +191,14 @@ namespace
             {
                 if (keep.count({x, y}))
                     continue;
-                bool near = false;
-                for (int dy = -1; dy <= 1 && !near; ++dy)
-                    for (int dx = -1; dx <= 1 && !near; ++dx)
+                bool adjacent = false;
+                for (int dy = -1; dy <= 1 && !adjacent; ++dy)
+                    for (int dx = -1; dx <= 1 && !adjacent; ++dx)
                     {
                         auto it = keep.find({x + dx, y + dy});
-                        near = it != keep.end() && it->second >= st.th;
+                        adjacent = it != keep.end() && it->second >= st.th;
                     }
-                if (near)
+                if (adjacent)
                     out[{x, y}] = static_cast<uint8_t>(st.outline);
             }
         return true;
@@ -219,7 +220,7 @@ namespace
         {
             auto it = t.find({x, b.y1});
             if (it != t.end() && it->second >= st.th)
-                sl = std::min(sl, x), sr = std::max(sr, x);
+                sl = (std::min)(sl, x), sr = (std::max)(sr, x);
         }
         if (bar.empty() || sr < 0)
             return false;
@@ -242,6 +243,54 @@ namespace
         mergeInto(out, low);
         mergeInto(out, up);
         return true;
+    }
+
+    // Rasterize the X in cap-height units. Sample the E's fill ramp one row at a time.
+    Glyph makeX(const Glyph &e, const Style &st)
+    {
+        struct Point { double x, y; };
+        static constexpr Point path[] = {{2.2, 2.3}, {5.6, 1.8}, {9.8, 8.5}, {13.4, 1.9}, {16.7, 2.2}, {11.7, 11.3},
+                                         {17.3, 20.8}, {13.9, 21.4}, {9.6, 14.3}, {5.5, 21.3}, {2.0, 21.0}, {7.5, 11.5}};
+        const auto inside = [](double x, double y) {
+            bool in = false;
+            Point a = path[11];
+            for (Point b : path)
+            {
+                if ((a.y > y) != (b.y > y) && x < a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y))
+                    in = !in;
+                a = b;
+            }
+            return in;
+        };
+        const Box b = bbox(e, st.th);
+        const double scale = (b.y1 - b.y0 + 1) / 19.0;
+        Glyph out;
+        for (int y = b.y0; y <= b.y1; ++y)
+        {
+            int fill = st.th;
+            for (int x = b.x0; x <= b.x1; ++x)
+                if (auto it = e.find({x, y}); it != e.end() && it->second > fill)
+                    fill = it->second;
+            for (int x = 0; x < 15.3 * scale; ++x)
+            {
+                int hits = 0;
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i)
+                        hits += inside(2.0 + (x + (i + 0.5) / 4) / scale, 2.0 + (y - b.y0 + (j + 0.5) / 4) / scale);
+                if (hits == 0)
+                    continue;
+                if (hits >= 8)
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx)
+                            if (y + dy >= 0 && y + dy < kH)
+                                out.try_emplace({x + dx, y + dy}, static_cast<uint8_t>(st.outline));
+                // A half-covered pixel belongs to the fill run used for spacing.
+                const int ink = hits >= 8 ? st.th + (fill - st.th) * (hits - 8) / 8
+                                          : st.outline + (st.th - st.outline) * hits / 8;
+                out[{x, y}] = static_cast<uint8_t>(ink);
+            }
+        }
+        return out;
     }
 
     // Python's floor division for the centring (all values here are positive, kept for clarity).
@@ -290,27 +339,36 @@ namespace
         return hex;
     }
 
-    bool composeStyle(const uint8_t *file, const Style &st, std::vector<uint8_t> &ngPlus, std::vector<uint8_t> &load)
+    bool composeStyle(const uint8_t *file, const Style &st, std::vector<uint8_t> &ngPlus,
+                      std::vector<uint8_t> &load, std::vector<uint8_t> &extras)
     {
         const Image newGame = picture(file, st.pic[0]), cont = picture(file, st.pic[1]);
         const Image sound = picture(file, st.pic[2]), record = picture(file, st.pic[3]);
-        Glyph whole, plus, L, O, A, D, game;
+        Glyph whole, plus, L, O, A, D, game, E, T, R, S;
         for (int y = 0; y < kH; ++y)
             for (int x = 0; x < kW; ++x)
                 if (newGame[y][x] != 0)
                     whole[{x, y}] = newGame[y][x];
         if (!makePlus(sound, st, plus) || !makeL(newGame, st, L) || !glyphOf(cont, st.th, 1, O) ||
-            !glyphOf(newGame, st.th, 4, A) || !glyphOf(record, st.th, 9, D))
+            !glyphOf(newGame, st.th, 4, A) || !glyphOf(record, st.th, 9, D) ||
+            !glyphOf(newGame, st.th, 1, E) || !glyphOf(sound, st.th, 5, T) ||
+            !glyphOf(record, st.th, 4, R) || !glyphOf(sound, st.th, 0, S))
             return false;
         const auto runs = fillRuns(newGame, st.th);
-        if (runs.size() < 4)
+        if (runs.size() < 5)
             return false;
+        // The two texels taken round the A reach the foot of the M: not in EXTRAS.
+        Glyph extrasA;
+        for (const auto &[p, v] : A)
+            if (p.first <= runs[4].second || v <= st.outline)
+                extrasA[p] = v;
         const int gameFrom = runs[3].first - 2; // GAME of NEW GAME: from its G on
         for (const auto &[p, v] : whole)
             if (p.first >= gameFrom)
                 game[p] = v;
         return toImage(place({{whole, 0}, {plus, st.plusGap}}, st.th), ngPlus) &&
-               toImage(place({{L, 0}, {O, st.gap}, {A, st.gap}, {D, st.gapAD}, {game, st.wordLoad}}, st.th), load);
+               toImage(place({{L, 0}, {O, st.gap}, {A, st.gap}, {D, st.gapAD}, {game, st.wordLoad}}, st.th), load) &&
+               toImage(place({{E, 0}, {makeX(E, st), st.gap}, {T, st.gap}, {R, st.gap}, {extrasA, st.gap}, {S, st.gap}}, st.th), extras);
     }
 }
 
@@ -327,8 +385,8 @@ std::vector<std::vector<uint8_t>> composeIndices(const uint8_t *logoTm2, size_t 
         why = "S_ToA_logo.tm2 label pictures differ from the USA disc";
         return {};
     }
-    std::vector<std::vector<uint8_t>> out(4);
-    if (!composeStyle(logoTm2, kSel, out[0], out[2]) || !composeStyle(logoTm2, kUnsel, out[1], out[3]))
+    std::vector<std::vector<uint8_t>> out(kPictureCount);
+    if (!composeStyle(logoTm2, kSel, out[0], out[2], out[4]) || !composeStyle(logoTm2, kUnsel, out[1], out[3], out[5]))
     {
         why = "a label glyph was not found";
         return {};
@@ -366,13 +424,14 @@ Built buildPlain()
     // A TIM2 picture header as the console's tools write it: 256x32, 4 bit, one 16-colour RGBA32 CLUT, no GS registers.
     constexpr uint8_t kHeader[0x30] = {0x70, 0x10, 0, 0, 0x40, 0, 0, 0, 0x00, 0x10, 0, 0, 0x30, 0, 0x10, 0,
                                        0x00, 0x01, 0x03, 0x04, 0x00, 0x01, 0x20, 0x00};
-    constexpr uint8_t kFileHeader[16] = {'T', 'I', 'M', '2', 4, 0, 4, 0};
+    constexpr uint8_t kFileHeader[16] = {'T', 'I', 'M', '2', 4, 0, kPictureCount, 0};
     struct Text
     {
         const char *text;
         uint8_t grey;
     };
-    constexpr Text kTexts[4] = {{"NEW GAME +", 0xFF}, {"NEW GAME +", 0x90}, {"LOAD GAME", 0xFF}, {"LOAD GAME", 0x90}};
+    constexpr Text kTexts[kPictureCount] = {
+        {"NEW GAME +", 0xFF}, {"NEW GAME +", 0x90}, {"LOAD GAME", 0xFF}, {"LOAD GAME", 0x90}, {"EXTRAS", 0xFF}, {"EXTRAS", 0x90}};
     constexpr int kScale = 2, kGlyphW = 7, kGlyphH = 10, kAdvance = (kGlyphW + 1) * kScale, kTop = (kH - kGlyphH * kScale) / 2;
     Built built;
     auto &t = built.tim2;

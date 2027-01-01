@@ -28,6 +28,10 @@ namespace toa::render
     void panelSet(bool on);
     void panelSubmit(std::shared_ptr<const OverlayList> list);
     bool panelArea(uint32_t &width, uint32_t &height); // the last present's area since panelSet(true); false: none yet
+    // The small map of towns and dungeons, the same way under the panel's list; main thread.
+    void mapSet(bool on);
+    void mapSubmit(std::shared_ptr<const OverlayList> list);
+    bool mapArea(uint32_t &width, uint32_t &height);
     // play-hang-1221: presents so far that carried the panel's list and were Shown (a submit is seen once this moves past it).
     uint64_t panelShownCount();
 

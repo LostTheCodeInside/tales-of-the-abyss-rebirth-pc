@@ -22,10 +22,14 @@
 // registers (frame, scissor, tests) into the open packet; the walls' triangles go behind them. Off while a scene has a
 // camera of its own (the field's camera object says so, or a cut under the event lock), in battles, in menus and with the
 // wide view off. PS2X_WIDE_ROOMS=0 leaves it out.
+//
+// doorwall-1231: when the player takes a door, the game puts the next map's number into kCurMap at once and shows the old room
+// for some more pictures while it fades out. So the room is the one the shown field was loaded for (shownMap), not kCurMap.
 #pragma once
 
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
+#include "runtime/ps2_save_state.h"
 
 #include <cmath>
 #include <cstdint>
@@ -135,6 +139,19 @@ inline void quad(const double a[2], const double b[2], const float view[16], flo
     clip(s, 0, -1, 1.01, 0);
 }
 
+// The opening's shot of Luke from outside his window (room 103, a scene's camera that draws back from the window): right of the
+// house's corner post the ground ends. The post goes on to the right in its own dark colour (issue 44).
+constexpr uint32_t kPostColour = 0x80151513u; // A B G R; the picture shows it about twice as bright
+inline bool outsideWindow(uint32_t map, const float eye[3])
+{
+    return map == 103u && eye[0] < -230.0f && eye[0] > -1300.0f && eye[2] < -540.0f && eye[2] > -1800.0f;
+}
+inline void postWall(const float view[16], float nearPlane, Shape &s)
+{
+    const double a[2] = {-353.0, -420.0}, b[2] = {a[0] - 0.72 * kFar, a[1] + 0.69 * kFar};
+    quad(a, b, view, nearPlane, s);
+}
+
 // All walls of a room; eye: the camera's place, wide: the picture's width against 4:3.
 constexpr uint32_t kStretches = 3u, kWalls = 2u * (1u + kStretches);
 inline void shapes(const Room &r, const float view[16], const float eye[3], float nearPlane, float wide, Shape s[kWalls])
@@ -191,12 +208,38 @@ namespace detail
     constexpr uint32_t kSysPtr = TOA_A(0x5D802Cu), kGamePtr = TOA_A(0x5D7808u), kFieldPtr = TOA_A(0x5D7AE4u), kCurMap = TOA_A(0x5D7AE0u), kMenuOpen = TOA_A(0x638A04u);
     constexpr uint32_t kPacket = TOA_A(0x5D7990u), kHalf = TOA_A(0x5D79ACu), kRam = TOA_A(0x5D79B0u), kRamEnd = TOA_A(0x5D79E0u), kRamNext = TOA_A(0x5D79E4u), kOpen = TOA_A(0x5D79FCu);
     constexpr uint32_t kTests = TOA_A(0x5D6570u); // the TEST_1 value sub_001A75B8 just wrote
+    using Observer = void (*)(uint8_t *, R5900Context *, PS2Runtime *, uint32_t);
+    inline Observer g_observer = nullptr;
+    inline bool g_rooms = true;
     inline bool g_open = true; // this frame's first picture of the main camera has not begun yet (frameEnd sets it)
     inline uint32_t g_loggedMap = ~0u;
     inline bool g_moved = false; // an event holds the field and has cut to a camera of its own
     inline float g_cam[3] = {};
     inline uint32_t g_noRoom = 0u;
     inline float g_wide = 1.0f; // the wide view's width against 4:3 (install)
+
+    // The map the field on the screen was loaded for; 0 while there is none. Looked up at the main camera's first picture and at
+    // the frame's end, not in between: no field's end is missed and no half-written change is read. After a state load what was
+    // known before does not count: kCurMap again. g_shown: the last answer (wide_hide.h).
+    inline uint32_t g_shown = 0u;
+    inline uint32_t shownMap(const uint8_t *rdram)
+    {
+        static uint32_t loads = 0u;
+        uint32_t &map = g_shown;
+        const auto word = [&](uint32_t at)
+        {
+            uint32_t v;
+            std::memcpy(&v, rdram + (at & PS2_RAM_MASK), 4);
+            return v;
+        };
+        const uint32_t field = word(kFieldPtr), now = ps2x::savestate::loadCount();
+        if (!field || (word(field + 4u) & 0xFFu) == 0u)
+            return map = 0u;
+        if (!map || loads != now || word(field + 0x264u) == 0u) // a door holds the field (lock) from the tick it changes kCurMap in
+            map = word(kCurMap);
+        loads = now;
+        return map;
+    }
 
     inline float fl(uint32_t v)
     {
@@ -207,7 +250,7 @@ namespace detail
 
     inline void draw(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime, uint32_t cam)
     {
-        const uint32_t map = READ32(kCurMap);
+        const uint32_t map = shownMap(rdram);
         const Room *room = find(map);
         if (!room)
             return;
@@ -224,18 +267,24 @@ namespace detail
         std::memcpy(g_cam, at, sizeof(at));
         // The field's camera object: it plays a scene's camera instead of the room's own while one of these is set.
         const uint32_t camera = READ32(ADD32(field, 0xC4u));
+        bool post = false;
         if (!camera || (READ32(ADD32(camera, 0xCu)) & 0xFFu) != 0u || (READ32(ADD32(camera, 0x1B4u)) & 0xFFu) != 0u || READ32(ADD32(camera, 0x1C4u)) != 0u)
         {
             g_moved = held;
-            return;
+            if (!camera || !outsideWindow(map, at))
+                return;
+            post = true;
         }
-        if (g_moved)
+        if (g_moved && !post)
             return;
         float view[16];
         for (uint32_t i = 0; i < 16u; ++i)
             view[i] = fl(READ32(ADD32(cam, 0x20u + 4u * i)));
         Shape s[kWalls];
-        shapes(*room, view, at, fl(READ32(ADD32(cam, 0x80u))), g_wide, s);
+        if (post)
+            postWall(view, fl(READ32(ADD32(cam, 0x80u))), s[0]);
+        else
+            shapes(*room, view, at, fl(READ32(ADD32(cam, 0x80u))), g_wide, s);
         uint32_t regs = 3u, n = 0u; // TEST on, colour, TEST back
         for (const Shape &w : s)
             regs += w.n >= 3u ? 1u + w.n : 0u, n += w.n >= 3u;
@@ -267,7 +316,7 @@ namespace detail
         const double zScale = fl(READ32(ADD32(cam, 0x8Cu))), zShift = fl(READ32(ADD32(cam, 0x90u)));
         put(0x8000u | regs, 0x10000000u, 0xEu, 0u);
         put(0x50000u, 0u, 0x47u, 0u); // depth test: nearer or equal, no alpha test
-        put(0x80000000u, 0x3F800000u, 0x01u, 0u);
+        put(post ? kPostColour : 0x80000000u, 0x3F800000u, 0x01u, 0u);
         for (const Shape &wall : s)
         {
             if (wall.n < 3u)
@@ -301,25 +350,33 @@ namespace detail
             if (sys && READ32(ADD32(sys, 0x74u)) == cam)
             {
                 g_open = false; // the frame's first picture of the main camera: the field's
-                draw(rdram, ctx, runtime, cam);
+                if (g_observer)
+                    g_observer(rdram, ctx, runtime, cam);
+                if (g_rooms)
+                    draw(rdram, ctx, runtime, cam);
             }
         }
         sub_001BCE98_0x1bce98(rdram, ctx, runtime);
     }
 }
 
-inline void frameEnd()
+inline void frameEnd(const uint8_t *rdram)
 {
+    detail::shownMap(rdram);
     detail::g_open = true;
 }
-inline bool install(PS2Runtime &runtime, float wide)
+inline bool install(PS2Runtime &runtime, float wide, detail::Observer observer = nullptr)
 {
     detail::g_wide = wide;
+    detail::g_observer = observer;
+    detail::g_rooms = true;
     const char *v = std::getenv("PS2X_WIDE_ROOMS");
     if (v && (!std::strcmp(v, "0") || !std::strcmp(v, "off")))
     {
         std::fprintf(stderr, "[wide-rooms] off (PS2X_WIDE_ROOMS=%s)\n", v);
-        return true;
+        detail::g_rooms = false;
+        if (!observer)
+            return true;
     }
     return runtime.replaceFunction(detail::kConstants, &detail::constants);
 }

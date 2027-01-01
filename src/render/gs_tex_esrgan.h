@@ -50,6 +50,10 @@ namespace toa::render
         // scales as xbrz2 instead (one log line, by the caller).
         // `tile`: the largest run its buffers hold (kEsrganBorderTile when scale4x is called with a border; without the memory for
         // that, kEsrganTile, and such a texture goes in more runs).
+        // openDevice(): the network's Vulkan device, made once and kept until the process ends (a full or empty texture cache, a renderer made
+        // again and a failed run do not make another; vk/vk_queue_request.h says why). The renderer calls it before it makes its own device.
+        // `wanted` false (AI textures off at the start; they cannot be switched on in play): no device, and none later in this run.
+        static void openDevice(bool wanted);
         static std::unique_ptr<EsrganNet> create(const std::string &path, std::string &why, uint32_t tile = kEsrganTile);
         ~EsrganNet();
         EsrganNet(const EsrganNet &) = delete;

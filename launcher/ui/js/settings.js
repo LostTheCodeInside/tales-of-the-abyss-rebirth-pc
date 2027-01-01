@@ -4,13 +4,13 @@ import { state, setSetting, rerender, open } from './app.js';
 import { call, on } from './bridge.js';
 import { h, icon, clear, host, snackbar, dialog, paragraphs, plural } from './ui.js';
 import { createModel, applyLine, applyStatus, describe } from './prebake.js';
-import { parseBinding, keyLabel, padLabel, padFamily, firstPad } from './input.js';
+import { parseBinding, keyLabel, mouseButton, padLabel, padFamily, firstPad } from './input.js';
 
 const SCALE_HINTS = { 1: 'PS2 resolution', 2: '≈ 720p', 3: '≈ 1080p', 4: '≈ 1440p', 5: '≈ 1800p', 6: '≈ 4K', 7: '≈ 2520p', 8: '≈ 5K' };
 const ASPECTS = [['4:3', '4:3'], ['16:9', '16:9'], ['stretch', 'Fill window']];
 // Hor+ wide view (toa.exe PS2X_WIDESCREEN): the game shows more to the sides and sets the picture's shape itself, so Aspect ratio waits while it is on.
 // [toa.ini value, text, the picture's ratio] (ps2_widescreen.h has the same modes: 21:9 is 2560x1080's 64:27, 43:18 is 3440x1440).
-const WIDESCREENS = [['off', 'Off'], ['16:9', '16:9', 16 / 9], ['21:9', '21:9', 64 / 27], ['43:18', '3440×1440', 43 / 18], ['32:9', '32:9', 32 / 9]];
+const WIDESCREENS = [['off', 'Off'], ['16:10', '16:10', 8 / 5], ['16:9', '16:9', 16 / 9], ['21:9', '21:9', 64 / 27], ['43:18', '3440×1440', 43 / 18], ['32:9', '32:9', 32 / 9]];
 const WIDESCREEN_HINT = "Shows more of the world to the sides. Menus keep their size. Pick your screen's shape. Experimental.";
 const jpDisc = () => state.disc?.release?.id === 'jp';
 const wideMode = () => WIDESCREENS.find(([value, , ratio]) => ratio && value === state.settings['Display.Widescreen']);
@@ -57,6 +57,7 @@ const OVERRIDES = {
   'Audio.MusicVolume': 'PS2X_AUDIO_VOL_MUSIC', 'Audio.EffectsVolume': 'PS2X_AUDIO_VOL_EFFECTS', 'Audio.VoiceVolume': 'PS2X_AUDIO_VOL_VOICE',
   'Audio.MovieVolume': 'PS2X_AUDIO_VOL_MOVIE',
   'Input.FastForwardMode': 'PS2X_FF_MODE', 'Input.FastForwardKey': 'PS2X_FF_KEY', 'Input.FastForwardPad': 'PS2X_FF_PAD',
+  'Input.MouseCamera': 'PS2X_MOUSE_CAMERA', 'Input.MouseSpeed': 'PS2X_MOUSE_SPEED',
 };
 
 // "Auto (monitor)": what the launcher window's monitor gives (launcher.cpp displayJson, src/display_auto.h: the same formulas as
@@ -215,7 +216,7 @@ export function row(key, title, supporting, control, { disabled = false, extraCl
     h('div', { class: 'row__control' }, control));
 }
 
-function toggle(key, disabled = false) {
+export function toggle(key, disabled = false) {
   return h('input', {
     class: 'switch', type: 'checkbox', role: 'switch', 'aria-labelledby': `label-${key}`,
     checked: state.settings[key] === '1', disabled,
@@ -243,7 +244,9 @@ function shoulderText(name, own) {
   const connected = firstPad(), family = padFamily(connected);
   const buttons = family === 'ps' ? pad.filter((item) => item !== own) : pad; // on a PlayStation pad it is the button itself
   const places = [];
-  if (keys.length) places.push(`${keys.map(keyLabel).join(' or ')} on your keyboard`);
+  const board = keys.filter((item) => !mouseButton(item)), mouse = keys.filter(mouseButton);
+  if (board.length) places.push(`${board.map(keyLabel).join(' or ')} on your keyboard`);
+  if (mouse.length) places.push(`the ${mouse.map((item) => keyLabel(item).toLowerCase()).join(' or the ')}`);
   if (buttons.length) places.push(`${buttons.map((item) => padLabel(item, family)).join(' or ')} on ${connected ? 'your' : 'an Xbox'} gamepad`);
   return places.length ? `${name} is ${places.join(' and ')}.` : '';
 }
@@ -280,32 +283,34 @@ function battleSubsRow() {
     { variants: Object.values(BATTLE_SUBS_HINTS) });
 }
 
-// Volume per class (audio-vol-1214): 0-100 in steps of 5, 100 = the sound as without the setting. Mute wins over all four.
-function volumeText(value) { return value === 0 ? 'Off' : `${value}%`; }
-function volumeRow(key, title, supporting) {
-  const muted = state.settings['Audio.Mute'] === '1';
-  const stored = Number.parseInt(state.settings[key] ?? '100', 10);
-  const value = Number.isFinite(stored) ? Math.min(100, Math.max(0, stored)) : 100;
-  const output = h('strong', {}, volumeText(value));
-  const slider = h('input', {
-    class: 'slider', type: 'range', min: '0', max: '100', step: '5', value: String(value), disabled: muted,
-    'aria-labelledby': `label-${key}`, 'aria-valuetext': value === 0 ? 'off' : `${value} percent`,
-  });
+// A slider over the row's whole width, its value beside the title. range: the input's min, max and step.
+export function sliderRow(key, title, supporting, range, { kind, fallback, text, disabled = false }) {
+  const min = Number(range.min), max = Number(range.max);
+  const stored = Number.parseInt(state.settings[key] ?? fallback, 10);
+  const value = Number.isFinite(stored) ? Math.min(max, Math.max(min, stored)) : Number(fallback);
+  const output = h('strong', {}, text(value));
+  const slider = h('input', { class: 'slider', type: 'range', ...range, value: String(value), disabled, 'aria-labelledby': `label-${key}` });
   const paint = (current) => {
-    slider.style.setProperty('--fill', `${current}%`);
-    output.textContent = volumeText(current);
-    slider.setAttribute('aria-valuetext', current === 0 ? 'off' : `${current} percent`);
+    slider.style.setProperty('--fill', `${((current - min) / (max - min)) * 100}%`);
+    output.textContent = text(current);
+    slider.setAttribute('aria-valuetext', text(current).replace('%', ' percent').toLowerCase());
   };
   paint(value);
   slider.addEventListener('input', () => paint(Number(slider.value)));
   slider.addEventListener('change', () => setSetting(key, slider.value));
-  return h('div', { class: `row row--slider row--volume ${muted ? 'is-disabled' : ''}` },
+  return h('div', { class: `row row--slider row--${kind} ${disabled ? 'is-disabled' : ''}` },
     h('div', {},
       h('div', { class: 'row__title', id: `label-${key}` }, title),
       supportingText(supporting),
       overrideNote(key)),
     h('div', { class: 'scale-value volume-value' }, output),
     slider);
+}
+
+// Volume per class (audio-vol-1214): 0-100 in steps of 5, 100 = the sound as without the setting. Mute wins over all four.
+function volumeRow(key, title, supporting) {
+  return sliderRow(key, title, supporting, { min: '0', max: '100', step: '5' },
+    { kind: 'volume', fallback: '100', text: (value) => (value === 0 ? 'Off' : `${value}%`), disabled: state.settings['Audio.Mute'] === '1' });
 }
 
 function scaleRow(disabled) {
@@ -406,7 +411,8 @@ function rendererNote() {
 // steps get finer with the internal resolution and soften with FXAA; the circle turns into an ellipse when the
 // aspect setting stretches the picture. It follows the slider while it is dragged.
 // Widescreen in the preview: picture width at the 4:3 picture's height (140 px), fitted into the screen's 252 px inside.
-const wideNote = (wide) => (wide === '16:9' ? 'fills a 16:9 screen' : 'letterboxed on a 16:9 screen');
+const wideNote = (wide) => (wide === '16:10' ? 'side bars on a 16:9 screen'
+  : wide === '16:9' ? 'fills a 16:9 screen' : 'letterboxed on a 16:9 screen');
 const ASPECT_NOTES = { '4:3': 'bars at the sides', '16:9': 'stretched to 16:9', stretch: 'stretched to the window' };
 let preview = null;
 

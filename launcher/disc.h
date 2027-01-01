@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <span>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -61,6 +62,7 @@ namespace toa
     ExtractResult extractDiscFiles(const fs::path &image, const fs::path &outDir, const DiscFile *files, size_t count,
                                    ExtractProgress progress = nullptr, void *context = nullptr, bool replace = false);
 
+    // The last entry of files must be the release's boot ELF.
     // Whether the disc folder's files come from `image`. Current: its stamp names this image (path, size, modified
     // time) and the folder's ELF as stamped; without such a stamp, the image's own SLUS_213.86 and the folder's have
     // the same known SHA-1 (the stamp is then written). Stale: another image's ELF, or one of the 11 files missing.
@@ -68,7 +70,8 @@ namespace toa
     // `why` (optional) gets a short reason for logs: "stamp", "content check, stamp written", "another image's ELF",
     // "a file is missing", "unreadable", "same as the last check".
     enum class DiscFolderState { Current, Stale, Unknown };
-    DiscFolderState discFolderState(const fs::path &image, const fs::path &outDir, const char **why = nullptr);
+    DiscFolderState discFolderState(const fs::path &image, const fs::path &outDir, const char **why = nullptr,
+                                    std::span<const DiscFile> files = kRetailFiles);
 
     // SHA-1 (FIPS 180-4), for the disc files' digests.
     class Sha1

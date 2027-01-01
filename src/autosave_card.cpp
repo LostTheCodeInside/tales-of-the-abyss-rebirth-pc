@@ -1,4 +1,5 @@
 #include "autosave_card.h"
+#include "battle_retry.h"
 
 #include "ps2_error_stop.h"
 #include "ps2_runtime.h"
@@ -616,6 +617,8 @@ namespace
         if (g_loadWaits)
             return "the autosave is being loaded";
         if (const char *why = stampSaveBlocked())
+            return why;
+        if (const char *why = toa::battle_retry::stateBlocked())
             return why;
         if (!sessionRuns())
             return nullptr;

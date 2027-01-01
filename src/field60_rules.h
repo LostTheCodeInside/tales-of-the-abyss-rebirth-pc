@@ -494,6 +494,21 @@ inline Entry pickEntry(bool barred, bool sameVisitAt60, double need, double limi
         return Entry::Resume;
     return need > 0.0 && need <= limit ? Entry::Known : Entry::First;
 }
+// wmguard-0101 (PS2X_FIELD_60_WORLD_PLACE): the world map is one map with light and heavy places (9 to 15 ms of CPU a tick in one flight). Its CPU ratio was the CPU of every good window at
+// 60, wherever the player was by then, over the CPU at 30 of the one place where it stepped up: a step up over the sea and a flight over the forest learned 1.27, and every entry was held at 30.
+// Right before and right after a switch, so in one place, it is 0.91 (148 switches on the PC; 95 % of them at most 1.08). So there only the first kNearWindows windows after a step up teach the
+// ratio, also in the warm-up (both of its readings are from there), and it counts as at most kWorldCpuMax: where 60 costs more than that, the falls teach it (learnFall).
+constexpr int kNearWindows = 3;
+constexpr double kWorldCpuMax = 1.0;
+inline bool nearStep(int windowsAt60) { return windowsAt60 <= kNearWindows; }
+// The other side of it: on the map a heavy place is flown over in seconds. A fall for the game thread's own need (kHeavyMs: none of 276 windows under it fell in a test, 4 of 15
+// over it did) waits kHeavyHoldS instead of kQuickS; 8 to 10 s after the three first falls there the place was 1 to 2 ms lighter, 2 s after them two of the three were not. A join spike
+// does not make a place heavy: the join counts as at most kPlainJoin (95 % of the seconds are under 2.3).
+constexpr double kHeavyMs = 15.5, kHeavyHoldS = 10.0, kPlainJoin = 2.5;
+inline double heavyHold(double hold, double cpu60, double join60)
+{
+    return cpu60 + (join60 < kPlainJoin ? join60 : kPlainJoin) >= kHeavyMs && hold < kHeavyHoldS ? kHeavyHoldS : hold;
+}
 // One 30-tick frame: its host period and the EE's work in it. Counts calm ticks in a row.
 inline int calmTicks(int run, double ms, double work, double limit) { return ms <= kCalmMs && work <= limit ? run + 1 : 0; }
 

@@ -25,4 +25,13 @@ namespace toa::render
     // out: (width * scale) x (height * scale) texels in the palette's format, rows top down. False: not an icon size.
     bool paintHdIcon(uint32_t button, HdIconSet set, std::string_view label, uint32_t width, uint32_t height, uint32_t scale,
                      const uint32_t (&palette)[16], std::vector<uint32_t> &out);
+
+    // The menu's direction pad: PSMT4 128x64, six pictures in cells of 32x32 (none lit, left + right, up, left / down, right), known by its indices (one byte a texel, hashed as
+    // the button swap hashes). The same on both discs and with every button set. The same picture in clean shapes; out as above.
+    inline constexpr uint64_t kDpadHash = 0x6ef0299fd5c16f05ull;
+    // The marks of the Library's World Map page: PSMT4 128x64 (dot, flag, the party's ways to travel), known the same way, the same on both discs. Its own shapes smoothed, 4 texels per
+    // 1x texel, in the draw's palette. Drawn where the game has them: moved to whole GS pixels a dot of two or three lost a side.
+    inline constexpr uint64_t kMapMarksHash = 0xf811171eca1387adull;
+    void paintMapMarks(const uint8_t *map, const uint32_t (&palette)[16], std::vector<uint32_t> &out);
+    void paintHdDpad(uint32_t scale, const uint32_t (&palette)[16], std::vector<uint32_t> &out);
 }

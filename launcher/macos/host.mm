@@ -16,7 +16,7 @@
 #include "../disc.h"
 #include "../json.h"
 #include "../memcard.h"
-#include "../quiver.h"
+#include "../managed_play.h"
 #include "../release.h"
 #include "../save_import.h"
 #include "../saves.h"
@@ -69,9 +69,9 @@ namespace
     constexpr const char *kOverrides[] = {"TOA_ISO",          "PS2X_GS_SCALE",   "PS2X_PCSX2_VSYNC",
                                           "PS2X_ASPECT",      "PS2X_PCSX2_FXAA", "PS2X_PCSX2_ANISOTROPY",
                                           "PS2X_SHOW_FPS",    "PS2X_GS_RENDERER", "PS2X_AUDIO_MUTE", "PS2X_AUDIO_VOL_MUSIC", "PS2X_AUDIO_VOL_EFFECTS", "PS2X_AUDIO_VOL_VOICE", "PS2X_AUDIO_VOL_MOVIE",
-                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "PS2X_SPU2_INTERP",
+                                          "PS2X_FAST_LOAD", "PS2X_SKIP_INTRO", "PS2X_EXTRA_ARTES", "PS2X_L2_SWITCH", "PS2X_STICK_ZONE", "PS2X_BATTLE_SUBS", "TOA_AUTO_TEXT", "PS2X_SPU2_INTERP",
                                           "PS2X_ADX_RESAMPLE", "PS2X_PAD1", "PS2X_FRAME_RATE", "PS2X_FIELD_60",
-                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD",
+                                          "PS2X_FF_MODE", "PS2X_FF_KEY", "PS2X_FF_PAD", "PS2X_MOUSE_CAMERA", "PS2X_MOUSE_SPEED",
                                           "PS2X_NATIVE_ANISOTROPY", "PS2X_WIDESCREEN"};
 
     // What toa needs on the Mac when the environment does not say otherwise (the play copy's launch script).
@@ -98,6 +98,8 @@ namespace
         WKWebView *webview = nil;
         NSTimer *logTimer = nil;
         bool playOnly = false;
+        bool managedPlay = false;
+        int playStatus = 0;
         bool uiStarted = false;
         bool pageLoaded = false;
         Game game;
@@ -602,7 +604,7 @@ namespace
         init.set("version", kVersion).set("platform", std::string("macos")).set("webview", webkitVersion());
         init.set("exeDir", utf8(g.exeDir)).set("ini", utf8(iniPath()));
         // Quiver writes its marker beside the .app it installed, not into a data root
-        if (toa::quiver::manages(fs::path(NSBundle.mainBundle.bundlePath.fileSystemRepresentation).parent_path()))
+        if (!recomp::managed() && toa::quiver::manages(fs::path(NSBundle.mainBundle.bundlePath.fileSystemRepresentation).parent_path()))
             init.set("updatesBy", std::string("quiver"));
         init.set("settings", std::move(settings)).set("defaults", std::move(defaults));
         init.set("pad", padJson(ini, false)).set("padDefaults", padJson(ini, true));
@@ -775,7 +777,7 @@ namespace
         }
         if (::access(gameExe().c_str(), X_OK) != 0)
         {
-            error = "toa is missing: it belongs next to Tales of the Abyss.app (" + utf8(g.exeDir) + ").";
+            error = utf8(gameExe().filename()) + " is missing: it belongs next to Tales of the Abyss.app (" + utf8(g.exeDir) + ").";
             return false;
         }
         if (const pid_t pid = otherGameProcess())
@@ -866,6 +868,8 @@ namespace
                       resume ? (", resuming " + state).c_str() : "");
         writeText(log, header);
         g.game.pid = pid;
+        if (g.managedPlay)
+            recomp::passStopTo(pid);
         g.game.startedAt = [NSDate timeIntervalSinceReferenceDate];
         g.game.stoppedByUser = false;
         {
@@ -919,12 +923,17 @@ namespace
 
     void startUi();
 
+    void fatal(NSString *text);
+
     void onGameExited(pid_t pid)
     {
         int status = 0;
         while (::waitpid(pid, &status, 0) < 0 && errno == EINTR)
         {
         }
+        recomp::stopTarget.store(0); // reaped: the number may belong to another process from here on
+        if (recomp::stopAsked.load())
+            g.game.stoppedByUser = true;
         [g.logTimer invalidate];
         g.logTimer = nil;
         if (g.game.reader.joinable())
@@ -957,6 +966,13 @@ namespace
         g.lastRun = run;
         if (!g.uiStarted)
         {
+            if (g.managedPlay && code != 0 && !g.game.stoppedByUser)
+            {
+                fatal([NSString stringWithUTF8String:(describeExit(status) + "\nSee logs/last_run.log.").c_str()]);
+                g.playStatus = 1;
+                [NSApp stop:nil];
+                return;
+            }
             if (code == 0 || g.game.stoppedByUser)
             {
                 [NSApp terminate:nil];
@@ -1913,6 +1929,8 @@ namespace
 
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender
 {
+    if (g.managedPlay && gameRunning())
+        return NSTerminateCancel;
     if (g.window && !g.quitConfirmed && ![self windowShouldClose:g.window])
         return NSTerminateCancel;
     return NSTerminateNow;
@@ -1932,6 +1950,8 @@ namespace
 // Dock icon clicked while the window is hidden (--play): show it.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)visible
 {
+    if (g.managedPlay)
+        return NO;
     if (!g.uiStarted)
         startUi();
     [g.window makeKeyAndOrderFront:nil];
@@ -2052,6 +2072,11 @@ int main(int argc, const char *argv[])
                 g.playOnly = true;
 
         std::string error;
+        if (recomp::managed() && !environmentValue("TOA_LAUNCHER_ROOT").empty())
+        {
+            fatal(@"Remove TOA_LAUNCHER_ROOT to use the installed game folder.");
+            return 1;
+        }
         g.exeDir = dataRoot(error);
         if (g.exeDir.empty())
         {
@@ -2063,12 +2088,33 @@ int main(int argc, const char *argv[])
         // One launcher per data root (two would write toa.ini and the saves together). macOS brings a running app
         // forward on a second open, so a second process only happens from a terminal.
         g.lockFd = ::open((g.exeDir / ".toa_launcher.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        g.managedPlay = recomp::managed() && g.playOnly;
+        if (g.lockFd < 0 && recomp::managed())
+        {
+            fatal(@"Cannot lock the game folder. Check that you can write to it.");
+            return 1;
+        }
         if (g.lockFd >= 0 && ::flock(g.lockFd, LOCK_EX | LOCK_NB) != 0)
         {
+            if (recomp::managed())
+            {
+                fatal(@"Close the other launcher first.");
+                return 1;
+            }
             fprintf(stderr, "toa_launcher: another launcher uses %s\n", g.exeDir.c_str());
             return 0;
         }
 
+        if (g.managedPlay)
+        {
+            const fs::path image = argc >= 3 && std::strcmp(argv[1], "--play") == 0 ? argv[2] : "";
+            error = recomp::prepare(g.exeDir, image, g_release, [] { return otherGameProcess() != 0; });
+            if (!error.empty())
+            {
+                fatal([NSString stringWithUTF8String:error.c_str()]);
+                return 1;
+            }
+        }
         g.capturePath = environmentValue("TOA_LAUNCHER_CAPTURE");
         g.e2ePath = environmentValue("TOA_LAUNCHER_E2E");
         const config::Loaded ini = config::load(iniPath());
@@ -2107,6 +2153,11 @@ int main(int argc, const char *argv[])
         {
             if (!startGame(false, {}, error))
             {
+                if (g.managedPlay)
+                {
+                    fatal([NSString stringWithUTF8String:error.c_str()]);
+                    return 1;
+                }
                 g.lastRun = Value::object().set("failed", true).set("message", error).set("code", -1).set("seconds", 0);
                 [g.window makeKeyAndOrderFront:nil];
                 startUi();
@@ -2124,5 +2175,5 @@ int main(int argc, const char *argv[])
         }
         [NSApp run];
     }
-    return 0;
+    return g.playStatus;
 }
